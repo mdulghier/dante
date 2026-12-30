@@ -1,0 +1,379 @@
+/// Settings and the screen picker.
+namespace dante.ui
+
+fn draw_settings(s: dante.model.AppSnapshot, size: ui.Size, mut v: ui.View<dante.model.UserIntent>) {
+    let title = v.style(style_title())
+    let in_call = s.call.phase.is_in_call()
+    band(s, size.w, mut v, { mut v =>
+        icon_button(mut v, "back", "Back", "chevron.left", square(26.0), 11.0, .Plain, .OpenSheet(.None))
+        v.text("title", "Settings", title)
+        v.describe_heading()
+    }, { mut v =>
+        icon_button(mut v, "close", "Close", "chevron.up", square(26.0), 11.0, .Plain, .SetDrawerState(.Collapsed))
+    })
+    let width = size.w - RAIL_W - 2.0 * PAD - 12.0
+    v.row("settings_body", ui.Box { h: .Fill, pad: ui.Insets { left: PAD, right: PAD, bottom: if in_call { 0.0 } else { PAD } }, gap: 12.0 }) { mut v =>
+        v.col("rail", ui.Box { w: .Fixed { pt: RAIL_W }, gap: 2.0 }) { mut v =>
+            rail_item(s, "general", "General", "gearshape.fill", .General, mut v)
+            rail_item(s, "audio", "Audio", "mic.fill", .AudioSettings, mut v)
+            rail_item(s, "video", "Video", "video.fill", .VideoSettings, mut v)
+            if in_call { rail_item(s, "connection", "Connection", "chart.bar.fill", .Diagnostics, mut v) }
+            rail_item(s, "account", "Account", "person.crop.circle", .SignIn, mut v)
+        }
+        v.stack("page", ui.Box.fill()) { mut v =>
+            v.scroll("page_${s.active_sheet}", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets { bottom: 14.0 } }) { mut v =>
+                match s.active_sheet {
+                    .AudioSettings => draw_audio(s, width, mut v)
+                    .VideoSettings => draw_video(s, width, mut v)
+                    .Diagnostics => draw_connection(s, mut v)
+                    .SignIn => draw_account(s, mut v)
+                    _ => draw_general(s, mut v)
+                }
+            }
+            fade_bottom(mut v, 14.0)
+        }
+    }
+    if in_call { draw_dock(s, size.w, mut v) }
+}
+
+priv fn rail_item(s: dante.model.AppSnapshot, key: str, label: str, glyph: str, sheet: dante.model.ActiveSheet, mut v: ui.View<dante.model.UserIntent>) {
+    let current = s.active_sheet == sheet
+    let st = v.style(control(if current { .Neutral } else { .Plain }, 9.0))
+    let label_st = v.style(type_style(13.0, ui.FACE_MEDIUM, if current { ink() } else { ink_2() }))
+    v.row(key, ui.Box { style: st, h: .Fixed { pt: 32.0 }, pad: ui.Insets.xy(8.0, 0.0), gap: 7.0, align: .Center }) { mut v =>
+        // Choosing the open page again must not close it.
+        v.on_click(if current { .RefreshDevices } else { .OpenSheet(sheet) })
+        v.describe_radio(current)
+        v.describe_label(label)
+        symbol(mut v, "icon", glyph, 12.0, if current { ink() } else { ink_3() })
+        v.text("label", label, label_st)
+    }
+}
+
+fn section(mut v: ui.View<dante.model.UserIntent>, key: str, label: str) {
+    let st = v.style(style_section())
+    v.row(key, ui.Box { h: .Fixed { pt: 22.0 }, pad: ui.Insets.xy(4.0, 0.0), align: .End }) { mut v => v.text("label", label, st) }
+}
+
+priv fn draw_general(s: dante.model.AppSnapshot, mut v: ui.View<dante.model.UserIntent>) {
+    let group = v.style(card())
+    v.col("general", ui.Box { style: group }) { mut v =>
+        toggle_row(mut v, "toggle_hover", "Open on hover", "Rest the pointer at the top of the screen", s.prefs.notch_hover_reveal, .ToggleHoverReveal)
+        rule(mut v, "r1", 14.0)
+        toggle_row(mut v, "toggle_privacy", "Hide Dante from recordings", "Leaves this panel out of shares and screenshots", s.prefs.hide_from_screen_share, .ToggleHideFromScreenShare)
+        rule(mut v, "r2", 14.0)
+        toggle_row(mut v, "toggle_chimes", "Call sounds", "Joining, leaving, muting", s.prefs.chimes_enabled, .ToggleChimes)
+    }
+    section(mut v, "keys_title", "Shortcuts")
+    let label = v.style(style_body())
+    let keys: [(str, str); 5] = [
+        ("Commands and channels", "⌘K"), ("Mute", "⇧⌘M"), ("Deafen", "⇧⌘E"), ("Camera", "⇧⌘V"), ("Push to talk, anywhere", "⌥␣"),
+    ]
+    v.col("shortcuts", ui.Box { style: group }) { mut v =>
+        for i in 0..keys.len() {
+            let (name, combo) = keys[i]
+            if i > 0 { rule(mut v, "k${i}", 14.0) }
+            v.row("key_${i}", ui.Box { h: .Fixed { pt: 36.0 }, pad: ui.Insets.xy(14.0, 0.0), align: .Center }) { mut v =>
+                v.text("name", name, label)
+                v.space()
+                keycaps(mut v, "caps", combo)
+            }
+        }
+    }
+}
+
+priv fn draw_audio(s: dante.model.AppSnapshot, width: f32, mut v: ui.View<dante.model.UserIntent>) {
+    let group = v.style(card())
+    let body = v.style(style_body())
+    let hint = v.style(style_detail())
+    let voice = s.prefs.input_mode is .VoiceActivity
+    segments(mut v, "mode", ["Voice activity", "Push to talk"], if voice { 0 } else { 1 }, width) { i =>
+        .SetInputMode(if i == 0 { .VoiceActivity } else { .PushToTalk })
+    }
+    v.col("level", ui.Box { style: group, pad: ui.Insets.all(14.0), gap: 10.0 }) { mut v =>
+        let sending = s.call.is_transmitting(s.prefs)
+        let in_call = s.call.phase.is_in_call()
+        let state = if !in_call { "Start Local Studio to test" } else if s.call.self_mute { "Muted" } else if sending { "Sending" } else { "Listening" }
+        let state_st = v.style(type_style(12.0, ui.FACE_MEDIUM, if s.call.self_mute && in_call { red() } else if sending { mint() } else { ink_3() }))
+        v.row("level_head", ui.Box { align: .Center }) { mut v =>
+            v.text("label", if voice { "Sensitivity" } else { "Input level" }, body)
+            v.space()
+            v.text("state", state, state_st)
+        }
+        level_meter(s, width - 28.0, voice, mut v)
+        if voice {
+            v.row("level_foot", ui.Box { align: .Center }) { mut v =>
+                v.text("hint", "Sound past the marker is sent. Drag to adjust.", hint)
+                v.space()
+                let db = v.style(style_number())
+                v.text("db", format_db(s.prefs.vad_threshold_db), db)
+            }
+        } else {
+            v.row("level_foot", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                v.text("hint", "Hold to talk, in any app", hint)
+                v.space()
+                keycaps(mut v, "ptt", "⌥␣")
+            }
+        }
+    }
+    section(mut v, "input_title", "Microphone")
+    draw_devices("inputs", s.audio_inputs, s.prefs.selected_input_device_id, true, width, mut v)
+    section(mut v, "output_title", "Speaker")
+    draw_devices("outputs", s.audio_outputs, s.prefs.selected_output_device_id, false, width, mut v)
+    v.spacer("gap", .Fill, .Fixed { pt: 4.0 })
+    v.col("processing", ui.Box { style: group }) { mut v =>
+        toggle_row(mut v, "toggle_aec", "Echo cancellation", "Keeps your speakers out of your microphone", s.prefs.aec_enabled, .ToggleAec)
+    }
+}
+
+// `dante.audio.MicProcessor` reports its level as (dBFS + 60) / 60. The marker has to sit on that
+// same scale, or it would point at the wrong loudness.
+const DB_FLOOR: f32 = -60.0
+const DB_CEILING: f32 = -5.0
+
+/// Position along the meter for a threshold, and back.
+pub fn threshold_fraction(db: f32) -> f32 { clamp_f32((db + 60.0) / 60.0, 0.0, 1.0) }
+pub fn threshold_from_fraction(x: f32) -> f32 { clamp_f32(std.f32.round(clamp_f32(x, 0.0, 1.0) * 60.0 - 60.0), DB_FLOOR, DB_CEILING) }
+
+/// The live level and the threshold share one scale, so the marker can be set by eye while talking.
+priv fn level_meter(s: dante.model.AppSnapshot, width: f32, adjustable: bool, mut v: ui.View<dante.model.UserIntent>) {
+    let level = ui.clamp01(s.call.local_mic_level)
+    let at = threshold_fraction(s.prefs.vad_threshold_db)
+    let sending = s.call.is_transmitting(s.prefs)
+    v.stack("meter", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 24.0 } }) { mut v =>
+        if adjustable {
+            v.on_drag { ev => if ev.kind is .Cancel { .None } else { .Some(dante.model.UserIntent.SetVadThresholdDb(threshold_from_fraction(drag_fraction(ev)))) } }
+            v.on_click(.SetVadThresholdDb(s.prefs.vad_threshold_db))
+            v.on_key(.Left, ui.Mods {}, .SetVadThresholdDb(clamp_f32(s.prefs.vad_threshold_db - 3.0, DB_FLOOR, DB_CEILING)))
+            v.on_key(.Right, ui.Mods {}, .SetVadThresholdDb(clamp_f32(s.prefs.vad_threshold_db + 3.0, DB_FLOOR, DB_CEILING)))
+            v.describe_label("Voice threshold")
+            v.describe_range(s.prefs.vad_threshold_db, DB_FLOOR, DB_CEILING, true, true)
+        }
+        v.canvas("bars", ui.Size { w: width, h: 24.0 }) { mut c, _ =>
+            let count = 60u64
+            let pitch = width / count.to_f32()
+            for i in 0..count {
+                let x = (i.to_f32() + 0.5) * pitch
+                let lit = (i.to_f32() + 0.5) / count.to_f32() < level
+                c.line(ui.canvas.Pt.new(x, 7.0), ui.canvas.Pt.new(x, 17.0), ui.canvas.StrokeStyle {
+                    width: 3.0, caps: ui.CAP_ROUND, ink: if !lit { rgb(0x313137u32) } else if sending { mint() } else { ink_3() }
+                })
+            }
+        }
+        v.decorative()
+        if adjustable {
+            let knob = v.style(ui.Style { bg: .Some(rgb(0xFFFFFFu32)), corners: .Capsule, overlay: true, blocks_input: false, shadow_blur: 4.0, shadow_dy: 1.0, shadow_alpha: 0.6 })
+            v.row("knob_lane", ui.Box { h: .Fill, pad: ui.Insets { left: clamp_f32(at * width - 2.0, 0.0, width - 4.0) }, align: .Center }) { mut v =>
+                v.rect("knob", ui.Box { style: knob, w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 22.0 } })
+            }
+        }
+    }
+}
+
+priv fn draw_devices(key: str, devices: [dante.model.AudioDeviceInfo], selected: u32, input: bool, width: f32, mut v: ui.View<dante.model.UserIntent>) {
+    let group = v.style(card())
+    v.col(key, ui.Box { style: group, pad: ui.Insets.all(4.0) }) { mut v =>
+        if devices.len() == 0 { choice_row(mut v, "fallback", "System default", "", true, width, .RefreshDevices) }
+        for i in 0..devices.len() {
+            let dev = devices[i]
+            let current = dev.id == selected || (selected == 0u32 && dev.is_default)
+            let pick: dante.model.UserIntent = if input { .SelectAudioInput(dev.id) } else { .SelectAudioOutput(dev.id) }
+            choice_row(mut v, "item_${i}", dev.name, if dev.is_default { "System default" } else { "" }, current, width, move pick)
+        }
+    }
+}
+
+/// One option of several, with the tick where the eye already is.
+priv fn choice_row(mut v: ui.View<dante.model.UserIntent>, key: str, name: str, note: str, selected: bool, width: f32, move msg: dante.model.UserIntent) {
+    let row = v.style(ui.Style { hover_bg: .Some(raised_hover()), pressed_bg: .Some(raised_down()), radius: 9.0, corners: .Squircle })
+    let title = type_style(13.0, ui.FACE_MEDIUM, if selected { ink() } else { ink_2() })
+    let title_st = v.style(title)
+    let note_st = v.style(style_detail())
+    v.row(key, ui.Box { style: row, h: .Fixed { pt: 34.0 }, pad: ui.Insets { left: 6.0, right: 10.0 }, gap: 6.0, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe_radio(selected)
+        v.describe_label(name)
+        if selected { symbol(mut v, "tick", "checkmark", 11.0, mint()) } else { v.spacer("untick", .Fixed { pt: 16.0 }, .Fixed { pt: 16.0 }) }
+        v.text("name", fit_label(mut v, name, title.font, width - (if note == "" { 60.0 } else { 160.0 })), title_st)
+        v.space()
+        if note != "" { v.text("note", note, note_st) }
+    }
+}
+
+priv fn quality_labels() -> [str; 5] { ["720p", "720p 60", "1080p", "1080p 60", "Source"] }
+
+priv fn quality_at(i: u64) -> dante.model.StreamQuality {
+    match i { 0u64 => .P720Fps30, 1u64 => .P720Fps60, 2u64 => .P1080Fps30, 3u64 => .P1080Fps60, _ => .SourceFps60 }
+}
+
+priv fn quality_index(q: dante.model.StreamQuality) -> u64 {
+    match q { .P720Fps30 => 0, .P720Fps60 => 1, .P1080Fps30 => 2, .P1080Fps60 => 3, .SourceFps60 => 4 }
+}
+
+priv fn draw_video(s: dante.model.AppSnapshot, width: f32, mut v: ui.View<dante.model.UserIntent>) {
+    let group = v.style(card())
+    section(mut v, "camera_title", "Camera")
+    v.col("cameras", ui.Box { style: group, pad: ui.Insets.all(4.0) }) { mut v =>
+        if s.cameras.len() == 0 { choice_row(mut v, "none", "No camera found", "Look again", false, width, .RefreshDevices) }
+        for i in 0..s.cameras.len() {
+            let cam = s.cameras[i]
+            let current = cam.uid == s.prefs.selected_camera_uid || (s.prefs.selected_camera_uid == "" && cam.is_default)
+            choice_row(mut v, "cam_${i}", cam.name, if cam.is_default { "System default" } else { "" }, current, width, .SelectCamera(cam.uid.clone()))
+        }
+    }
+    section(mut v, "quality_title", "Quality you send")
+    segments(mut v, "quality", quality_labels(), quality_index(s.prefs.stream_quality), width) { i => .SetStreamQuality(quality_at(i)) }
+    v.spacer("gap", .Fill, .Fixed { pt: 4.0 })
+    v.col("video_toggles", ui.Box { style: group }) { mut v =>
+        toggle_row(mut v, "toggle_mirror", "Mirror my camera", "Only changes what you see", s.prefs.mirror_self_video, .ToggleMirrorSelf)
+    }
+}
+
+priv fn draw_connection(s: dante.model.AppSnapshot, mut v: ui.View<dante.model.UserIntent>) {
+    let t = s.call.telemetry
+    let group = v.style(card())
+    let title = v.style(style_title())
+    let hint = v.style(style_detail())
+    let big = v.style(type_style(20.0, ui.FACE_SEMIBOLD, ink()))
+    let strength = signal_strength(t)
+    let (word, why, tint) = match strength {
+        3u32 => ("Good connection", "Nothing here needs your attention.", mint())
+        2u32 => ("Unsteady connection", "Others may hear short gaps.", amber())
+        _ => ("Poor connection", "Turning your camera off can help.", red())
+    }
+    v.row("verdict", ui.Box { style: group, h: .Fixed { pt: 58.0 }, pad: ui.Insets.xy(16.0, 0.0), gap: 12.0, align: .Center }) { mut v =>
+        dot(mut v, "dot", 8.0, tint)
+        v.col("copy", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("word", word, title)
+            v.text("why", why, hint)
+        }
+    }
+    v.row("figures", ui.Box { gap: 8.0 }) { mut v =>
+        let figures: [(str, str); 3] = [("Round trip", "${t.ping_ms} ms"), ("Jitter", "${format_f32_1(t.jitter_ms)} ms"), ("Loss", "${format_f32_1(t.packet_loss_pct)}%")]
+        for i in 0..3u64 {
+            let (name, value) = figures[i]
+            v.col("figure_${i}", ui.Box { style: group, pad: ui.Insets.xy(14.0, 11.0), gap: 4.0 }) { mut v =>
+                v.text("name", name, hint)
+                v.text("value", value, big)
+            }
+        }
+    }
+    let secure = match t.dave_status {
+        .Active => "End-to-end, epoch ${t.dave_epoch}"
+        .PendingEpoch => "Exchanging keys"
+        .Inactive => "Transport only"
+    }
+    let rows: [(str, str); 7] = [
+        ("Encryption", secure),
+        ("Cipher", t.aead_mode.clone()),
+        ("Region", t.voice_region.clone()),
+        ("Audio", "↑ ${t.audio_tx_kbps}  ↓ ${t.audio_rx_kbps} kbps"),
+        ("Video", "↑ ${t.video_tx_kbps}  ↓ ${t.video_rx_kbps} kbps"),
+        ("Sending", if t.video_h > 0u32 { "${t.video_w} × ${t.video_h} at ${t.video_fps} fps" } else { "No video" }),
+        ("Codecs", "${t.audio_codec}, ${t.video_codec}"),
+    ]
+    let name_st = v.style(type_style(12.0, ui.FACE_REGULAR, ink_2()))
+    let value_st = v.style(type_style(12.0, ui.FACE_TABULAR_MONO, ink()))
+    v.col("facts", ui.Box { style: group }) { mut v =>
+        for i in 0..rows.len() {
+            let (name, value) = rows[i]
+            if i > 0 { rule(mut v, "f${i}", 14.0) }
+            v.row("fact_${i}", ui.Box { h: .Fixed { pt: 32.0 }, pad: ui.Insets.xy(14.0, 0.0), align: .Center }) { mut v =>
+                v.text("name", name, name_st)
+                v.space()
+                v.text("value", value, value_st)
+            }
+        }
+    }
+}
+
+priv fn draw_account(s: dante.model.AppSnapshot, mut v: ui.View<dante.model.UserIntent>) {
+    let group = v.style(card())
+    let name_st = v.style(type_style(15.0, ui.FACE_SEMIBOLD, ink()))
+    let hint = v.style(style_detail())
+    let .SignedIn { display_name, username, user_id, token_kind, .. } = s.auth else { return }
+    v.row("profile", ui.Box { style: group, h: .Fixed { pt: 76.0 }, gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        avatar(mut v, "me", display_name, user_id, 44.0, 0.0, false, false, false)
+        v.col("copy", ui.Box { gap: 3.0 }) { mut v =>
+            v.text("name", display_name, name_st)
+            v.text("handle", if token_kind is .Bot { "${username}, bot account" } else { "@${username}" }, hint)
+        }
+        text_button(mut v, "sign_out", "Sign out", 30.0, .Neutral, .SignOut)
+    }
+    v.row("note", ui.Box { pad: ui.Insets.xy(4.0, 2.0) }) { mut v => v.text("text", "Your session is kept in the macOS Keychain.", hint) }
+}
+
+/// Pick something to share. Quality sits here because this is when it matters.
+fn draw_share(s: dante.model.AppSnapshot, size: ui.Size, mut v: ui.View<dante.model.UserIntent>) {
+    let title = v.style(style_title())
+    let body = v.style(style_body())
+    let hint = v.style(style_detail())
+    band(s, size.w, mut v, { mut v =>
+        icon_button(mut v, "back", "Back to the call", "chevron.left", square(26.0), 11.0, .Plain, .OpenSheet(.None))
+        v.text("title", "Share screen", title)
+        v.describe_heading()
+    }, { mut v =>
+        icon_button(mut v, "refresh", "Look again", "arrow.clockwise", square(26.0), 11.0, .Plain, .RefreshDevices)
+    })
+    let width = size.w - 2.0 * PAD
+    if s.call.self_stream {
+        let live = v.style(control(.Live, 12.0))
+        let paused = s.call.stream_paused
+        v.row("live_wrap", ui.Box { h: .Fixed { pt: 60.0 }, pad: ui.Insets { left: PAD, right: PAD, bottom: 8.0 } }) { mut v =>
+            v.row("live", ui.Box { style: live, h: .Fill, pad: ui.Insets { left: 14.0, right: 10.0 }, gap: 8.0, align: .Center }) { mut v =>
+                dot(mut v, "dot", 7.0, if paused { ink_3() } else { mint() })
+                let what = ""
+                for src in s.capture_sources { if src.id == s.prefs.selected_capture_source_id { what = src.title.clone() } }
+                let line = if paused { "Paused" } else if what == "" { "You’re sharing" } else { "Sharing ${what}" }
+                v.text("state", fit_label(mut v, line, style_body().font, width - 200.0), body)
+                v.space()
+                text_button(mut v, "pause", if paused { "Resume" } else { "Pause" }, 28.0, .Neutral, .ToggleScreenSharePause)
+                text_button(mut v, "stop", "Stop", 28.0, .Danger, .StopScreenShare)
+            }
+        }
+    }
+    v.scroll("sources", ui.Box { h: .Fill, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        if s.capture_sources.len() == 0 {
+            v.text("empty", "Allow screen recording for Dante in System Settings, then look again.", hint)
+        }
+        let displays = dante.model.CaptureSourceKind.Display
+        for kind in [displays, dante.model.CaptureSourceKind.Window] {
+            let shown = false
+            for i in 0..s.capture_sources.len() {
+                let src = s.capture_sources[i]
+                if src.kind != kind { continue }
+                if !shown {
+                    let head = v.style(style_section())
+                    v.row(if kind == displays { "displays" } else { "windows" }, ui.Box { h: .Fixed { pt: SECTION_H }, pad: ui.Insets { left: 10.0, top: 6.0 }, align: .Center }) { mut v =>
+                        v.text("label", if kind == displays { "Displays" } else { "Windows" }, head)
+                    }
+                    shown = true
+                }
+                source_row(s, src, i, width, mut v)
+            }
+        }
+    }
+    v.row("share_quality", ui.Box { h: .Fixed { pt: 54.0 }, pad: ui.Insets.xy(PAD, 0.0), align: .Center }) { mut v =>
+        segments(mut v, "quality", quality_labels(), quality_index(s.prefs.stream_quality), width) { i => .SetStreamQuality(quality_at(i)) }
+    }
+}
+
+priv fn source_row(s: dante.model.AppSnapshot, src: dante.model.CaptureSourceInfo, i: u64, width: f32, mut v: ui.View<dante.model.UserIntent>) {
+    let current = s.call.self_stream && src.id == s.prefs.selected_capture_source_id
+    let row = v.style(ui.Style { hover_bg: .Some(raised_hover()), pressed_bg: .Some(raised_down()), radius: 10.0, corners: .Squircle })
+    let title = v.style(style_body())
+    let size = v.style(ui.Style { hover_opacity: .Some(0.0), inherit_hover: true, ..style_detail() })
+    let go = v.style(ui.Style { opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true, ..type_style(12.0, ui.FACE_SEMIBOLD, ink()) })
+    v.row("src_${i}", ui.Box { style: row, h: .Fixed { pt: 40.0 }, gap: 9.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.on_click(.StartScreenShare(src.id))
+        v.describe_label("Share ${src.title}")
+        symbol(mut v, "icon", if src.kind is .Display { "display" } else { "macwindow" }, 14.0, if current { mint() } else { ink_2() })
+        v.text("name", fit_label(mut v, src.title, style_body().font, width - 190.0), title)
+        v.space()
+        // The size gives way to the action under the pointer.
+        v.stack("trailing", ui.Box { w: .Fixed { pt: 90.0 }, h: .Fill }) { mut v =>
+            v.row("size_lane", ui.Box { h: .Fill, align: .Center, justify: .End }) { mut v => v.text("size", "${src.width} × ${src.height}", size) }
+            v.row("go_lane", ui.Box { h: .Fill, align: .Center, justify: .End }) { mut v => v.text("go", "Share", go) }
+        }
+    }
+}

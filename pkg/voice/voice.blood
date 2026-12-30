@@ -1,0 +1,135 @@
+namespace dante.voice
+
+/// Preferred Discord Voice transport AEAD encryption modes (rtpsize variants).
+pub const MODE_AES256_GCM_RTPSIZE: str = "aead_aes256_gcm_rtpsize"
+pub const MODE_XCHACHA20_POLY1305_RTPSIZE: str = "aead_xchacha20_poly1305_rtpsize"
+
+/// Discord Voice Gateway v8 JSON opcodes.
+pub const OP_IDENTIFY: u16 = 0
+pub const OP_SELECT_PROTOCOL: u16 = 1
+pub const OP_READY: u16 = 2
+pub const OP_HEARTBEAT: u16 = 3
+pub const OP_SESSION_DESCRIPTION: u16 = 4
+pub const OP_SPEAKING: u16 = 5
+pub const OP_HEARTBEAT_ACK: u16 = 6
+pub const OP_RESUME: u16 = 7
+pub const OP_HELLO: u16 = 8
+pub const OP_RESUMED: u16 = 9
+pub const OP_CLIENTS_CONNECT: u16 = 11
+pub const OP_VIDEO: u16 = 12
+pub const OP_CLIENT_DISCONNECT: u16 = 13
+pub const OP_MEDIA_SINK_WANTS: u16 = 15
+
+/// Discord DAVE JSON opcodes (Voice Gateway v8).
+pub const OP_DAVE_PREPARE_TRANSITION: u16 = 21
+pub const OP_DAVE_EXECUTE_TRANSITION: u16 = 22
+pub const OP_DAVE_TRANSITION_READY: u16 = 23
+pub const OP_DAVE_PREPARE_EPOCH: u16 = 24
+pub const OP_DAVE_MLS_INVALID_COMMIT_WELCOME: u16 = 31
+
+/// Discord DAVE binary opcodes (Voice Gateway v8).
+pub const BIN_OP_DAVE_MLS_EXTERNAL_SENDER: u8 = 25
+pub const BIN_OP_DAVE_MLS_KEY_PACKAGE: u8 = 26
+pub const BIN_OP_DAVE_MLS_PROPOSALS: u8 = 27
+pub const BIN_OP_DAVE_MLS_COMMIT_WELCOME: u8 = 28
+pub const BIN_OP_DAVE_MLS_ANNOUNCE_COMMIT_TRANSITION: u8 = 29
+pub const BIN_OP_DAVE_MLS_WELCOME: u8 = 30
+
+/// Errors raised by Discord Voice Gateway / UDP transport operations.
+@derive(Eq, Show)
+pub enum VoiceError {
+    MalformedJson(str)
+    TruncatedBinaryFrame
+    UnsupportedOpcode(u8)
+    NoSupportedAeadMode
+    UdpIo(str)
+    UdpDiscoveryTimeout
+    UdpDiscoverySsrcMismatch { expected: u32, got: u32 }
+    InvalidIpDiscovery(str)
+}
+
+pub fn stub_ready() -> bool { true }
+
+/// Decoded server -> client Voice Gateway v8 binary frame (`[u16_be seq][u8 op][payload]`).
+@derive(Eq, Show)
+pub struct VoiceBinaryFrame {
+    pub seq: u16
+    pub op: u8
+    pub payload: Vec<u8>
+}
+
+/// Parse a server -> client Voice Gateway v8 binary frame (`[u16_be seq][u8 op][payload]`)
+/// used for DAVE MLS opcodes 25, 27, 29, and 30.
+pub fn parse_voice_binary_frame(raw: [u8]) -> VoiceBinaryFrame fails { VoiceError } {
+    if raw.len() < 3 {
+        fail .TruncatedBinaryFrame
+    }
+    let seq = std.bytes.load_u16_be(raw, 0)
+    let op = raw[2]
+    let payload: Vec<u8> = Vec.with_capacity_u8(raw.len() - 3)
+    if raw.len() > 3 {
+        payload.push_bytes(raw[3..])
+    }
+    VoiceBinaryFrame { seq: seq, op: op, payload: move payload }
+}
+
+/// Encode a client -> server Voice Gateway v8 binary frame (`[u8 op][payload]`)
+/// used for DAVE MLS opcodes 26 (KeyPackage) and 28 (Commit/Welcome).
+pub fn encode_voice_binary_frame(op: u8, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(1 + payload.len())
+    out.push(op)
+    if !payload.is_empty() {
+        out.push_bytes(payload)
+    }
+    out
+}
+
+/// Select the strongest supported Discord Voice AEAD encryption mode from server-advertised `modes`.
+/// Prefers `"aead_aes256_gcm_rtpsize"`, then `"aead_xchacha20_poly1305_rtpsize"`.
+pub fn select_best_aead_mode(modes: [str]) -> Option<str> {
+    let has_xchacha = false
+    for m in modes {
+        if m == MODE_AES256_GCM_RTPSIZE {
+            return .Some(MODE_AES256_GCM_RTPSIZE)
+        }
+        if m == MODE_XCHACHA20_POLY1305_RTPSIZE {
+            has_xchacha = true
+        }
+    }
+    if has_xchacha {
+        return .Some(MODE_XCHACHA20_POLY1305_RTPSIZE)
+    }
+    .None
+}
+
+/// Derive a human-friendly voice region label from a Discord voice endpoint hostname
+/// (e.g. `"us-east1234.discord.media:443"` -> `"us-east"`).
+pub fn extract_voice_region(endpoint: str) -> str {
+    let raw_vec = std.bytes.of_str(endpoint)
+    let raw = raw_vec.view_of()
+    if raw.is_empty() {
+        return "unknown"
+    }
+    // Find first '.' or ':' to isolate the leading host label.
+    let end: u64 = raw.len()
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if b == '.' || b == ':' {
+            end = i
+            break
+        }
+        i += 1
+    }
+    // Trim trailing ASCII digits (e.g. "us-east1234" -> "us-east").
+    while end > 0 && raw[end - 1] >= '0' && raw[end - 1] <= '9' {
+        end -= 1
+    }
+    if end == 0 {
+        return "unknown"
+    }
+    match try std.bytes.to_str(raw[0..end]) {
+        .Ok(s) => s
+        .Err(_) => "unknown"
+    }
+}

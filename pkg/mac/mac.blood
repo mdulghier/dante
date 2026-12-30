@@ -1,0 +1,38 @@
+namespace dante.mac
+
+/// Wakeup pipe event byte written when the macOS menu bar status item is clicked.
+pub const WAKE_STATUS_ITEM_CLICK: u8 = 0x01u8
+
+/// Wakeup pipe event byte written when the global Carbon Push-to-Talk hotkey is pressed.
+pub const WAKE_PTT_PRESSED: u8 = 0x02u8
+
+/// Wakeup pipe event byte written when the global Carbon Push-to-Talk hotkey is released.
+pub const WAKE_PTT_RELEASED: u8 = 0x03u8
+
+/// Wakeup pipe event byte written when "Local Studio" is chosen from the menu bar NSMenu.
+pub const WAKE_MENU_LOCAL_STUDIO: u8 = 0x10u8
+
+/// Wakeup pipe event byte written when "Discord Account..." is chosen from the menu bar NSMenu.
+pub const WAKE_MENU_SIGN_IN: u8 = 0x11u8
+
+/// Wakeup pipe event byte written when "Audio Settings..." is chosen from the menu bar NSMenu.
+pub const WAKE_MENU_AUDIO: u8 = 0x12u8
+
+/// Wakeup pipe event byte written when "Quit Dante" is chosen from the menu bar NSMenu.
+pub const WAKE_MENU_QUIT: u8 = 0x13u8
+
+@target(os: "linux", os: "macos")
+pub shareable extern service WakePipeSys {
+    fn write(fd: i32, buf: [u8]) -> i64 = "write"
+}
+
+/// Write a single wakeup event byte to a POSIX pipe FD so `ui.app.Runner` wakes immediately.
+priv fn write_wake_byte(fd: i32, code: u8) needs { WakePipeSys } {
+    if fd < 0i32 || std.os.target_os() >= 2u8 {
+        return
+    }
+    let buf: [u8; 1] = [code]
+    let _ = WakePipeSys.write(fd, buf)
+}
+
+pub fn stub_ready() -> bool { true }

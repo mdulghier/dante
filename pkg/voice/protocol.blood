@@ -1,0 +1,780 @@
+namespace dante.voice
+
+/// Video stream descriptor carried in Voice Gateway OP 2 (Ready) and OP 12 (Video).
+@derive(Eq, Show)
+pub struct VoiceStreamInfo {
+    pub stream_type: str = "video"
+    pub rid: str = "100"
+    pub ssrc: u32 = 0
+    pub rtx_ssrc: u32 = 0
+    pub active: bool = false
+    pub quality: u32 = 100
+}
+
+/// Decoded Discord Voice Gateway v8 JSON payload variants.
+@derive(Eq, Show)
+pub enum VoiceGatewayEvent {
+    Ready {
+        ssrc: u32
+        ip: str
+        port: u16
+        modes: Vec<str>
+        streams: Vec<VoiceStreamInfo>
+    }
+    SessionDescription {
+        mode: str
+        secret_key: [u8; 32]
+        audio_codec: str
+        video_codec: str
+        media_session_id: str
+        dave_protocol_version: u16
+    }
+    Speaking {
+        user_id: str
+        ssrc: u32
+        speaking: u32
+    }
+    HeartbeatAck {
+        t: u64
+    }
+    Hello {
+        heartbeat_interval_ms: u64
+        v: u16
+    }
+    Resumed
+    ClientsConnect {
+        user_ids: Vec<str>
+    }
+    Video {
+        user_id: str
+        audio_ssrc: u32
+        video_ssrc: u32
+        rtx_ssrc: u32
+        active: bool
+        streams: Vec<VoiceStreamInfo>
+    }
+    ClientDisconnect {
+        user_id: str
+    }
+    DavePrepareTransition {
+        protocol_version: u16
+        transition_id: u16
+    }
+    DaveExecuteTransition {
+        transition_id: u16
+    }
+    DavePrepareEpoch {
+        protocol_version: u16
+        epoch: u64
+    }
+    Unknown {
+        op: u16
+    }
+    Malformed {
+        message: str
+    }
+}
+
+/// Top-level decoded Voice Gateway v8 text frame (carrying optional monotonic `seq` for `seq_ack`).
+@derive(Eq, Show)
+pub struct VoiceGatewayMessage {
+    pub op: u16
+    pub seq: Option<i64>
+    pub event: VoiceGatewayEvent
+}
+
+/// Encode OP 0 (Identify) for Discord Voice Gateway v8.
+/// Includes the `streams` video capability array when `video == true`.
+pub fn encode_voice_identify(
+    server_id: str,
+    user_id: str,
+    session_id: str,
+    token: str,
+    video: bool,
+    max_dave_version: u16,
+) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_u64("op", OP_IDENTIFY.to_u64())
+    w.key("d")
+    w.begin_object()
+    w.field_str("server_id", server_id)
+    w.field_str("user_id", user_id)
+    w.field_str("session_id", session_id)
+    w.field_str("token", token)
+    w.field_bool("video", video)
+    w.field_u64("max_dave_protocol_version", max_dave_version.to_u64())
+    if video {
+        w.key("streams")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("type", "video")
+        w.field_str("rid", "100")
+        w.field_u64("quality", 100u64)
+        w.end_object()
+        w.end_array()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Encode OP 1 (Select Protocol) with Opus (120), H264 (101/102), VP8 (103/104),
+/// VP9 (105/106), and AV1 (45/46) codec announcements.
+pub fn encode_select_protocol(
+    ip: str,
+    port: u16,
+    mode: str,
+    rtc_connection_id: str,
+    video_ssrc: u32,
+    rtx_ssrc: u32,
+) -> str {
+    let w = std.json.Writer.with_capacity(512)
+    w.begin_object()
+    w.field_u64("op", OP_SELECT_PROTOCOL.to_u64())
+    w.key("d")
+    w.begin_object()
+    w.field_str("protocol", "udp")
+    w.key("data")
+    w.begin_object()
+    w.field_str("address", ip)
+    w.field_u64("port", port.to_u64())
+    w.field_str("mode", mode)
+    w.end_object()
+    w.field_str("rtc_connection_id", rtc_connection_id)
+
+    w.key("codecs")
+    w.begin_array()
+
+    // Opus audio (PT 120)
+    w.begin_object()
+    w.field_str("name", "opus")
+    w.field_str("type", "audio")
+    w.field_u64("priority", 1000u64)
+    w.field_u64("payload_type", 120u64)
+    w.end_object()
+
+    // H264 video (PT 101, RTX 102) — hardware VideoToolbox encode + decode.
+    // Only advertise video codecs backed by an active decoder so SFU negotiates H.264.
+    w.begin_object()
+    w.field_str("name", "H264")
+    w.field_str("type", "video")
+    w.field_u64("priority", 1000u64)
+    w.field_u64("payload_type", 101u64)
+    w.field_u64("rtx_payload_type", 102u64)
+    w.field_bool("encode", true)
+    w.field_bool("decode", true)
+    w.end_object()
+
+    w.end_array()
+
+    w.key("streams")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "video")
+    w.field_str("rid", "100")
+    w.field_u64("ssrc", video_ssrc.to_u64())
+    w.field_u64("rtx_ssrc", rtx_ssrc.to_u64())
+    w.field_u64("quality", 100u64)
+    w.field_bool("active", false)
+    w.end_object()
+    w.end_array()
+
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Encode OP 3 (Heartbeat) in Voice Gateway v8 object format `{ "t": nonce_ms, "seq_ack": seq_ack }`.
+pub fn encode_voice_heartbeat(nonce_ms: u64, seq_ack: i64) -> str {
+    let w = std.json.Writer.with_capacity(96)
+    w.begin_object()
+    w.field_u64("op", OP_HEARTBEAT.to_u64())
+    w.key("d")
+    w.begin_object()
+    w.field_u64("t", nonce_ms)
+    w.field_i64("seq_ack", seq_ack)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Encode OP 5 (Speaking).
+pub fn encode_speaking(flags: u32, delay: u32, ssrc: u32) -> str {
+    let w = std.json.Writer.with_capacity(96)
+    w.begin_object()
+    w.field_u64("op", OP_SPEAKING.to_u64())
+    w.key("d")
+    w.begin_object()
+    w.field_u64("speaking", flags.to_u64())
+    w.field_u64("delay", delay.to_u64())
+    w.field_u64("ssrc", ssrc.to_u64())
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Encode OP 7 (Resume) with Voice Gateway v8 `seq_ack`.
+pub fn encode_voice_resume(server_id: str, session_id: str, token: str, seq_ack: i64) -> str {
+    let w = std.json.Writer.with_capacity(192)
+    w.begin_object()
+    w.field_u64("op", OP_RESUME.to_u64())
+    w.key("d")
+    w.begin_object()
+    w.field_str("server_id", server_id)
+    w.field_str("session_id", session_id)
+    w.field_str("token", token)
+    w.field_i64("seq_ack", seq_ack)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Encode OP 12 (Video) stream state announcement.
+pub fn encode_video(
+    audio_ssrc: u32,
+    video_ssrc: u32,
+    rtx_ssrc: u32,
+    active: bool,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> str {
+    let w = std.json.Writer.with_capacity(256)
+    w.begin_object()
+    w.field_u64("op", OP_VIDEO.to_u64())
+    w.key("d")
+    w.begin_object()
+    w.field_u64("audio_ssrc", audio_ssrc.to_u64())
+    w.field_u64("video_ssrc", video_ssrc.to_u64())
+    w.field_u64("rtx_ssrc", rtx_ssrc.to_u64())
+    w.key("streams")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "video")
+    w.field_str("rid", "100")
+    w.field_u64("ssrc", video_ssrc.to_u64())
+    w.field_u64("rtx_ssrc", rtx_ssrc.to_u64())
+    w.field_bool("active", active)
+    w.field_u64("quality", 100u64)
+    w.field_u64("max_framerate", fps.to_u64())
+    w.key("max_resolution")
+    w.begin_object()
+    w.field_str("type", "fixed")
+    w.field_u64("width", width.to_u64())
+    w.field_u64("height", height.to_u64())
+    w.end_object()
+    w.field_u64("max_bitrate", 4_000_000u64)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Encode OP 15 (Media Sink Wants) requesting remote video streams at `any_quality` (e.g. `100`).
+pub fn encode_media_sink_wants(any_quality: u32) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_u64("op", OP_MEDIA_SINK_WANTS.to_u64())
+    w.key("d")
+    w.begin_object()
+    w.field_u64("any", any_quality.to_u64())
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Encode OP 23 (DAVE Transition Ready).
+pub fn encode_dave_transition_ready(transition_id: u16) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_u64("op", OP_DAVE_TRANSITION_READY.to_u64())
+    w.key("d")
+    w.begin_object()
+    w.field_u64("transition_id", transition_id.to_u64())
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Encode OP 31 (DAVE MLS Invalid Commit/Welcome).
+pub fn encode_dave_mls_invalid_commit_welcome(transition_id: u16) -> str {
+    let w = std.json.Writer.with_capacity(64)
+    w.begin_object()
+    w.field_u64("op", OP_DAVE_MLS_INVALID_COMMIT_WELCOME.to_u64())
+    w.key("d")
+    w.begin_object()
+    w.field_u64("transition_id", transition_id.to_u64())
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn node_str(n: std.json.DocNode, key: str, fallback: str) -> str {
+    match n.get(key) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s
+            .None => fallback
+        }
+        .None => fallback
+    }
+}
+
+priv fn node_u64(n: std.json.DocNode, key: str, fallback: u64) -> u64 {
+    match n.get(key) {
+        .Some(v) => match v.as_u64() {
+            .Some(x) => x
+            .None => match v.as_f64() {
+                .Some(f) => if f >= 0.0 { f.to_u64() } else { fallback }
+                .None => fallback
+            }
+        }
+        .None => fallback
+    }
+}
+
+priv fn node_bool(n: std.json.DocNode, key: str, fallback: bool) -> bool {
+    match n.get(key) {
+        .Some(v) => match v.as_bool() {
+            .Some(b) => b
+            .None => fallback
+        }
+        .None => fallback
+    }
+}
+
+priv fn parse_streams(n: std.json.DocNode) -> Vec<VoiceStreamInfo> {
+    let out: Vec<VoiceStreamInfo> = []
+    match n.get("streams") {
+        .Some(arr) => {
+            if arr.is_array() {
+                let it = arr.elems()
+                while true {
+                    match it.next(arr) {
+                        .Some(item) => {
+                            out.push(VoiceStreamInfo {
+                                stream_type: node_str(item, "type", "video")
+                                rid: node_str(item, "rid", "100")
+                                ssrc: node_u64(item, "ssrc", 0).to_u32()
+                                rtx_ssrc: node_u64(item, "rtx_ssrc", 0).to_u32()
+                                active: node_bool(item, "active", false)
+                                quality: node_u64(item, "quality", 100).to_u32()
+                            })
+                        }
+                        .None => { break }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+/// Decode an inbound Discord Voice Gateway v8 JSON text frame.
+/// Extracts optional top-level `seq` for `seq_ack` tracking and handles OPs
+/// 2, 4, 5, 6, 8, 9, 11, 12, 13, 21, 22, and 24.
+pub fn parse_voice_text_frame(raw: str) -> VoiceGatewayMessage {
+    let doc = match try std.json.Doc.parse(raw) {
+        .Ok(d) => move d
+        .Err(bad) => {
+            return VoiceGatewayMessage {
+                op: 0
+                seq: .None
+                event: .Malformed { message: bad.format() }
+            }
+        }
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return VoiceGatewayMessage {
+            op: 0
+            seq: .None
+            event: .Malformed { message: "voice frame root must be JSON object" }
+        }
+    }
+
+    let op_u64 = match root.get("op") {
+        .Some(v) => match v.as_u64() {
+            .Some(x) => x
+            .None => {
+                return VoiceGatewayMessage {
+                    op: 0
+                    seq: .None
+                    event: .Malformed { message: "missing numeric op field" }
+                }
+            }
+        }
+        .None => {
+            return VoiceGatewayMessage {
+                op: 0
+                seq: .None
+                event: .Malformed { message: "missing op field" }
+            }
+        }
+    }
+    let op = op_u64.to_u16()
+
+    let seq: Option<i64> = match root.get("seq") {
+        .Some(v) => v.as_i64()
+        .None => .None
+    }
+
+    let d_opt = root.get("d")
+
+    if op == OP_READY {
+        match d_opt {
+            .Some(d) => {
+                let modes: Vec<str> = []
+                match d.get("modes") {
+                    .Some(marr) => {
+                        if marr.is_array() {
+                            let it = marr.elems()
+                            while true {
+                                match it.next(marr) {
+                                    .Some(m) => {
+                                        match m.as_str() {
+                                            .Some(s) => { modes.push(s) }
+                                            .None => {}
+                                        }
+                                    }
+                                    .None => { break }
+                                }
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                let streams = parse_streams(d)
+                return VoiceGatewayMessage {
+                    op: op
+                    seq: seq
+                    event: .Ready {
+                        ssrc: node_u64(d, "ssrc", 0).to_u32()
+                        ip: node_str(d, "ip", "")
+                        port: node_u64(d, "port", 0).to_u16()
+                        modes: move modes
+                        streams: move streams
+                    }
+                }
+            }
+            .None => {
+                return VoiceGatewayMessage {
+                    op: op
+                    seq: seq
+                    event: .Malformed { message: "OP 2 Ready missing d" }
+                }
+            }
+        }
+    }
+
+    if op == OP_SESSION_DESCRIPTION {
+        match d_opt {
+            .Some(d) => {
+                let key: [u8; 32] = [0u8; 32]
+                let key_len: u64 = 0
+                match d.get("secret_key") {
+                    .Some(karr) => {
+                        if karr.is_array() {
+                            let it = karr.elems()
+                            while true {
+                                match it.next(karr) {
+                                    .Some(elem) => {
+                                        if key_len < 32 {
+                                            match elem.as_u64() {
+                                                .Some(b) => { key[key_len] = (b & 0xFF).to_u8() }
+                                                .None => {}
+                                            }
+                                        }
+                                        key_len += 1
+                                    }
+                                    .None => { break }
+                                }
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                if key_len != 32 {
+                    return VoiceGatewayMessage {
+                        op: op
+                        seq: seq
+                        event: .Malformed { message: "OP 4 SessionDescription secret_key must be 32 bytes" }
+                    }
+                }
+                return VoiceGatewayMessage {
+                    op: op
+                    seq: seq
+                    event: .SessionDescription {
+                        mode: node_str(d, "mode", "")
+                        secret_key: key
+                        audio_codec: node_str(d, "audio_codec", "opus")
+                        video_codec: node_str(d, "video_codec", "H264")
+                        media_session_id: node_str(d, "media_session_id", "")
+                        dave_protocol_version: node_u64(d, "dave_protocol_version", 0).to_u16()
+                    }
+                }
+            }
+            .None => {
+                return VoiceGatewayMessage {
+                    op: op
+                    seq: seq
+                    event: .Malformed { message: "OP 4 SessionDescription missing d" }
+                }
+            }
+        }
+    }
+
+    if op == OP_SPEAKING {
+        match d_opt {
+            .Some(d) => {
+                let flags: u32 = match d.get("speaking") {
+                    .Some(sv) => match sv.as_u64() {
+                        .Some(x) => x.to_u32()
+                        .None => match sv.as_bool() {
+                            .Some(b) => if b { 1u32 } else { 0u32 }
+                            .None => 0u32
+                        }
+                    }
+                    .None => 0u32
+                }
+                return VoiceGatewayMessage {
+                    op: op
+                    seq: seq
+                    event: .Speaking {
+                        user_id: node_str(d, "user_id", "")
+                        ssrc: node_u64(d, "ssrc", 0).to_u32()
+                        speaking: flags
+                    }
+                }
+            }
+            .None => {
+                return VoiceGatewayMessage {
+                    op: op
+                    seq: seq
+                    event: .Malformed { message: "OP 5 Speaking missing d" }
+                }
+            }
+        }
+    }
+
+    if op == OP_HEARTBEAT_ACK {
+        let t_val: u64 = match d_opt {
+            .Some(d) => {
+                if d.is_object() {
+                    node_u64(d, "t", 0)
+                } else {
+                    match d.as_u64() {
+                        .Some(x) => x
+                        .None => 0
+                    }
+                }
+            }
+            .None => 0
+        }
+        return VoiceGatewayMessage {
+            op: op
+            seq: seq
+            event: .HeartbeatAck { t: t_val }
+        }
+    }
+
+    if op == OP_HELLO {
+        match d_opt {
+            .Some(d) => {
+                return VoiceGatewayMessage {
+                    op: op
+                    seq: seq
+                    event: .Hello {
+                        heartbeat_interval_ms: node_u64(d, "heartbeat_interval", 13750)
+                        v: node_u64(d, "v", 8).to_u16()
+                    }
+                }
+            }
+            .None => {
+                return VoiceGatewayMessage {
+                    op: op
+                    seq: seq
+                    event: .Malformed { message: "OP 8 Hello missing d" }
+                }
+            }
+        }
+    }
+
+    if op == OP_RESUMED {
+        return VoiceGatewayMessage {
+            op: op
+            seq: seq
+            event: .Resumed
+        }
+    }
+
+    if op == OP_CLIENTS_CONNECT {
+        let user_ids: Vec<str> = []
+        match d_opt {
+            .Some(d) => {
+                match d.get("user_ids") {
+                    .Some(uarr) => {
+                        if uarr.is_array() {
+                            let it = uarr.elems()
+                            while true {
+                                match it.next(uarr) {
+                                    .Some(u) => {
+                                        match u.as_str() {
+                                            .Some(s) => { user_ids.push(s) }
+                                            .None => {}
+                                        }
+                                    }
+                                    .None => { break }
+                                }
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        return VoiceGatewayMessage {
+            op: op
+            seq: seq
+            event: .ClientsConnect { user_ids: move user_ids }
+        }
+    }
+
+    if op == OP_VIDEO {
+        match d_opt {
+            .Some(d) => {
+                let streams = parse_streams(d)
+                let v_ssrc = node_u64(d, "video_ssrc", 0).to_u32()
+                let r_ssrc = node_u64(d, "rtx_ssrc", 0).to_u32()
+                let active = v_ssrc != 0
+                if !streams.is_empty() {
+                    if v_ssrc == 0 {
+                        v_ssrc = streams[0].ssrc
+                    }
+                    if r_ssrc == 0 {
+                        r_ssrc = streams[0].rtx_ssrc
+                    }
+                    let any_active = false
+                    for s in streams {
+                        if s.active {
+                            any_active = true
+                        }
+                    }
+                    active = any_active
+                }
+                return VoiceGatewayMessage {
+                    op: op
+                    seq: seq
+                    event: .Video {
+                        user_id: node_str(d, "user_id", "")
+                        audio_ssrc: node_u64(d, "audio_ssrc", 0).to_u32()
+                        video_ssrc: v_ssrc
+                        rtx_ssrc: r_ssrc
+                        active: active
+                        streams: move streams
+                    }
+                }
+            }
+            .None => {
+                return VoiceGatewayMessage {
+                    op: op
+                    seq: seq
+                    event: .Malformed { message: "OP 12 Video missing d" }
+                }
+            }
+        }
+    }
+
+    if op == OP_CLIENT_DISCONNECT {
+        match d_opt {
+            .Some(d) => {
+                return VoiceGatewayMessage {
+                    op: op
+                    seq: seq
+                    event: .ClientDisconnect { user_id: node_str(d, "user_id", "") }
+                }
+            }
+            .None => {
+                return VoiceGatewayMessage {
+                    op: op
+                    seq: seq
+                    event: .Malformed { message: "OP 13 ClientDisconnect missing d" }
+                }
+            }
+        }
+    }
+
+    if op == OP_DAVE_PREPARE_TRANSITION {
+        match d_opt {
+            .Some(d) => {
+                return VoiceGatewayMessage {
+                    op: op
+                    seq: seq
+                    event: .DavePrepareTransition {
+                        protocol_version: node_u64(d, "protocol_version", 0).to_u16()
+                        transition_id: node_u64(d, "transition_id", 0).to_u16()
+                    }
+                }
+            }
+            .None => {
+                return VoiceGatewayMessage {
+                    op: op
+                    seq: seq
+                    event: .Malformed { message: "OP 21 DavePrepareTransition missing d" }
+                }
+            }
+        }
+    }
+
+    if op == OP_DAVE_EXECUTE_TRANSITION {
+        match d_opt {
+            .Some(d) => {
+                return VoiceGatewayMessage {
+                    op: op
+                    seq: seq
+                    event: .DaveExecuteTransition {
+                        transition_id: node_u64(d, "transition_id", 0).to_u16()
+                    }
+                }
+            }
+            .None => {
+                return VoiceGatewayMessage {
+                    op: op
+                    seq: seq
+                    event: .Malformed { message: "OP 22 DaveExecuteTransition missing d" }
+                }
+            }
+        }
+    }
+
+    if op == OP_DAVE_PREPARE_EPOCH {
+        match d_opt {
+            .Some(d) => {
+                return VoiceGatewayMessage {
+                    op: op
+                    seq: seq
+                    event: .DavePrepareEpoch {
+                        protocol_version: node_u64(d, "protocol_version", 0).to_u16()
+                        epoch: node_u64(d, "epoch", 0)
+                    }
+                }
+            }
+            .None => {
+                return VoiceGatewayMessage {
+                    op: op
+                    seq: seq
+                    event: .Malformed { message: "OP 24 DavePrepareEpoch missing d" }
+                }
+            }
+        }
+    }
+
+    VoiceGatewayMessage {
+        op: op
+        seq: seq
+        event: .Unknown { op: op }
+    }
+}

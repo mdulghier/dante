@@ -1,0 +1,618 @@
+namespace dante.model
+
+/// Discord token authentication kind.
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    User
+    Bot
+}
+
+/// High-level account authentication state.
+@derive(Eq, Show)
+pub enum AuthState {
+    SignedOut
+    SigningIn
+    SignedIn {
+        user_id: str
+        username: str
+        display_name: str
+        avatar_hash: str
+        token_kind: TokenKind
+    }
+    AuthError { message: str }
+}
+
+/// Discord Remote Auth v2 (QR code login via official Discord mobile app) state.
+@derive(Eq, Show)
+pub enum RemoteAuthState {
+    Idle
+    Connecting
+    QrReady {
+        qr_url: str
+        fingerprint: str
+        expires_at_ms: u64
+    }
+    ScannedPendingConfirm {
+        user_id: str
+        username: str
+        avatar_hash: str
+    }
+    ExchangingTicket
+    Failed { message: str }
+    Cancelled
+}
+
+/// Authenticated Discord account profile.
+@derive(Eq, Show)
+pub struct AccountUser {
+    pub id: str
+    pub username: str
+    pub display_name: str
+    pub avatar_hash: str
+}
+
+/// Summary of a Discord guild (server).
+@derive(Eq, Show)
+pub struct GuildInfo {
+    pub id: str
+    pub name: str
+    pub icon_hash: str
+}
+
+/// Kind of voice/video-capable channel.
+@derive(Copy, Eq, Show)
+pub enum VoiceChannelKind {
+    GuildVoice
+    StageVoice
+    Dm
+    GroupDm
+}
+
+/// A joinable voice or video channel / DM call.
+@derive(Eq, Show)
+pub struct VoiceChannelInfo {
+    pub id: str
+    pub guild_id: Option<str> = .None
+    pub guild_name: str = ""
+    pub name: str
+    pub kind: VoiceChannelKind = .GuildVoice
+    pub active_user_count: u32 = 0
+    pub has_active_call: bool = false
+}
+
+/// Someone in a voice channel of any server you are in, whether or not you are in it too.
+@derive(Eq, Show)
+pub struct VoiceMember {
+    pub user_id: str
+    /// Empty until Discord says who this is.
+    pub display_name: str = ""
+    pub guild_id: Option<str> = .None
+    pub channel_id: str
+    pub self_mute: bool = false
+    pub self_deaf: bool = false
+    pub self_video: bool = false
+    pub self_stream: bool = false
+}
+
+/// A participant inside the active voice/video call.
+@derive(Show)
+pub struct VoiceParticipant {
+    pub user_id: str
+    pub display_name: str
+    pub avatar_hash: str = ""
+    pub audio_ssrc: u32 = 0
+    pub video_ssrc: u32 = 0
+    pub rtx_ssrc: u32 = 0
+    pub speaking: bool = false
+    pub audio_level: f32 = 0.0
+    pub muted: bool = false
+    pub deafened: bool = false
+    pub self_video: bool = false
+    pub self_stream: bool = false
+    pub local_volume: f32 = 1.0
+    pub local_muted: bool = false
+    pub video_slot: u32 = 0
+    pub has_live_video: bool = false
+    pub is_self: bool = false
+}
+
+/// Notch / menu-bar slide-down drawer presentation state.
+@derive(Copy, Eq, Show)
+pub enum DrawerState {
+    Collapsed
+    Compact
+    Expanded
+    PopOut
+}
+
+/// Video stage layout mode.
+@derive(Copy, Eq, Show)
+pub enum StageLayout {
+    Grid
+    Spotlight
+}
+
+/// Microphone transmission mode.
+@derive(Copy, Eq, Show)
+pub enum InputMode {
+    VoiceActivity
+    PushToTalk
+}
+
+/// Outbound screen-share / camera video quality preset.
+@derive(Copy, Eq, Show)
+pub enum StreamQuality {
+    P720Fps30
+    P720Fps60
+    P1080Fps30
+    P1080Fps60
+    SourceFps60
+}
+
+pub fn StreamQuality.width(q: StreamQuality) -> u32 {
+    match q {
+        .P720Fps30 | .P720Fps60 => 1280
+        .P1080Fps30 | .P1080Fps60 => 1920
+        .SourceFps60 => 2560
+    }
+}
+
+pub fn StreamQuality.height(q: StreamQuality) -> u32 {
+    match q {
+        .P720Fps30 | .P720Fps60 => 720
+        .P1080Fps30 | .P1080Fps60 => 1080
+        .SourceFps60 => 1440
+    }
+}
+
+pub fn StreamQuality.fps(q: StreamQuality) -> u32 {
+    match q {
+        .P720Fps30 | .P1080Fps30 => 30
+        .P720Fps60 | .P1080Fps60 | .SourceFps60 => 60
+    }
+}
+
+pub fn StreamQuality.bitrate_bps(q: StreamQuality) -> u32 {
+    match q {
+        .P720Fps30 => 2_500_000
+        .P720Fps60 => 4_000_000
+        .P1080Fps30 => 4_500_000
+        .P1080Fps60 => 7_000_000
+        .SourceFps60 => 10_000_000
+    }
+}
+
+pub fn StreamQuality.label(q: StreamQuality) -> str {
+    match q {
+        .P720Fps30 => "720p 30"
+        .P720Fps60 => "720p 60"
+        .P1080Fps30 => "1080p 30"
+        .P1080Fps60 => "1080p 60"
+        .SourceFps60 => "Source 60"
+    }
+}
+
+/// CoreAudio input or output device metadata.
+@derive(Eq, Show)
+pub struct AudioDeviceInfo {
+    pub id: u32
+    pub uid: str
+    pub name: str
+    pub is_input: bool
+    pub is_default: bool
+}
+
+/// AVFoundation camera device metadata.
+@derive(Eq, Show)
+pub struct CameraDeviceInfo {
+    pub uid: str
+    pub name: str
+    pub is_default: bool
+}
+
+/// ScreenCaptureKit shareable source kind.
+@derive(Copy, Eq, Show)
+pub enum CaptureSourceKind {
+    Display
+    Window
+}
+
+/// ScreenCaptureKit display or window target.
+@derive(Eq, Show)
+pub struct CaptureSourceInfo {
+    pub id: u32
+    pub kind: CaptureSourceKind
+    pub title: str
+    pub width: u32
+    pub height: u32
+}
+
+/// Call connection lifecycle phase.
+@derive(Copy, Eq, Show)
+pub enum CallPhase {
+    Idle
+    ConnectingGateway
+    JoiningVoice
+    HandshakingUdp
+    NegotiatingDave
+    Connected
+    Reconnecting
+    LocalStudio
+    Failed
+}
+
+pub fn CallPhase.is_in_call(p: CallPhase) -> bool {
+    match p {
+        .JoiningVoice | .HandshakingUdp | .NegotiatingDave | .Connected | .Reconnecting | .LocalStudio => true
+        .Idle | .ConnectingGateway | .Failed => false
+    }
+}
+
+/// DAVE end-to-end encryption session state.
+@derive(Copy, Eq, Show)
+pub enum DaveStatus {
+    Inactive
+    PendingEpoch
+    Active
+}
+
+/// Real-time voice & video telemetry sampled at ~4 Hz.
+@derive(Show)
+pub struct CallTelemetry {
+    pub ping_ms: u32 = 0
+    pub jitter_ms: f32 = 0.0
+    pub packet_loss_pct: f32 = 0.0
+    pub audio_tx_kbps: u32 = 0
+    pub audio_rx_kbps: u32 = 0
+    pub video_tx_kbps: u32 = 0
+    pub video_rx_kbps: u32 = 0
+    pub video_w: u32 = 0
+    pub video_h: u32 = 0
+    pub video_fps: u32 = 0
+    pub audio_codec: str = "Opus 48kHz"
+    pub video_codec: str = "H.264 VT"
+    pub aead_mode: str = "aead_aes256_gcm_rtpsize"
+    pub dave_status: DaveStatus = .Inactive
+    pub dave_epoch: u64 = 0
+    pub voice_region: str = "local"
+    pub rtc_state: str = "Idle"
+}
+
+/// Active call state.
+@derive(Show)
+pub struct CallState {
+    pub generation: u64 = 0
+    pub phase: CallPhase = .Idle
+    pub guild_id: Option<str> = .None
+    pub channel_id: Option<str> = .None
+    pub channel_name: str = ""
+    pub session_id: Option<str> = .None
+    pub voice_endpoint: Option<str> = .None
+    pub voice_token: Option<str> = .None
+    pub local_ssrc: u32 = 0
+    pub video_ssrc: u32 = 0
+    pub rtx_ssrc: u32 = 0
+    pub self_mute: bool = false
+    pub self_deaf: bool = false
+    /// Whether you were muted when you deafened, which is what undeafening goes back to.
+    pub muted_before_deafen: bool = false
+    pub self_video: bool = false
+    pub self_stream: bool = false
+    pub stream_paused: bool = false
+    pub stream_key: Option<str> = .None
+    pub ptt_active: bool = false
+    pub local_mic_level: f32 = 0.0
+    pub local_speaking: bool = false
+    pub started_at_ms: u64 = 0
+    pub elapsed_secs: u64 = 0
+    pub participants: Vec<VoiceParticipant> = []
+    pub pinned_user_id: Option<str> = .None
+    pub error_message: Option<str> = .None
+    pub telemetry: CallTelemetry = CallTelemetry {}
+}
+
+/// User-configurable voice, video, and macOS notch preferences.
+@derive(Show)
+pub struct MediaPrefs {
+    pub input_mode: InputMode = .VoiceActivity
+    pub vad_threshold_db: f32 = -42.0
+    pub aec_enabled: bool = true
+    pub noise_suppression: bool = true
+    pub chimes_enabled: bool = true
+    pub mirror_self_video: bool = true
+    pub hide_from_screen_share: bool = true
+    pub notch_hover_reveal: bool = true
+    pub layout: StageLayout = .Grid
+    pub stream_quality: StreamQuality = .P1080Fps60
+    pub selected_input_device_id: u32 = 0
+    pub selected_output_device_id: u32 = 0
+    pub selected_camera_uid: str = ""
+    pub selected_capture_source_id: u32 = 0
+}
+
+/// Which secondary surface replaces the call or the launcher in the open panel.
+@derive(Copy, Eq, Show)
+pub enum ActiveSheet {
+    None
+    /// The searchable list of channels and commands. Idle, this is what the panel shows anyway.
+    Launcher
+    General
+    AudioSettings
+    VideoSettings
+    ScreenPicker
+    Diagnostics
+    SignIn
+}
+
+/// Complete immutable snapshot rendered by `dante.ui`.
+@derive(Show)
+pub struct AppSnapshot {
+    pub auth: AuthState = .SignedOut
+    pub remote_auth: RemoteAuthState = .Idle
+    pub qr_slot_ready: bool = false
+    pub guild_icon_slot_ready: bool = false
+    pub has_hardware_notch: bool = false
+    /// The camera housing in points. Nothing may be drawn inside it.
+    pub notch_w: f32 = 0.0
+    /// The housing's height, or the menu bar's on a display without one.
+    pub notch_h: f32 = 24.0
+    pub video_slot_w: [u32; 16] = [0u32; 16]
+    pub video_slot_h: [u32; 16] = [0u32; 16]
+    pub drawer: DrawerState = .Collapsed
+    pub active_sheet: ActiveSheet = .None
+    /// Opened by a click or a command, so it stays until dismissed. A hover only peeks.
+    pub held_open: bool = false
+    /// Launcher search text and its highlighted row.
+    pub query: str = ""
+    pub cursor: u32 = 0
+    /// Sign-in shows the token form in place of the phone instructions.
+    pub token_form: bool = false
+    pub guilds: Vec<GuildInfo> = []
+    pub selected_guild_id: Option<str> = .None
+    pub channels: Vec<VoiceChannelInfo> = []
+    pub audio_inputs: Vec<AudioDeviceInfo> = []
+    pub audio_outputs: Vec<AudioDeviceInfo> = []
+    pub cameras: Vec<CameraDeviceInfo> = []
+    pub capture_sources: Vec<CaptureSourceInfo> = []
+    pub call: CallState = CallState {}
+    pub prefs: MediaPrefs = MediaPrefs {}
+    pub token_draft: str = ""
+    pub token_kind_draft: TokenKind = .User
+    pub status_banner: str = "Ready"
+}
+
+/// Resolve the active Discord server/team for the menu-bar pill:
+/// 1. The server of the active voice/video call (`call.guild_id`), if in a guild call;
+/// 2. Otherwise the currently selected server (`selected_guild_id`);
+/// 3. Otherwise the user's first loaded server (`guilds[0]`).
+pub fn AppSnapshot.active_guild(s: AppSnapshot) -> Option<GuildInfo> {
+    if s.call.phase.is_in_call() {
+        if s.call.guild_id is .Some(cid) {
+            for g in s.guilds {
+                if g.id == cid {
+                    return .Some(GuildInfo {
+                        id: g.id.clone()
+                        name: g.name.clone()
+                        icon_hash: g.icon_hash.clone()
+                    })
+                }
+            }
+        }
+    }
+    if s.selected_guild_id is .Some(sid) {
+        for g in s.guilds {
+            if g.id == sid {
+                return .Some(GuildInfo {
+                    id: g.id.clone()
+                    name: g.name.clone()
+                    icon_hash: g.icon_hash.clone()
+                })
+            }
+        }
+    }
+    if s.guilds.len() > 0u64 {
+        let g = s.guilds[0]
+        return .Some(GuildInfo {
+            id: g.id.clone()
+            name: g.name.clone()
+            icon_hash: g.icon_hash.clone()
+        })
+    }
+    .None
+}
+
+/// Every user interaction emitted by UI controls, status item, or hotkeys.
+@derive(Show)
+pub enum UserIntent {
+    ToggleDrawer
+    SetDrawerState(DrawerState)
+    /// The pointer rested on the notch: open without holding.
+    Peek
+    /// Escape: clear the search, else leave the sheet, else close the panel.
+    Dismiss
+    SetQuery(str)
+    SetCursor(u32)
+    /// Move the highlight, or run what it is on. `dante.ui.resolve_intent` turns these into the
+    /// concrete intent for the state at the moment the key arrives, not the last frame drawn.
+    MoveCursor(i32)
+    RunHighlighted
+    OpenSheet(ActiveSheet)
+    SetTokenDraft(str)
+    SetTokenKindDraft(TokenKind)
+    ToggleTokenForm
+    SubmitSignIn
+    StartQrSignIn
+    CancelQrSignIn
+    SignOut
+    EnterLocalStudio
+    SelectGuild(Option<str>)
+    JoinChannel { guild_id: Option<str>, channel_id: str, channel_name: str }
+    LeaveCall
+    ToggleMute
+    ToggleDeafen
+    SetPttPressed(bool)
+    SetInputMode(InputMode)
+    SetVadThresholdDb(f32)
+    SetParticipantVolume { user_id: str, volume: f32 }
+    ToggleParticipantLocalMute(str)
+    ToggleCamera
+    SelectCamera(str)
+    StartScreenShare(u32)
+    StopScreenShare
+    ToggleScreenSharePause
+    SetStreamQuality(StreamQuality)
+    SetStageLayout(StageLayout)
+    PinParticipant(Option<str>)
+    SelectAudioInput(u32)
+    SelectAudioOutput(u32)
+    ToggleAec
+    ToggleChimes
+    ToggleMirrorSelf
+    ToggleHideFromScreenShare
+    ToggleHoverReveal
+    RefreshDevices
+    QuitApp
+    /// Internal runtime wakeup/timer signal (0=frame, 1=hover, 2=telemetry, 3=wake_pipe, 4=quit).
+    SystemTick(u8)
+}
+
+/// Events arriving from the Discord Main Gateway v10.
+@derive(Show)
+pub enum GatewayEvent {
+    Connected { session_id: str, user: AccountUser }
+    Disconnected { reason: str, will_resume: bool }
+    GuildsLoaded(Vec<GuildInfo>)
+    ChannelsLoaded(Vec<VoiceChannelInfo>)
+    /// Everyone in voice across `guild_ids`, replacing whatever was known about those servers.
+    VoiceRosterLoaded { guild_ids: Vec<str>, members: Vec<VoiceMember> }
+    VoiceStateUpdate {
+        guild_id: Option<str>
+        channel_id: Option<str>
+        user_id: str
+        display_name: str
+        session_id: str
+        self_mute: bool
+        self_deaf: bool
+        self_video: bool
+        self_stream: bool
+    }
+    VoiceServerUpdate {
+        guild_id: Option<str>
+        channel_id: Option<str>
+        endpoint: str
+        token: str
+    }
+    StreamCreated {
+        stream_key: str
+        rtc_server_id: str
+        rtc_channel_id: str
+        paused: bool
+    }
+    StreamServerUpdate {
+        stream_key: str
+        endpoint: str
+        token: str
+    }
+    StreamDeleted {
+        stream_key: str
+    }
+    RemoteAuthUpdated(RemoteAuthState)
+    RemoteAuthSucceeded { token: str }
+    AuthFailed(str)
+}
+
+/// Events arriving from the Discord Voice Gateway v8 / media workers.
+@derive(Show)
+pub enum VoiceSessionEvent {
+    UdpHandshaking { generation: u64, local_ssrc: u32, video_ssrc: u32, rtx_ssrc: u32 }
+    DaveNegotiating { generation: u64, protocol_version: u16 }
+    DaveActive { generation: u64, epoch: u64 }
+    Connected { generation: u64, aead_mode: str, voice_region: str }
+    Reconnecting { generation: u64, reason: str }
+    Failed { generation: u64, message: str }
+    RemoteSpeaking { generation: u64, user_id: str, ssrc: u32, speaking: bool }
+    RemoteVideo { generation: u64, user_id: str, video_ssrc: u32, rtx_ssrc: u32, active: bool }
+    RemoteVideoFrameReady { generation: u64, user_id: str, slot: u32 }
+    /// People the voice server says are in the call: everyone on connecting, then each arrival.
+    ParticipantsPresent { generation: u64, user_ids: Vec<str> }
+    ParticipantDisconnected { generation: u64, user_id: str }
+    TelemetrySample { generation: u64, telemetry: CallTelemetry }
+    LocalAudioLevel { level: f32, speaking: bool }
+}
+
+/// Sound cues played by `dante.audio`.
+@derive(Copy, Eq, Show)
+pub enum ChimeKind {
+    Join
+    Leave
+    Mute
+    Unmute
+    Deafen
+    Undeafen
+    Ring
+}
+
+/// Imperative side-effect commands emitted by `dante.control.Controller`.
+@derive(Show)
+pub enum ControlCommand {
+    Authenticate { token: str, kind: TokenKind }
+    StartRemoteAuth
+    CancelRemoteAuth
+    RenderQrTexture { qr_url: str }
+    ClearSavedAuth
+    SendVoiceState { guild_id: Option<str>, channel_id: Option<str>, self_mute: bool, self_deaf: bool, self_video: bool }
+    StartVoiceSession {
+        generation: u64
+        server_id: str
+        channel_id: str
+        user_id: str
+        session_id: str
+        endpoint: str
+        token: str
+        video_enabled: bool
+    }
+    StopVoiceSession { generation: u64 }
+    SendStreamCreate { guild_id: Option<str>, channel_id: str }
+    SendStreamDelete { stream_key: str }
+    SendStreamPause { stream_key: str, paused: bool }
+    ConfigureAudio {
+        active: bool
+        loopback: bool
+        muted: bool
+        deafened: bool
+        aec_enabled: bool
+        vad_threshold_db: f32
+        input_mode: InputMode
+        ptt_active: bool
+        input_device_id: u32
+        output_device_id: u32
+    }
+    SetParticipantAudio { user_id: str, volume: f32, local_muted: bool }
+    ConfigureCamera { active: bool, device_uid: str, quality: StreamQuality }
+    ConfigureScreenShare { active: bool, source_id: u32, quality: StreamQuality, paused: bool }
+    PlayChime(ChimeKind)
+    RefreshDevices
+    UpdateScreenPrivacy(bool)
+    UpdateStatusBadge { in_call: bool, muted: bool, video_on: bool, participant_count: u32 }
+}
+
+/// Compute whether outbound microphone audio should transmit right now.
+pub fn CallState.is_transmitting(c: CallState, prefs: MediaPrefs) -> bool {
+    if !c.phase.is_in_call() || c.self_mute || c.self_deaf {
+        return false
+    }
+    match prefs.input_mode {
+        .VoiceActivity => c.local_speaking
+        .PushToTalk => c.ptt_active
+    }
+}
+
+/// Format elapsed call seconds as MM:SS or HH:MM:SS.
+pub fn format_duration(secs: u64) -> str {
+    let h = secs / 3600
+    let m = (secs % 3600) / 60
+    let s = secs % 60
+    let ms = if m < 10 { "0$m" } else { "$m" }
+    let ss = if s < 10 { "0$s" } else { "$s" }
+    if h > 0 { "$h:$ms:$ss" } else { "$ms:$ss" }
+}

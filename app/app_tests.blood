@@ -1,0 +1,66 @@
+namespace dante.app
+
+test "end-to-end headless smoke initializes notch runner media bridge and UI" {
+    provide {
+        std.Unsafe,
+        std.sys.Host,
+        ui.WindowHost,
+        ui.MacUnsafeHost,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+        objc.DarwinAutoreleasePool,
+        objc.ClassRuntime,
+        objc.BlockSys,
+        objc.DarwinBlockRuntime,
+        dante.audio.RingSys,
+        dante.audio.AudioUnitSys,
+        dante.audio.OpusSys,
+        dante.audio.CoreAudioSys,
+        dante.audio.CoreFoundationSys,
+        dante.video.CvSys,
+        dante.video.AvSys,
+        dante.video.ScSys,
+    } {
+        assert run_headless_smoke()
+    }
+}
+
+test "the sensitivity marker sits where the engine reports sound of that loudness" {
+    for amplitude in [0.004f32, 0.02f32, 0.1f32] {
+        let chunk = Vec.filled<f32>(960u64, amplitude)
+        let mic = dante.audio.MicProcessor.new()
+        let reading = mic.process(chunk)
+        assert (dante.ui.threshold_fraction(reading.level_db) - reading.level).abs() < 0.001
+    }
+}
+
+test "a burst of gateway events reaches the app whole and in order, and quitting never waits for it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, dante.mac.WakePipeSys } {
+        let source = std.sync.Channel.new<dante.model.GatewayEvent>(4u64)
+        defer std.sync.Channel.release(move source)
+        let app = std.sync.Channel.new<DiscordWorkerEvent>(4u64)
+        defer std.sync.Channel.release(move app)
+        let sink = app.sink()
+        defer std.sync.Sink.release(move sink)
+        let wrong = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move wrong)
+        scope {
+            let reader = fork {
+                for i in 0u64..60u64 {
+                    let got = app.recv_timeout(2_000_000_000u64)
+                    let fine = if got.ok() is .Some(.Gateway(.AuthFailed(text))) { text == "${i}" } else { false }
+                    if !fine { wrong.with({ a => let _ = a.fetch_add(1u64, .AcqRel) }) }
+                }
+            }
+            for i in 0u64..60u64 { assert relay_event(source, sink, .AuthFailed("${i}"), -1i32) }
+            let _ = std.tasks.Task.join(move reader)
+        }
+        assert wrong.with({ a => a.load(.Acquire) }) == 0u64
+        // Nobody is reading any more. Fill the queue, then quit.
+        while sink.try_send(.Gateway(.AuthFailed("x"))).is_ok() {}
+        source.close()
+        assert !relay_event(source, sink, .AuthFailed("late"), -1i32)
+    }
+}

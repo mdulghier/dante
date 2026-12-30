@@ -1,0 +1,389 @@
+namespace dante.rtp
+
+/// An RFC 6184 H.264 RTP payload chunk and its RTP marker flag.
+@derive(Eq, Show)
+pub struct H264RtpPayload {
+    pub bytes: Vec<u8>
+    pub marker: bool
+}
+
+priv fn push_start_code(mut out: Vec<u8>) {
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x00u8)
+    out.push(0x01u8)
+}
+
+priv fn strip_leading_start_code(nalu: [u8]) -> [u8] {
+    if nalu.len() >= 4 && nalu[0] == 0 && nalu[1] == 0 && nalu[2] == 0 && nalu[3] == 1 {
+        return nalu[4..]
+    }
+    if nalu.len() >= 3 && nalu[0] == 0 && nalu[1] == 0 && nalu[2] == 1 {
+        return nalu[3..]
+    }
+    nalu
+}
+
+/// Find the start index and start-code length (3 or 4) of the next Annex-B start code at or after `from`.
+/// Returns `(pos, sc_len)` where `sc_len == 0` means no start code was found.
+priv fn find_start_code(data: [u8], from: u64) -> (u64, u64) {
+    let n = data.len()
+    let i = from
+    while i + 2 < n {
+        if data[i] == 0u8 && data[i + 1] == 0u8 {
+            if data[i + 2] == 1u8 {
+                return (i, 3)
+            }
+            if i + 3 < n && data[i + 2] == 0u8 && data[i + 3] == 1u8 {
+                return (i, 4)
+            }
+        }
+        i += 1
+    }
+    (n, 0)
+}
+
+/// Split an Annex-B byte stream (3-byte `00 00 01` and/or 4-byte `00 00 00 01` start codes)
+/// into individual raw NAL units (without start codes).
+pub fn split_annexb_nalus(annexb: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let n = annexb.len()
+    if n == 0 {
+        return out
+    }
+    let (first_pos, first_sc) = find_start_code(annexb, 0)
+    if first_sc == 0 {
+        // No start code found: treat entire buffer as a single raw NALU if non-empty.
+        let single: Vec<u8> = Vec.with_capacity_u8(n)
+        single.push_bytes(annexb)
+        out.push(move single)
+        return out
+    }
+    let cur = first_pos + first_sc
+    while cur < n {
+        let (next_pos, next_sc) = find_start_code(annexb, cur)
+        let end = next_pos
+        if end > cur {
+            let nalu: Vec<u8> = Vec.with_capacity_u8(end - cur)
+            nalu.push_bytes(annexb[cur..end])
+            out.push(move nalu)
+        }
+        if next_sc == 0 {
+            break
+        }
+        cur = next_pos + next_sc
+    }
+    out
+}
+
+/// Convert 4-byte length-prefixed AVCC H.264 NAL units into an Annex-B byte stream,
+/// prepending `sps` and `pps` when provided and not already present in `avcc`.
+pub fn avcc_to_annexb(avcc: [u8], sps: [u8], pps: [u8]) -> Vec<u8> {
+    let clean_sps = strip_leading_start_code(sps)
+    let clean_pps = strip_leading_start_code(pps)
+
+    // Inspect AVCC NAL types first to avoid duplicating SPS (7) / PPS (8).
+    let has_sps = false
+    let has_pps = false
+    let scan: u64 = 0
+    while scan + 4 <= avcc.len() {
+        let nalu_len = std.bytes.load_u32_be(avcc, scan).to_u64()
+        scan += 4
+        if nalu_len == 0 || scan + nalu_len > avcc.len() {
+            break
+        }
+        let ntype = avcc[scan] & 0x1F
+        if ntype == 7u8 { has_sps = true }
+        if ntype == 8u8 { has_pps = true }
+        scan += nalu_len
+    }
+
+    let out: Vec<u8> = Vec.with_capacity_u8(avcc.len() + clean_sps.len() + clean_pps.len() + 16)
+    if !clean_sps.is_empty() && !has_sps {
+        push_start_code(mut out)
+        out.push_bytes(clean_sps)
+    }
+    if !clean_pps.is_empty() && !has_pps {
+        push_start_code(mut out)
+        out.push_bytes(clean_pps)
+    }
+
+    let pos: u64 = 0
+    while pos + 4 <= avcc.len() {
+        let nalu_len = std.bytes.load_u32_be(avcc, pos).to_u64()
+        pos += 4
+        if nalu_len == 0 || pos + nalu_len > avcc.len() {
+            break
+        }
+        push_start_code(mut out)
+        out.push_bytes(avcc[pos..(pos + nalu_len)])
+        pos += nalu_len
+    }
+    out
+}
+
+/// Convert an Annex-B H.264 byte stream into 4-byte big-endian length-prefixed AVCC format.
+pub fn annexb_to_avcc(annexb: [u8]) -> Vec<u8> {
+    let nalus = split_annexb_nalus(annexb)
+    let out: Vec<u8> = Vec.with_capacity_u8(annexb.len() + 16)
+    for nalu in nalus {
+        if !nalu.is_empty() {
+            out.push_u32_be(nalu.len().to_u32())
+            out.push_bytes(nalu.view_of())
+        }
+    }
+    out
+}
+
+/// Packetize an Annex-B H.264 access unit into RFC 6184 RTP payloads obeying `mtu`:
+/// - Small consecutive NALUs (e.g. SPS + PPS) are aggregated into STAP-A (type 24).
+/// - Single NALUs fitting within `mtu` are emitted as Single NAL Unit packets (types 1..23).
+/// - Oversized NALUs are fragmented into FU-A packets (type 28) with Start/End bits.
+/// - `marker` is set to `true` only on the final packet of the access unit.
+pub fn packetize_h264_annexb(annexb: [u8], mtu: u64) -> Vec<H264RtpPayload> {
+    let max_payload: u64 = if mtu < 3 { 3 } else { mtu }
+    let nalus = split_annexb_nalus(annexb)
+    let out: Vec<H264RtpPayload> = []
+    let count = nalus.len()
+    let i: u64 = 0
+
+    while i < count {
+        let nalu = nalus[i].view_of()
+        if nalu.is_empty() {
+            i += 1
+            continue
+        }
+        let nalu_len = nalu.len()
+
+        // Try STAP-A (type 24) when at least 2 consecutive small NALUs fit in one packet.
+        if i + 1 < count {
+            let next_len = nalus[i + 1].len()
+            if nalu_len <= 65535 && next_len > 0 && next_len <= 65535
+                && (1u64 + 2u64 + nalu_len + 2u64 + next_len) <= max_payload
+            {
+                let stap: Vec<u8> = Vec.with_capacity_u8(max_payload)
+                let f_bit: u8 = 0
+                let max_nri: u8 = 0
+                stap.push(24u8) // Placeholder for STAP-A header byte.
+                let used: u64 = 1
+                let j = i
+                while j < count {
+                    let cur = nalus[j].view_of()
+                    if cur.is_empty() {
+                        j += 1
+                        continue
+                    }
+                    let needed = 2u64 + cur.len()
+                    if cur.len() > 65535 || used + needed > max_payload {
+                        break
+                    }
+                    let hdr = cur[0]
+                    f_bit = f_bit | (hdr & 0x80)
+                    let nri = hdr & 0x60
+                    if nri > max_nri {
+                        max_nri = nri
+                    }
+                    stap.push_u16_be(cur.len().to_u16())
+                    stap.push_bytes(cur)
+                    used += needed
+                    j += 1
+                }
+                stap[0] = f_bit | max_nri | 24u8
+                out.push(H264RtpPayload { bytes: move stap, marker: false })
+                i = j
+                continue
+            }
+        }
+
+        // Single NAL Unit packet.
+        if nalu_len <= max_payload {
+            let pkt: Vec<u8> = Vec.with_capacity_u8(nalu_len)
+            pkt.push_bytes(nalu)
+            out.push(H264RtpPayload { bytes: move pkt, marker: false })
+            i += 1
+            continue
+        }
+
+        // FU-A fragmentation (type 28).
+        let nal_hdr = nalu[0]
+        let fnri = nal_hdr & 0xE0
+        let nal_type = nal_hdr & 0x1F
+        let fu_indicator: u8 = fnri | 28u8
+        let chunk_cap = max_payload - 2
+        let offset: u64 = 1
+        let first = true
+
+        while offset < nalu_len {
+            let rem = nalu_len - offset
+            let chunk_len = if rem > chunk_cap { chunk_cap } else { rem }
+            let last = (offset + chunk_len) >= nalu_len
+            let fu_hdr: u8 = nal_type
+                | (if first { 0x80u8 } else { 0u8 })
+                | (if last { 0x40u8 } else { 0u8 })
+            let pkt: Vec<u8> = Vec.with_capacity_u8(2 + chunk_len)
+            pkt.push(fu_indicator)
+            pkt.push(fu_hdr)
+            pkt.push_bytes(nalu[offset..(offset + chunk_len)])
+            out.push(H264RtpPayload { bytes: move pkt, marker: false })
+            offset += chunk_len
+            first = false
+        }
+        i += 1
+    }
+
+    if !out.is_empty() {
+        let last_idx = out.len() - 1
+        out[last_idx].marker = true
+    }
+    out
+}
+
+priv fn u16_wrapping_next(seq: u16) -> u16 {
+    if seq == 65535u16 { 0u16 } else { seq + 1u16 }
+}
+
+/// Stateful RFC 6184 H.264 RTP depacketizer.
+/// Reassembles Single NAL, STAP-A, and FU-A payloads into complete Annex-B access units
+/// emitted when RTP `marker == true`. Incomplete or sequence-broken FU-A chains are dropped cleanly.
+pub struct H264Depacketizer {
+    priv au_buf: Vec<u8>
+    priv fu_buf: Vec<u8>
+    priv in_fu: bool
+    priv fu_corrupted: bool
+    priv last_seq: Option<u16>
+    pub dropped_fragments: u64
+}
+
+pub fn H264Depacketizer.new() -> H264Depacketizer {
+    H264Depacketizer {
+        au_buf: []
+        fu_buf: []
+        in_fu: false
+        fu_corrupted: false
+        last_seq: .None
+        dropped_fragments: 0
+    }
+}
+
+pub fn H264Depacketizer.reset(mut d: H264Depacketizer) {
+    d.au_buf.clear()
+    d.fu_buf.clear()
+    d.in_fu = false
+    d.fu_corrupted = false
+    d.last_seq = .None
+}
+
+priv fn abort_incomplete_fu(mut d: H264Depacketizer) {
+    if d.in_fu {
+        d.fu_buf.clear()
+        d.in_fu = false
+        d.fu_corrupted = false
+        d.dropped_fragments += 1
+    }
+}
+
+/// Feed an RTP H.264 payload with its sequence number and marker bit.
+/// Returns `.Some(annexb_access_unit)` when `marker == true` and at least one complete NALU was reassembled.
+pub fn H264Depacketizer.push_packet(mut d: H264Depacketizer, seq: u16, marker: bool, payload: [u8]) -> Option<Vec<u8>> {
+    // Detect dropped packets mid-FU-A via sequence discontinuity.
+    if d.in_fu {
+        match d.last_seq {
+            .Some(prev) => {
+                if u16_wrapping_next(prev) != seq {
+                    d.fu_buf.clear()
+                    d.fu_corrupted = true
+                    d.dropped_fragments += 1
+                }
+            }
+            .None => {}
+        }
+    }
+    d.last_seq = .Some(seq)
+
+    if !payload.is_empty() {
+        let nal_type = payload[0] & 0x1F
+        if nal_type >= 1u8 && nal_type <= 23u8 {
+            abort_incomplete_fu(mut d)
+            push_start_code(mut d.au_buf)
+            d.au_buf.push_bytes(payload)
+        } else if nal_type == 24u8 {
+            // STAP-A
+            abort_incomplete_fu(mut d)
+            let pos: u64 = 1
+            while pos + 2 <= payload.len() {
+                let nalu_len = std.bytes.load_u16_be(payload, pos).to_u64()
+                pos += 2
+                if nalu_len == 0 || pos + nalu_len > payload.len() {
+                    d.dropped_fragments += 1
+                    break
+                }
+                push_start_code(mut d.au_buf)
+                d.au_buf.push_bytes(payload[pos..(pos + nalu_len)])
+                pos += nalu_len
+            }
+        } else if nal_type == 28u8 {
+            // FU-A
+            if payload.len() < 2 {
+                abort_incomplete_fu(mut d)
+                d.dropped_fragments += 1
+            } else {
+                let fu_indicator = payload[0]
+                let fu_header = payload[1]
+                let start_bit = (fu_header & 0x80) != 0
+                let end_bit = (fu_header & 0x40) != 0
+                let orig_type = fu_header & 0x1F
+
+                if start_bit {
+                    if d.in_fu && !d.fu_corrupted {
+                        d.dropped_fragments += 1
+                    }
+                    d.fu_buf.clear()
+                    d.fu_buf.push((fu_indicator & 0xE0) | orig_type)
+                    if payload.len() > 2 {
+                        d.fu_buf.push_bytes(payload[2..])
+                    }
+                    d.in_fu = true
+                    d.fu_corrupted = false
+                    if end_bit {
+                        push_start_code(mut d.au_buf)
+                        d.au_buf.push_bytes(d.fu_buf.view_of())
+                        d.fu_buf.clear()
+                        d.in_fu = false
+                    }
+                } else {
+                    if !d.in_fu || d.fu_corrupted {
+                        d.dropped_fragments += 1
+                        if end_bit {
+                            d.in_fu = false
+                            d.fu_corrupted = false
+                        }
+                    } else {
+                        if payload.len() > 2 {
+                            d.fu_buf.push_bytes(payload[2..])
+                        }
+                        if end_bit {
+                            push_start_code(mut d.au_buf)
+                            d.au_buf.push_bytes(d.fu_buf.view_of())
+                            d.fu_buf.clear()
+                            d.in_fu = false
+                        }
+                    }
+                }
+            }
+        } else {
+            abort_incomplete_fu(mut d)
+            d.dropped_fragments += 1
+        }
+    }
+
+    if marker {
+        abort_incomplete_fu(mut d)
+        if !d.au_buf.is_empty() {
+            let out: Vec<u8> = Vec.with_capacity_u8(d.au_buf.len())
+            out.push_bytes(d.au_buf.view_of())
+            d.au_buf.clear()
+            return .Some(move out)
+        }
+    }
+    .None
+}

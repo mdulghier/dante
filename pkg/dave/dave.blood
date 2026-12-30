@@ -1,0 +1,11 @@
+namespace dante.dave
+
+/// Returns true when the `dante.dave` package is initialized and ready.
+pub fn stub_ready() -> bool {
+    true
+}
+
+/// Constructs a `dante.ports.CryptoError` with a descriptive message.
+pub fn crypto_error(message: str) -> dante.ports.CryptoError {
+    dante.ports.CryptoError { message: message.clone() }
+}

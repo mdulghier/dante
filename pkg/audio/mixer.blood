@@ -1,0 +1,283 @@
+namespace dante.audio
+
+/// Soft-clipping cubic limiter preventing harsh digital clipping when multiple speakers
+/// talk simultaneously.
+/// - Exact unity gain for `|x| <= 0.75` (zero distortion for normal levels).
+/// - C1-smooth monotonic cubic knee for `0.75 < |x| < 1.5`.
+/// - Hard ceiling at `±1.0` for `|x| >= 1.5`.
+pub fn soft_limit_sample(x: f32) -> f32 {
+    if !std.f32.is_finite(x) { return 0.0f32 }
+    let sign: f32 = if x < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let ax = std.f32.abs(x)
+    if ax <= 0.75f32 {
+        return x
+    }
+    if ax >= 1.5f32 {
+        return sign
+    }
+    let u = (ax - 0.75f32) / 0.75f32
+    let knee = 0.25f32 * u * u * u - 0.75f32 * u * u + 0.75f32 * u
+    sign * (0.75f32 + knee)
+}
+
+/// Per-participant decoded stereo stream state inside `AudioMixer`.
+pub struct ParticipantStream {
+    pub user_id: str
+    pub ssrc: u32
+    pub volume: f32
+    pub local_muted: bool
+    pub pcm: Vec<f32>
+    pub has_audio: bool
+    pub level: f32
+}
+
+/// Create a participant stream with unity volume (`1.0`) and a 960-frame stereo buffer.
+pub fn ParticipantStream.new(user_id: str, ssrc: u32) -> ParticipantStream {
+    ParticipantStream {
+        user_id: user_id.clone()
+        ssrc
+        volume: 1.0f32
+        local_muted: false
+        pcm: Vec.filled(SAMPLES_PER_PACKET, 0.0f32)
+        has_audio: false
+        level: 0.0f32
+    }
+}
+
+/// Set per-user linear gain clamped to `[0.0, 2.0]` (0%..200%).
+pub fn ParticipantStream.set_volume(mut s: ParticipantStream, volume: f32) {
+    s.volume = audio.clamp_f32(volume, 0.0f32, 2.0f32)
+}
+
+/// Set local mute state for this participant.
+pub fn ParticipantStream.set_local_muted(mut s: ParticipantStream, muted: bool) {
+    s.local_muted = muted
+}
+
+/// Copy the latest decoded 960-frame stereo PCM into this participant's stream buffer.
+pub fn ParticipantStream.push_frame(mut s: ParticipantStream, samples: [f32]) {
+    let n = if samples.len() < s.pcm.len() { samples.len() } else { s.pcm.len() }
+    let i: u64 = 0u64
+    while i < n {
+        s.pcm[i] = samples[i]
+        i += 1u64
+    }
+    while i < s.pcm.len() {
+        s.pcm[i] = 0.0f32
+        i += 1u64
+    }
+    let db = audio.level_db(samples)
+    s.level = audio.clamp_f32((db + 60.0f32) / 60.0f32, 0.0f32, 1.0f32)
+    s.has_audio = n > 0u64
+}
+
+/// Multi-participant stereo mixer combining active unmuted speakers, per-user gain,
+/// call chimes, and a cubic soft-clipping limiter.
+pub struct AudioMixer {
+    pub participants: Vec<ParticipantStream>
+    pub chime_player: ChimePlayer
+    pub master_volume: f32
+    pub deafened: bool
+}
+
+/// Create an empty `AudioMixer` with unity master volume.
+pub fn AudioMixer.new() -> AudioMixer {
+    AudioMixer {
+        participants: []
+        chime_player: ChimePlayer.new()
+        master_volume: 1.0f32
+        deafened: false
+    }
+}
+
+/// Add a participant stream or update its SSRC if `user_id` is already present.
+pub fn AudioMixer.upsert_participant(mut m: AudioMixer, user_id: str, ssrc: u32) {
+    for i in 0u64..m.participants.len() {
+        if m.participants[i].user_id == user_id {
+            m.participants[i].ssrc = ssrc
+            return
+        }
+    }
+    m.participants.push(ParticipantStream.new(user_id, ssrc))
+}
+
+/// Remove a participant stream by `user_id`.
+pub fn AudioMixer.remove_participant(mut m: AudioMixer, user_id: str) {
+    let prev = std.mem.take(mut m.participants)
+    let kept: Vec<ParticipantStream> = []
+    for p in move prev {
+        if p.user_id != user_id {
+            kept.push(move p)
+        }
+    }
+    m.participants = move kept
+}
+
+/// Update per-user gain (`0.0..2.0`) and local mute flag.
+pub fn AudioMixer.set_participant_audio(mut m: AudioMixer, user_id: str, volume: f32, local_muted: bool) {
+    for i in 0u64..m.participants.len() {
+        if m.participants[i].user_id == user_id {
+            m.participants[i].volume = audio.clamp_f32(volume, 0.0f32, 2.0f32)
+            m.participants[i].local_muted = local_muted
+            return
+        }
+    }
+    let p = ParticipantStream.new(user_id, 0u32)
+    p.set_volume(volume)
+    p.set_local_muted(local_muted)
+    m.participants.push(move p)
+}
+
+/// Feed a decoded stereo PCM frame for a participant identified by `ssrc`.
+pub fn AudioMixer.push_participant_pcm(mut m: AudioMixer, ssrc: u32, samples: [f32]) {
+    for i in 0u64..m.participants.len() {
+        if m.participants[i].ssrc == ssrc {
+            ParticipantStream.push_frame(mut m.participants[i], samples)
+            return
+        }
+    }
+}
+
+/// Feed a decoded stereo PCM frame for a participant identified by `user_id`.
+pub fn AudioMixer.push_participant_pcm_by_user(mut m: AudioMixer, user_id: str, samples: [f32]) {
+    for i in 0u64..m.participants.len() {
+        if m.participants[i].user_id == user_id {
+            ParticipantStream.push_frame(mut m.participants[i], samples)
+            return
+        }
+    }
+}
+
+/// Trigger a call chime to be mixed into subsequent output frames.
+pub fn AudioMixer.trigger_chime(mut m: AudioMixer, kind: dante.model.ChimeKind) {
+    m.chime_player.trigger(kind)
+}
+
+/// Mix all active unmuted participants and active chime playback directly into `out`
+/// (interleaved stereo float32) and apply the cubic soft-clipping limiter.
+pub fn AudioMixer.mix_into(mut m: AudioMixer, bank: ChimeBank, mut out: [f32]) {
+    let n = out.len()
+    let z: u64 = 0u64
+    while z < n {
+        out[z] = 0.0f32
+        z += 1u64
+    }
+
+    if !m.deafened {
+        let p_count = m.participants.len()
+        let p_idx: u64 = 0u64
+        while p_idx < p_count {
+            if m.participants[p_idx].has_audio && !m.participants[p_idx].local_muted {
+                let gain = audio.clamp_f32(m.participants[p_idx].volume, 0.0f32, 2.0f32)
+                if gain > 0.0f32 {
+                    let src_len = m.participants[p_idx].pcm.len()
+                    let limit = if n < src_len { n } else { src_len }
+                    let i: u64 = 0u64
+                    while i < limit {
+                        out[i] = out[i] + m.participants[p_idx].pcm[i] * gain
+                        i += 1u64
+                    }
+                }
+            }
+            m.participants[p_idx].has_audio = false
+            p_idx += 1u64
+        }
+    } else {
+        for i in 0u64..m.participants.len() {
+            m.participants[i].has_audio = false
+        }
+    }
+
+    m.chime_player.mix_into(bank, mut out)
+
+    let master = audio.clamp_f32(m.master_volume, 0.0f32, 2.0f32)
+    let k: u64 = 0u64
+    while k < n {
+        out[k] = soft_limit_sample(out[k] * master)
+        k += 1u64
+    }
+}
+
+/// Mix a new `frame_count`-frame stereo buffer (default 960 frames = 1920 samples).
+pub fn AudioMixer.mix_frame(mut m: AudioMixer, bank: ChimeBank, frame_count: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(frame_count * 2u64, 0.0f32)
+    m.mix_into(bank, mut out)
+    out
+}
+
+/// Output of one microphone analysis frame (VU meter + dBFS + VAD state).
+@derive(Copy, Show)
+pub struct MicReading {
+    pub level: f32
+    pub level_db: f32
+    pub peak: f32
+    pub rms: f32
+    pub speaking: bool
+}
+
+/// Microphone level meter and Voice Activity Detector (VAD) with hangover smoothing.
+pub struct MicProcessor {
+    pub threshold_db: f32
+    pub hangover_frames: u32
+    pub hangover_remaining: u32
+    pub speaking: bool
+    pub smoothed_level: f32
+    pub last_db: f32
+}
+
+/// Create a `MicProcessor` with Discord-friendly defaults (`-42.0 dBFS`, `12` hangover frames / ~240 ms).
+pub fn MicProcessor.new() -> MicProcessor {
+    MicProcessor.with_config(-42.0f32, 12u32)
+}
+
+/// Create a `MicProcessor` with custom VAD threshold (dBFS) and hangover frame count.
+pub fn MicProcessor.with_config(threshold_db: f32, hangover_frames: u32) -> MicProcessor {
+    MicProcessor {
+        threshold_db
+        hangover_frames
+        hangover_remaining: 0u32
+        speaking: false
+        smoothed_level: 0.0f32
+        last_db: -120.0f32
+    }
+}
+
+/// Update VAD threshold in dBFS (clamped to `[-90.0, 0.0]`).
+pub fn MicProcessor.set_threshold_db(mut p: MicProcessor, threshold_db: f32) {
+    p.threshold_db = audio.clamp_f32(threshold_db, -90.0f32, 0.0f32)
+}
+
+/// Analyze one microphone PCM chunk using Blood's `audio.measure_chunk` and `audio.level_db`,
+/// updating normalized VU level (`0.0..1.0`) and VAD speaking state with hangover.
+pub fn MicProcessor.process(mut p: MicProcessor, samples: [f32]) -> MicReading {
+    let metrics = audio.measure_chunk(samples)
+    let db = audio.level_db(samples)
+    let norm = audio.clamp_f32((db + 60.0f32) / 60.0f32, 0.0f32, 1.0f32)
+    if norm >= p.smoothed_level {
+        p.smoothed_level = norm
+    } else {
+        p.smoothed_level = p.smoothed_level * 0.65f32 + norm * 0.35f32
+        if p.smoothed_level < 0.001f32 {
+            p.smoothed_level = 0.0f32
+        }
+    }
+    p.last_db = db
+
+    if db >= p.threshold_db {
+        p.speaking = true
+        p.hangover_remaining = p.hangover_frames
+    } else if p.hangover_remaining > 0u32 {
+        p.hangover_remaining -= 1u32
+        p.speaking = true
+    } else {
+        p.speaking = false
+    }
+
+    MicReading {
+        level: p.smoothed_level
+        level_db: db
+        peak: metrics.peak
+        rms: metrics.rms
+        speaking: p.speaking
+    }
+}

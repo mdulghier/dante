@@ -1,0 +1,242 @@
+namespace dante.audio
+
+/// Opus VOIP application mode (`OPUS_APPLICATION_VOIP`).
+pub const OPUS_APPLICATION_VOIP: i32 = 2048i32
+
+/// Opus encoder CTL request codes (`opus_defines.h`).
+pub const OPUS_SET_BITRATE_REQUEST: i32 = 4002i32
+pub const OPUS_SET_INBAND_FEC_REQUEST: i32 = 4012i32
+pub const OPUS_SET_PACKET_LOSS_PERC_REQUEST: i32 = 4014i32
+
+/// Maximum Discord Opus packet buffer size in bytes.
+pub const OPUS_MAX_PACKET_BYTES: u64 = 4000u64
+
+/// Standard Discord 3-byte Opus silence frame sent at the end of a talk spurt.
+pub const OPUS_SILENCE_PACKET: [u8; 3] = [0xF8u8, 0xFFu8, 0xFEu8]
+
+/// Number of silence tail frames Discord expects after stopping speech transmission.
+pub const SILENCE_TAIL_FRAMES: u32 = 5u32
+
+/// Opaque native handle to a `libopus` `OpusEncoder`.
+@derive(Copy)
+@repr(transparent)
+pub struct OpusEncHandle {
+    priv raw: u64
+}
+
+/// Opaque native handle to a `libopus` `OpusDecoder`.
+@derive(Copy)
+@repr(transparent)
+pub struct OpusDecHandle {
+    priv raw: u64
+}
+
+/// Direct FFI bindings to Homebrew `libopus`.
+pub shareable extern service OpusSys {
+    fn encoder_create(fs: i32, channels: i32, application: i32, mut err: i32) -> Option<OpusEncHandle> = "opus_encoder_create"
+    fn encoder_destroy(st: OpusEncHandle) = "opus_encoder_destroy"
+    fn encode_float(st: OpusEncHandle, @ptr pcm: [f32], frame_size: i32, @ptr mut data: [u8], max_data_bytes: i32) -> i32 = "opus_encode_float"
+    fn encoder_ctl_i32(st: OpusEncHandle, request: i32, ...value: i32) -> i32 = "opus_encoder_ctl"
+    fn decoder_create(fs: i32, channels: i32, mut err: i32) -> Option<OpusDecHandle> = "opus_decoder_create"
+    fn decoder_destroy(st: OpusDecHandle) = "opus_decoder_destroy"
+    fn decode_float(st: OpusDecHandle, @ptr data: Option<[u8]>, len: i32, @ptr mut pcm: [f32], frame_size: i32, decode_fec: i32) -> i32 = "opus_decode_float"
+    fn get_version_string() -> std.ffi.CStr = "opus_get_version_string"
+}
+
+/// Return the linked `libopus` version string (e.g. `"libopus 1.6.1"`).
+pub fn opus_version() -> str needs { OpusSys } {
+    let cstr = OpusSys.get_version_string()
+    cstr.to_str() ?? "libopus"
+}
+
+/// 48 kHz stereo VOIP Opus encoder producing 20 ms packets (960 frames/channel).
+pub struct OpusEncoder {
+    priv handle: Option<OpusEncHandle>
+    pub sample_rate: i32
+    pub channels: i32
+    pub frame_size: i32
+}
+
+/// Create a 48 kHz stereo VOIP Opus encoder with default Discord-friendly tuning
+/// (64 kbps, in-band FEC enabled, 5% expected packet loss).
+pub fn OpusEncoder.new() -> OpusEncoder needs { OpusSys } fails { dante.ports.MediaError } {
+    let enc = OpusEncoder.new_with(48000i32, 2i32, OPUS_APPLICATION_VOIP)?
+    enc.set_bitrate(64000i32)?
+    enc.set_inband_fec(true)?
+    enc.set_packet_loss_perc(5i32)?
+    enc
+}
+
+/// Create an Opus encoder with explicit sample rate, channel count, and application mode.
+pub fn OpusEncoder.new_with(sample_rate: i32, channels: i32, application: i32) -> OpusEncoder needs { OpusSys } fails { dante.ports.MediaError } {
+    let err: i32 = 0i32
+    let h_opt = OpusSys.encoder_create(sample_rate, channels, application, mut err)
+    if err != 0i32 {
+        fail dante.ports.MediaError { message: "opus_encoder_create failed with error $err" }
+    }
+    let .Some(h) = h_opt else {
+        fail dante.ports.MediaError { message: "opus_encoder_create returned null" }
+    }
+    let frame_size = (sample_rate / 50i32)
+    OpusEncoder { handle: .Some(h), sample_rate, channels, frame_size }
+}
+
+/// Set target encoder bitrate in bits per second (e.g. 64000 or 96000).
+pub fn OpusEncoder.set_bitrate(enc: OpusEncoder, bitrate_bps: i32) needs { OpusSys } fails { dante.ports.MediaError } {
+    let .Some(h) = enc.handle else {
+        fail dante.ports.MediaError { message: "OpusEncoder is closed" }
+    }
+    let rc = OpusSys.encoder_ctl_i32(h, OPUS_SET_BITRATE_REQUEST, bitrate_bps)
+    if rc < 0i32 {
+        fail dante.ports.MediaError { message: "opus_encoder_ctl(SET_BITRATE) failed: $rc" }
+    }
+}
+
+/// Enable or disable Opus in-band Forward Error Correction (FEC).
+pub fn OpusEncoder.set_inband_fec(enc: OpusEncoder, enabled: bool) needs { OpusSys } fails { dante.ports.MediaError } {
+    let .Some(h) = enc.handle else {
+        fail dante.ports.MediaError { message: "OpusEncoder is closed" }
+    }
+    let flag: i32 = if enabled { 1i32 } else { 0i32 }
+    let rc = OpusSys.encoder_ctl_i32(h, OPUS_SET_INBAND_FEC_REQUEST, flag)
+    if rc < 0i32 {
+        fail dante.ports.MediaError { message: "opus_encoder_ctl(SET_INBAND_FEC) failed: $rc" }
+    }
+}
+
+/// Configure expected packet loss percentage `[0..100]` for Opus FEC allocation.
+pub fn OpusEncoder.set_packet_loss_perc(enc: OpusEncoder, perc: i32) needs { OpusSys } fails { dante.ports.MediaError } {
+    let .Some(h) = enc.handle else {
+        fail dante.ports.MediaError { message: "OpusEncoder is closed" }
+    }
+    let clamped = if perc < 0i32 { 0i32 } else if perc > 100i32 { 100i32 } else { perc }
+    let rc = OpusSys.encoder_ctl_i32(h, OPUS_SET_PACKET_LOSS_PERC_REQUEST, clamped)
+    if rc < 0i32 {
+        fail dante.ports.MediaError { message: "opus_encoder_ctl(SET_PACKET_LOSS_PERC) failed: $rc" }
+    }
+}
+
+/// Encode one 20 ms interleaved float32 PCM frame (`frame_size * channels` samples) into Opus bytes.
+pub fn OpusEncoder.encode(enc: OpusEncoder, pcm: [f32]) -> Vec<u8> needs { OpusSys } fails { dante.ports.MediaError } {
+    let .Some(h) = enc.handle else {
+        fail dante.ports.MediaError { message: "OpusEncoder is closed" }
+    }
+    let expected = (enc.frame_size * enc.channels).to_u64()
+    if pcm.len() != expected {
+        fail dante.ports.MediaError { message: "OpusEncoder.encode expected $expected samples, got ${pcm.len()}" }
+    }
+    let out: Vec<u8> = Vec.filled(OPUS_MAX_PACKET_BYTES, 0u8)
+    let written = OpusSys.encode_float(h, pcm, enc.frame_size, mut out, OPUS_MAX_PACKET_BYTES.to_i32())
+    if written < 0i32 {
+        fail dante.ports.MediaError { message: "opus_encode_float failed: $written" }
+    }
+    out.truncate(written.to_u64())
+    out
+}
+
+/// Destroy the native `OpusEncoder` instance.
+pub fn OpusEncoder.close(move enc: OpusEncoder) needs { OpusSys } {
+    if enc.handle is .Some(h) {
+        OpusSys.encoder_destroy(h)
+    }
+}
+
+/// 48 kHz stereo Opus decoder supporting normal decode, in-band FEC, and PLC.
+pub struct OpusDecoder {
+    priv handle: Option<OpusDecHandle>
+    pub sample_rate: i32
+    pub channels: i32
+    pub frame_size: i32
+}
+
+/// Create a 48 kHz stereo Opus decoder.
+pub fn OpusDecoder.new() -> OpusDecoder needs { OpusSys } fails { dante.ports.MediaError } {
+    OpusDecoder.new_with(48000i32, 2i32)?
+}
+
+/// Create an Opus decoder with explicit sample rate and channel count.
+pub fn OpusDecoder.new_with(sample_rate: i32, channels: i32) -> OpusDecoder needs { OpusSys } fails { dante.ports.MediaError } {
+    let err: i32 = 0i32
+    let h_opt = OpusSys.decoder_create(sample_rate, channels, mut err)
+    if err != 0i32 {
+        fail dante.ports.MediaError { message: "opus_decoder_create failed with error $err" }
+    }
+    let .Some(h) = h_opt else {
+        fail dante.ports.MediaError { message: "opus_decoder_create returned null" }
+    }
+    let frame_size = (sample_rate / 50i32)
+    OpusDecoder { handle: .Some(h), sample_rate, channels, frame_size }
+}
+
+/// Decode an Opus packet into interleaved float32 PCM samples.
+pub fn OpusDecoder.decode(dec: OpusDecoder, packet: [u8]) -> Vec<f32> needs { OpusSys } fails { dante.ports.MediaError } {
+    let .Some(h) = dec.handle else {
+        fail dante.ports.MediaError { message: "OpusDecoder is closed" }
+    }
+    let total_samples = (dec.frame_size * dec.channels).to_u64()
+    let pcm: Vec<f32> = Vec.filled(total_samples, 0.0f32)
+    let decoded_frames = OpusSys.decode_float(
+        h,
+        .Some(packet),
+        packet.len().to_i32(),
+        mut pcm,
+        dec.frame_size,
+        0i32,
+    )
+    if decoded_frames < 0i32 {
+        fail dante.ports.MediaError { message: "opus_decode_float failed: $decoded_frames" }
+    }
+    pcm.truncate((decoded_frames * dec.channels).to_u64())
+    pcm
+}
+
+/// Decode in-band FEC recovery frame from the next arriving Opus packet.
+pub fn OpusDecoder.decode_fec(dec: OpusDecoder, next_packet: [u8]) -> Vec<f32> needs { OpusSys } fails { dante.ports.MediaError } {
+    let .Some(h) = dec.handle else {
+        fail dante.ports.MediaError { message: "OpusDecoder is closed" }
+    }
+    let total_samples = (dec.frame_size * dec.channels).to_u64()
+    let pcm: Vec<f32> = Vec.filled(total_samples, 0.0f32)
+    let decoded_frames = OpusSys.decode_float(
+        h,
+        .Some(next_packet),
+        next_packet.len().to_i32(),
+        mut pcm,
+        dec.frame_size,
+        1i32,
+    )
+    if decoded_frames < 0i32 {
+        fail dante.ports.MediaError { message: "opus_decode_float(FEC) failed: $decoded_frames" }
+    }
+    pcm.truncate((decoded_frames * dec.channels).to_u64())
+    pcm
+}
+
+/// Synthesize a 20 ms concealment frame via Opus Packet Loss Concealment (PLC).
+pub fn OpusDecoder.decode_plc(dec: OpusDecoder) -> Vec<f32> needs { OpusSys } fails { dante.ports.MediaError } {
+    let .Some(h) = dec.handle else {
+        fail dante.ports.MediaError { message: "OpusDecoder is closed" }
+    }
+    let total_samples = (dec.frame_size * dec.channels).to_u64()
+    let pcm: Vec<f32> = Vec.filled(total_samples, 0.0f32)
+    let decoded_frames = OpusSys.decode_float(
+        h,
+        .None,
+        0i32,
+        mut pcm,
+        dec.frame_size,
+        0i32,
+    )
+    if decoded_frames < 0i32 {
+        fail dante.ports.MediaError { message: "opus_decode_float(PLC) failed: $decoded_frames" }
+    }
+    pcm.truncate((decoded_frames * dec.channels).to_u64())
+    pcm
+}
+
+/// Destroy the native `OpusDecoder` instance.
+pub fn OpusDecoder.close(move dec: OpusDecoder) needs { OpusSys } {
+    if dec.handle is .Some(h) {
+        OpusSys.decoder_destroy(h)
+    }
+}

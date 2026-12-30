@@ -1,0 +1,105 @@
+/// Signing in: point a phone at it. The token form is one step away for those who need it.
+namespace dante.ui
+
+fn draw_sign_in(s: dante.model.AppSnapshot, size: ui.Size, mut v: ui.View<dante.model.UserIntent>) {
+    let title = v.style(style_title())
+    let in_call = s.call.phase.is_in_call()
+    band(s, size.w, mut v, { mut v =>
+        if in_call { icon_button(mut v, "back", "Back to the call", "chevron.left", square(26.0), 11.0, .Plain, .OpenSheet(.None)) }
+        v.text("title", "Dante", title)
+    }, { mut v =>
+        icon_button(mut v, "quit", "Quit Dante", "power", square(26.0), 11.0, .Plain, .QuitApp)
+        icon_button(mut v, "close", "Close", "chevron.up", square(26.0), 11.0, .Plain, .SetDrawerState(.Collapsed))
+    })
+    v.row("sign_in_columns", ui.Box { h: .Fill, pad: ui.Insets { left: PAD, right: 24.0, top: PAD, bottom: PAD }, gap: 24.0 }) { mut v =>
+        draw_code(s, mut v)
+        let width = size.w - 212.0 - PAD - 48.0
+        v.col("aside", ui.Box { h: .Fill, justify: .Center, gap: 14.0 }) { mut v =>
+            if s.token_form { draw_token_form(s, width, mut v) } else { draw_phone_steps(s, width, mut v) }
+        }
+    }
+}
+
+priv fn draw_code(s: dante.model.AppSnapshot, mut v: ui.View<dante.model.UserIntent>) {
+    let frame = v.style(ui.Style { radius: 16.0, ..card() })
+    let paper = v.style(ui.Style { bg: .Some(rgb(0xFFFFFFu32)), radius: 16.0, corners: .Squircle })
+    let error = v.style(type_style(12.0, ui.FACE_MEDIUM, red()))
+    let side: ui.Sizing = .Fixed { pt: 212.0 }
+    if (s.remote_auth is .QrReady { .. }) && s.qr_slot_ready {
+        v.col("paper", ui.Box { style: paper, w: side, h: side, align: .Center, justify: .Center }) { mut v =>
+            let .Some(slot) = ui.ExternalSlot.new(15u32) else { return }
+            v.image("qr_img", square(184.0), ui.ImageId.external(slot))
+            v.describe_image("Discord sign-in code")
+        }
+        return
+    }
+    v.col("card", ui.Box { style: frame, w: side, h: side, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+        match s.remote_auth {
+            .Connecting | .QrReady { .. } | .ExchangingTicket => ui.kit.spinner(mut v, "spin", 20.0, ink_2())
+            .ScannedPendingConfirm { username, user_id, .. } => avatar(mut v, "face", username, user_id, 72.0, 0.6, true, false, false)
+            .Failed { message } => {
+                v.text("error", fit_label(mut v, message, type_style(12.0, ui.FACE_MEDIUM, red()).font, 184.0), error)
+                text_button(mut v, "generate", "Try again", 32.0, .Primary, .StartQrSignIn)
+            }
+            .Idle | .Cancelled => {
+                symbol(mut v, "icon", "qrcode", 34.0, ink_3())
+                text_button(mut v, "generate", "Show code", 32.0, .Primary, .StartQrSignIn)
+            }
+        }
+    }
+}
+
+priv fn draw_phone_steps(s: dante.model.AppSnapshot, width: f32, mut v: ui.View<dante.model.UserIntent>) {
+    let head = v.style(type_style(19.0, ui.FACE_SEMIBOLD, ink()))
+    let body = v.style(type_style(13.0, ui.FACE_REGULAR, ink_2()))
+    let number = v.style(type_style(13.0, ui.FACE_TABULAR_MONO, ink_3()))
+    if s.remote_auth is .ScannedPendingConfirm { username, .. } {
+        v.text("title", "Approve on your phone", head)
+        v.text("who", fit_label(mut v, "Signing in as @${username}", style_body().font, width), body)
+        v.row("actions", ui.Box { gap: 8.0 }) { mut v => text_button(mut v, "cancel", "Cancel", 30.0, .Neutral, .CancelQrSignIn) }
+        return
+    }
+    if s.remote_auth is .ExchangingTicket {
+        v.text("title", "Signing you in", head)
+        return
+    }
+    v.text("title", "Sign in with your phone", head)
+    let steps: [str; 3] = ["Open Discord on your phone", "Go to Settings, then Scan QR Code", "Point it at this code"]
+    v.col("steps", ui.Box { gap: 7.0 }) { mut v =>
+        for i in 0..3u64 {
+            v.row("step_${i}", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+                v.text("n", "${i + 1}", number)
+                v.text("text", steps[i], body)
+            }
+        }
+    }
+    v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        text_button(mut v, "use_token", "Use a token", 30.0, .Neutral, .ToggleTokenForm)
+        if !s.call.phase.is_in_call() { text_button(mut v, "studio", "Try offline", 30.0, .Plain, .EnterLocalStudio) }
+    }
+}
+
+priv fn draw_token_form(s: dante.model.AppSnapshot, width: f32, mut v: ui.View<dante.model.UserIntent>) {
+    let head = v.style(type_style(19.0, ui.FACE_SEMIBOLD, ink()))
+    let hint = v.style(style_detail())
+    let error = v.style(type_style(12.0, ui.FACE_MEDIUM, red()))
+    let field = v.style(ui.Style {
+        bg: .Some(rgb(0x111113u32)), border: .Some(rgb(0x34343Au32)), hover_border: .Some(rgb(0x4A4A52u32)), border_w: 1.0
+        radius: 10.0, corners: .Squircle, pad: ui.Insets.xy(11.0, 8.0), font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(field_ink(s.token_draft)), caret_ink: .Some(mint())
+    })
+    v.text("title", "Sign in with a token", head)
+    segments(mut v, "kind", ["User", "Bot"], if s.token_kind_draft is .User { 0 } else { 1 }, width) { i => .SetTokenKindDraft(if i == 0 { .User } else { .Bot }) }
+    v.field("token_input", "Paste Discord token", s.token_draft, ui.FieldSpec { style: field, h: .Fixed { pt: 36.0 } }) { move next =>
+        dante.model.UserIntent.SetTokenDraft(move next)
+    }
+    v.on_key(.Enter, ui.Mods {}, .SubmitSignIn)
+    if s.auth is .AuthError { message } {
+        v.text("error", fit_label(mut v, message, type_style(12.0, ui.FACE_MEDIUM, red()).font, width), error)
+    } else {
+        v.text("hint", "Kept in the macOS Keychain.", hint)
+    }
+    v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        text_button(mut v, "submit", "Sign in", 30.0, .Primary, .SubmitSignIn)
+        text_button(mut v, "use_phone", "Use your phone", 30.0, .Plain, .ToggleTokenForm)
+    }
+}

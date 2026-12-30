@@ -1,0 +1,22 @@
+Package {
+    name: "dante.dave"
+    caps: [.Random]
+    deps: [
+        Dep { name: "dante.model" }
+        Dep { name: "dante.ports" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "sodium_init",
+            "crypto_aead_xchacha20poly1305_ietf_encrypt_detached",
+            "crypto_aead_xchacha20poly1305_ietf_decrypt_detached",
+            "crypto_aead_aes256gcm_is_available",
+            "crypto_aead_aes256gcm_encrypt_detached",
+            "crypto_aead_aes256gcm_decrypt_detached",
+        ]
+        macos: Link {
+            libs: ["sodium"]
+            ld_flags: ["-L/opt/homebrew/lib"]
+        }
+    }
+}

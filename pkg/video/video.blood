@@ -1,0 +1,20 @@
+namespace dante.video
+
+/// Live macOS implementation of `dante.ports.VideoControl` backed by AVFoundation
+/// and ScreenCaptureKit.
+pub layer VideoControlLive: dante.ports.VideoControl needs {
+    CvSys,
+    AvSys,
+    ScSys,
+    objc.AutoreleasePool,
+    objc.BlockRuntime,
+    std.Unsafe,
+} {
+    fn list_cameras() -> Vec<dante.model.CameraDeviceInfo> fails { dante.ports.MediaError } {
+        list_cameras()
+    }
+
+    fn list_capture_sources() -> Vec<dante.model.CaptureSourceInfo> fails { dante.ports.MediaError } {
+        list_capture_sources()
+    }
+}

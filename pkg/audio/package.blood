@@ -1,0 +1,46 @@
+Package {
+    name: "dante.audio"
+    caps: [.Clock]
+    deps: [
+        Dep { name: "dante.model" }
+        Dep { name: "dante.ports" }
+        Dep { name: "audio", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "calloc",
+            "free",
+            "__atomic_load_8",
+            "__atomic_store_8",
+            "AudioComponentFindNext",
+            "AudioComponentInstanceNew",
+            "AudioComponentInstanceDispose",
+            "AudioUnitInitialize",
+            "AudioUnitUninitialize",
+            "AudioOutputUnitStart",
+            "AudioOutputUnitStop",
+            "AudioUnitSetProperty",
+            "AudioUnitGetProperty",
+            "AudioUnitRender",
+            "AudioObjectGetPropertyDataSize",
+            "AudioObjectGetPropertyData",
+            "CFStringGetCString",
+            "CFRelease",
+            "opus_encoder_create",
+            "opus_encoder_destroy",
+            "opus_encode_float",
+            "opus_encoder_ctl",
+            "opus_decoder_create",
+            "opus_decoder_destroy",
+            "opus_decode_float",
+            "opus_get_version_string",
+            "dante_audio_input_cb",
+            "dante_audio_render_cb",
+        ]
+        macos: Link {
+            frameworks: ["CoreFoundation", "CoreAudio", "AudioToolbox"]
+            libs: ["opus"]
+            ld_flags: ["-L/opt/homebrew/lib"]
+        }
+    }
+}

@@ -1,0 +1,19 @@
+namespace dante.audio
+
+/// Standard Discord voice sample rate (48 kHz).
+pub const SAMPLE_RATE: u32 = 48000u32
+
+/// Interleaved stereo channel count.
+pub const CHANNELS: u32 = 2u32
+
+/// Standard Opus voice packet duration in milliseconds.
+pub const FRAME_DURATION_MS: u32 = 20u32
+
+/// Audio frames per 20 ms Opus packet at 48 kHz (960 frames per channel).
+pub const FRAMES_PER_PACKET: u64 = 960u64
+
+/// Interleaved stereo float32 samples per 20 ms packet (960 * 2).
+pub const SAMPLES_PER_PACKET: u64 = 1920u64
+
+/// Package readiness probe.
+pub fn stub_ready() -> bool { true }

@@ -1,0 +1,112 @@
+namespace dante.video
+
+/// `kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst` -> `32BGRA` (premultiplied).
+priv const CG_BITMAP_BGRA32_PREMUL: u32 = 0x2002u32
+
+/// `kCGInterpolationHigh`.
+priv const CG_INTERPOLATION_HIGH: i32 = 3i32
+
+/// CoreFoundation + ImageIO + CoreGraphics FFI bindings for decoding PNG/JPEG/WebP Discord icons.
+pub extern service ImageDecodeSys {
+    fn cf_data_create(alloc: u64, bytes: [u8], len: i64) -> u64 = "CFDataCreate"
+    fn cg_image_source_create_with_data(data: u64, options: u64) -> u64 = "CGImageSourceCreateWithData"
+    fn cg_image_source_create_image_at_index(src: u64, idx: u64, options: u64) -> u64 = "CGImageSourceCreateImageAtIndex"
+    fn cg_color_space_create_device_rgb() -> u64 = "CGColorSpaceCreateDeviceRGB"
+    fn cg_color_space_release(cs: u64) = "CGColorSpaceRelease"
+    fn cg_bitmap_context_create(
+        data: u64,
+        width: u64,
+        height: u64,
+        bits_per_component: u64,
+        bytes_per_row: u64,
+        space: u64,
+        bitmap_info: u32,
+    ) -> u64 = "CGBitmapContextCreate"
+    fn cg_context_set_interpolation_quality(ctx: u64, quality: i32) = "CGContextSetInterpolationQuality"
+    fn cg_context_draw_image(ctx: u64, rect: objc.CgRect, image: u64) = "CGContextDrawImage"
+    fn cg_context_release(ctx: u64) = "CGContextRelease"
+    fn cg_image_release(img: u64) = "CGImageRelease"
+}
+
+/// Decode encoded image bytes (PNG, JPEG, GIF, WebP) via macOS `ImageIO` + `CoreGraphics` into a
+/// newly owned (`+1`) IOSurface-backed `32BGRA` `CVPixelBuffer` of size `out_w x out_h`.
+pub fn decode_image_to_bgra_pixel_buffer(
+    bytes: [u8],
+    out_w: u64,
+    out_h: u64,
+) -> Option<u64> needs { CvSys, ImageDecodeSys, std.Unsafe } {
+    if bytes.len() == 0u64 || out_w == 0u64 || out_h == 0u64 {
+        return .None
+    }
+    let cf_data = ImageDecodeSys.cf_data_create(0u64, bytes, bytes.len().to_i64())
+    if cf_data == 0u64 {
+        return .None
+    }
+    let src = ImageDecodeSys.cg_image_source_create_with_data(cf_data, 0u64)
+    CvSys.cf_release(cf_data)
+    if src == 0u64 {
+        return .None
+    }
+    let cg_img = ImageDecodeSys.cg_image_source_create_image_at_index(src, 0u64, 0u64)
+    CvSys.cf_release(src)
+    if cg_img == 0u64 {
+        return .None
+    }
+
+    let .Some(pb) = create_bgra_iosurface_pixel_buffer(out_w, out_h) else {
+        ImageDecodeSys.cg_image_release(cg_img)
+        return .None
+    }
+    if CvSys.cv_pb_lock_base(pb, 0u64) != 0i32 {
+        ImageDecodeSys.cg_image_release(cg_img)
+        pixel_buffer_release(pb)
+        return .None
+    }
+
+    let base = CvSys.cv_pb_get_base(pb)
+    let stride = CvSys.cv_pb_get_bytes_per_row(pb)
+    let row_bytes = out_w * 4u64
+    let ok = false
+    if base != 0u64 && stride >= row_bytes {
+        // Clear destination buffer to transparent black before rasterizing the icon.
+        let y: u64 = 0u64
+        while y < out_h {
+            let row = base + y * stride
+            let x: u64 = 0u64
+            while x < row_bytes {
+                mem_write_u8(row + x, 0u8)
+                x += 1u64
+            }
+            y += 1u64
+        }
+        let cs = ImageDecodeSys.cg_color_space_create_device_rgb()
+        if cs != 0u64 {
+            let ctx = ImageDecodeSys.cg_bitmap_context_create(
+                base,
+                out_w,
+                out_h,
+                8u64,
+                stride,
+                cs,
+                CG_BITMAP_BGRA32_PREMUL,
+            )
+            if ctx != 0u64 {
+                ImageDecodeSys.cg_context_set_interpolation_quality(ctx, CG_INTERPOLATION_HIGH)
+                let rect = objc.CgRect.new(0.0, 0.0, out_w.to_f64(), out_h.to_f64())
+                ImageDecodeSys.cg_context_draw_image(ctx, rect, cg_img)
+                ImageDecodeSys.cg_context_release(ctx)
+                ok = true
+            }
+            ImageDecodeSys.cg_color_space_release(cs)
+        }
+    }
+
+    let _ = CvSys.cv_pb_unlock_base(pb, 0u64)
+    ImageDecodeSys.cg_image_release(cg_img)
+    if ok {
+        .Some(pb)
+    } else {
+        pixel_buffer_release(pb)
+        .None
+    }
+}

@@ -1,0 +1,259 @@
+/// Unit and stub-backed integration tests for `dante.auth`.
+namespace dante.auth_tests
+
+test "auth_header_value formats User raw and Bot prefixed" {
+    assert dante.auth.auth_header_value("tok-user-123", .User) == "tok-user-123"
+    assert dante.auth.auth_header_value("tok-bot-456", .Bot) == "Bot tok-bot-456"
+}
+
+test "avatar_url builds custom png, animated gif, and default embed URLs" {
+    let static_url: str = dante.auth.avatar_url("80351110224678912", "8342729096ea3675442027381ff50dfe", 256u32)
+    assert static_url == "https://cdn.discordapp.com/avatars/80351110224678912/8342729096ea3675442027381ff50dfe.png?size=256"
+
+    let anim_url: str = dante.auth.avatar_url("80351110224678912", "a_deadbeef1234", 0u32)
+    assert anim_url == "https://cdn.discordapp.com/avatars/80351110224678912/a_deadbeef1234.gif?size=128"
+
+    // (80351110224678912 >> 22) % 6 == 19157202293 % 6 == 5
+    let default_url: str = dante.auth.avatar_url("80351110224678912", "", 128u32)
+    assert default_url == "https://cdn.discordapp.com/embed/avatars/5.png"
+
+    let zero_url: str = dante.auth.avatar_url("0", "", 64u32)
+    assert zero_url == "https://cdn.discordapp.com/embed/avatars/0.png"
+}
+
+test "parse_account_user handles global_name, null fallbacks, and errors" {
+    let raw1: str = r#"{"id":"12345","username":"virgil","global_name":"Virgil Guide","avatar":"abc123"}"#
+    let u1: dante.model.AccountUser = dante.auth.parse_account_user(raw1)?
+    assert u1.id == "12345"
+    assert u1.username == "virgil"
+    assert u1.display_name == "Virgil Guide"
+    assert u1.avatar_hash == "abc123"
+
+    let raw2: str = r#"{"id":"999","username":"beatrice","global_name":null,"avatar":null}"#
+    let u2: dante.model.AccountUser = dante.auth.parse_account_user(raw2)?
+    assert u2.id == "999"
+    assert u2.username == "beatrice"
+    assert u2.display_name == "beatrice"
+    assert u2.avatar_hash == ""
+
+    assert (try dante.auth.parse_account_user(r#"{"username":"no_id"}"#)) is .Err(_)
+    assert (try dante.auth.parse_account_user("not-json")) is .Err(_)
+}
+
+test "parse_guilds parses guild list and null icon" {
+    let raw: str = r#"[{"id":"100","name":"Inferno","icon":"fire01"},{"id":"200","name":"Purgatorio","icon":null}]"#
+    let guilds: Vec<dante.model.GuildInfo> = dante.auth.parse_guilds(raw)?
+    assert guilds.len() == 2u64
+    assert guilds[0].id == "100"
+    assert guilds[0].name == "Inferno"
+    assert guilds[0].icon_hash == "fire01"
+    assert guilds[1].id == "200"
+    assert guilds[1].name == "Purgatorio"
+    assert guilds[1].icon_hash == ""
+}
+
+test "parse_guild_voice_channels filters only GuildVoice (2) and StageVoice (13)" {
+    let raw: str = r#"[
+        {"id":"1","type":0,"name":"general"},
+        {"id":"2","type":2,"name":"Lounge"},
+        {"id":"3","type":4,"name":"Voice Channels"},
+        {"id":"4","type":13,"name":"Town Hall"},
+        {"id":"5","type":5,"name":"announcements"}
+    ]"#
+    let chans: Vec<dante.model.VoiceChannelInfo> = dante.auth.parse_guild_voice_channels(raw, "g-42", "Dante HQ")?
+    assert chans.len() == 2u64
+
+    assert chans[0].id == "2"
+    assert chans[0].name == "Lounge"
+    assert chans[0].kind == .GuildVoice
+    assert chans[0].guild_id == .Some("g-42")
+    assert chans[0].guild_name == "Dante HQ"
+
+    assert chans[1].id == "4"
+    assert chans[1].name == "Town Hall"
+    assert chans[1].kind == .StageVoice
+    assert chans[1].guild_id == .Some("g-42")
+}
+
+test "parse_dm_channels filters Dm (1) and GroupDm (3) and derives names" {
+    let raw: str = r#"[
+        {"id":"d1","type":1,"recipients":[{"id":"u1","username":"alice","global_name":"Alice A."}]},
+        {"id":"g1","type":3,"name":"Study Group","recipients":[{"id":"u1","username":"alice"},{"id":"u2","username":"bob"}]},
+        {"id":"g2","type":3,"name":null,"recipients":[{"id":"u2","username":"bob","global_name":null},{"id":"u3","username":"carol","global_name":"Carol C."}]},
+        {"id":"t1","type":0,"name":"ignored-text"}
+    ]"#
+    let dms: Vec<dante.model.VoiceChannelInfo> = dante.auth.parse_dm_channels(raw)?
+    assert dms.len() == 3u64
+
+    assert dms[0].id == "d1"
+    assert dms[0].kind == .Dm
+    assert dms[0].name == "Alice A."
+    assert dms[0].guild_id is .None
+
+    assert dms[1].id == "g1"
+    assert dms[1].kind == .GroupDm
+    assert dms[1].name == "Study Group"
+
+    assert dms[2].id == "g2"
+    assert dms[2].kind == .GroupDm
+    assert dms[2].name == "bob, Carol C."
+}
+
+test "KeychainTokenStore saves, loads, overwrites, clears, and redacts tokens" {
+    provide { ui.desktop.CredentialHost.Memory } {
+        provide { dante.auth.KeychainTokenStore } {
+            // Empty initially
+            assert dante.ports.TokenStore.load()? is .None
+
+            // Idempotent clear when empty
+            dante.ports.TokenStore.clear()?
+
+            // Save User token
+            let user_cred: dante.ports.StoredCredential = dante.ports.StoredCredential {
+                token: std.Redacted.new<str>("super-secret-user-token"),
+                kind: .User,
+            }
+            assert std.text.show(user_cred.token) == "<REDACTED>"
+            dante.ports.TokenStore.save(user_cred)?
+            assert ui.desktop.MemoryCredentialCtrl.contains(dante.auth.KEYCHAIN_SERVICE, dante.auth.KEYCHAIN_ACCOUNT)
+
+            let loaded_user_opt: Option<dante.ports.StoredCredential> = dante.ports.TokenStore.load()?
+            let .Some(loaded_user) = move loaded_user_opt else { assert false; return }
+            assert loaded_user.kind == .User
+            assert loaded_user.token.eq_str("super-secret-user-token")
+
+            // Overwrite with Bot token
+            dante.ports.TokenStore.save(dante.ports.StoredCredential {
+                token: std.Redacted.new<str>("super-secret-bot-token"),
+                kind: .Bot,
+            })?
+            let loaded_bot_opt: Option<dante.ports.StoredCredential> = dante.ports.TokenStore.load()?
+            let .Some(loaded_bot) = move loaded_bot_opt else { assert false; return }
+            assert loaded_bot.kind == .Bot
+            assert loaded_bot.token.eq_str("super-secret-bot-token")
+
+            // Reject empty token
+            assert (try dante.ports.TokenStore.save(dante.ports.StoredCredential {
+                token: std.Redacted.new<str>(""),
+                kind: .User,
+            })) is .Err(_)
+
+            // Propagate AccessDenied from CredentialHost
+            ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))
+            assert (try dante.ports.TokenStore.load()) is .Err(_)
+
+            // Clear deletes entry
+            dante.ports.TokenStore.clear()?
+            assert !ui.desktop.MemoryCredentialCtrl.contains(dante.auth.KEYCHAIN_SERVICE, dante.auth.KEYCHAIN_ACCOUNT)
+            assert dante.ports.TokenStore.load()? is .None
+        }
+    }
+}
+
+test "MemoryTokenStore stores, replaces, and clears credentials" {
+    provide { dante.auth.MemoryTokenStore } {
+        assert dante.ports.TokenStore.load()? is .None
+        dante.ports.TokenStore.save(dante.ports.StoredCredential {
+            token: std.Redacted.new<str>("mem-token-1"),
+            kind: .Bot,
+        })?
+        let .Some(c1) = dante.ports.TokenStore.load()? else { assert false; return }
+        assert c1.kind == .Bot
+        assert c1.token.eq_str("mem-token-1")
+
+        dante.ports.TokenStore.clear()?
+        assert dante.ports.TokenStore.load()? is .None
+    }
+}
+
+test "DiscordRestLive executes REST v10 endpoints and sends proper auth headers" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/api/v10/users/@me",
+            200u16,
+            r#"{"id":"777","username":"dante","global_name":"Dante Alighieri","avatar":"a_ff00"}"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/v10/users/@me/guilds",
+            200u16,
+            r#"[{"id":"g1","name":"Florence","icon":"ic1"}]"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/v10/guilds/g1/channels",
+            200u16,
+            r#"[{"id":"c1","type":2,"name":"Voice 1"},{"id":"c2","type":0,"name":"text"}]"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/v10/users/@me/channels",
+            200u16,
+            r#"[{"id":"dm1","type":1,"recipients":[{"id":"u2","username":"virgil"}]}]"#,
+        )
+
+        provide { dante.auth.DiscordRestLive } {
+            let me: dante.model.AccountUser = dante.ports.DiscordRest.fetch_me("my-bot-tok", .Bot)?
+            assert me.id == "777"
+            assert me.display_name == "Dante Alighieri"
+
+            let guilds: Vec<dante.model.GuildInfo> = dante.ports.DiscordRest.fetch_guilds("my-user-tok", .User)?
+            assert guilds.len() == 1u64
+            assert guilds[0].name == "Florence"
+
+            let vchans: Vec<dante.model.VoiceChannelInfo> = dante.ports.DiscordRest.fetch_guild_voice_channels("my-user-tok", .User, "g1", "Florence")?
+            assert vchans.len() == 1u64
+            assert vchans[0].id == "c1"
+            assert vchans[0].kind == .GuildVoice
+
+            let dms: Vec<dante.model.VoiceChannelInfo> = dante.ports.DiscordRest.fetch_dm_channels("my-user-tok", .User)?
+            assert dms.len() == 1u64
+            assert dms[0].name == "virgil"
+        }
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4u64
+        assert reqs[0].headers.get("Authorization") == .Some("Bot my-bot-tok")
+        assert reqs[0].headers.get("User-Agent") == .Some(dante.auth.DANTE_USER_AGENT)
+        assert reqs[1].headers.get("Authorization") == .Some("my-user-tok")
+    }
+}
+
+test "DiscordRestLive maps HTTP error status and Discord JSON error message into NetError" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/api/v10/users/@me",
+            401u16,
+            r#"{"message":"401: Unauthorized","code":0}"#,
+        )
+        provide { dante.auth.DiscordRestLive } {
+            let res = try dante.ports.DiscordRest.fetch_me("bad-token", .User)
+            match res {
+                .Err(err) => {
+                    assert err.status == 401u16
+                    assert err.message.contains("401: Unauthorized")
+                }
+                .Ok(_) => assert false
+            }
+
+            // Reject path-traversal characters in guild_id
+            assert (try dante.ports.DiscordRest.fetch_guild_voice_channels("tok", .User, "123/../456", "Bad")) is .Err(_)
+        }
+    }
+}
+
+test "DiscordRestLive maps transport errors into NetError" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_error(
+            .Get,
+            http.StubMatch.Exact { path: "/api/v10/users/@me" },
+            http.RequestError.Connect { detail: "connection refused" },
+        )
+        provide { dante.auth.DiscordRestLive } {
+            match try dante.ports.DiscordRest.fetch_me("tok", .Bot) {
+                .Err(err) => {
+                    assert err.status == 0u16
+                    assert err.message.contains("connection refused")
+                }
+                .Ok(_) => assert false
+            }
+        }
+    }
+}

@@ -1,0 +1,657 @@
+namespace dante.dave
+
+// Helper to compare byte slices in tests.
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0u64..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+// =========================================================================
+// 1. Transport AEAD tests (HChaCha20, Aes256GcmRtpSize, XChaCha20Poly1305RtpSize)
+// =========================================================================
+
+test "hchacha20 matches draft-irtf-cfrg-xchacha §2.2.1 test vector" {
+    let key: [u8; 32] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+    ]
+    let nonce16: [u8; 16] = [
+        0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a,
+        0x00, 0x00, 0x00, 0x00, 0x31, 0x41, 0x59, 0x27,
+    ]
+    let expected: [u8; 32] = [
+        0x82, 0x41, 0x3b, 0x42, 0x27, 0xb2, 0x7b, 0xfe,
+        0xd3, 0x0e, 0x42, 0x50, 0x8a, 0x87, 0x7d, 0x73,
+        0xa0, 0xf9, 0xe4, 0xd5, 0x8a, 0x74, 0xa8, 0x53,
+        0xc1, 0x2e, 0xc4, 0x13, 0x26, 0xd3, 0xec, 0xdc,
+    ]
+    let got = hchacha20(key, nonce16)
+    assert bytes_eq(got, expected)
+}
+
+test "transport mode wire names roundtrip" {
+    assert TransportMode.Aes256GcmRtpSize.wire_name() == "aead_aes256_gcm_rtpsize"
+    assert TransportMode.XChaCha20Poly1305RtpSize.wire_name() == "aead_xchacha20_poly1305_rtpsize"
+    assert TransportMode.from_wire_name("aead_aes256_gcm_rtpsize") == .Some(.Aes256GcmRtpSize)
+    assert TransportMode.from_wire_name("aead_xchacha20_poly1305_rtpsize") == .Some(.XChaCha20Poly1305RtpSize)
+    assert TransportMode.from_wire_name("xsalsa20_poly1305") == .None
+}
+
+priv fn run_transport_rtp_rtcp_suite(mode: TransportMode) fails { dante.ports.CryptoError } {
+    let key: [u8; 32] = [
+        0x21, 0x43, 0x65, 0x87, 0xa9, 0xcb, 0xed, 0x0f,
+        0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe,
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+        0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
+    ]
+    let tx = TransportCipher.new(mode, key)?
+    let rx = TransportCipher.new(mode, key)?
+    defer tx.wipe()
+    defer rx.wipe()
+
+    // RTP header with 1 CSRC (4B) + 4B extension header (total 20B AAD)
+    let aad_header: [u8; 20] = [
+        0x91, 0x78, 0x00, 0x2a, 0x00, 0x00, 0x03, 0xc0,
+        0x11, 0x22, 0x33, 0x44, // SSRC
+        0x55, 0x66, 0x77, 0x88, // CSRC[0]
+        0xbe, 0xde, 0x00, 0x01, // 1-byte ext header (len = 1 word)
+    ]
+    // 4B extension body + Opus payload
+    let plaintext: [u8; 16] = [
+        0x10, 0x25, 0x00, 0x00, // audio-level ext body
+        0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe,
+        0x12, 0x34, 0x56, 0x78,
+    ]
+
+    assert tx.next_tx_nonce() == 1u32
+    let pkt1 = tx.seal_rtp(aad_header, plaintext)?
+    assert tx.next_tx_nonce() == 2u32
+    assert pkt1.len() == aad_header.len + plaintext.len + 20u64
+    // Wire AAD prefix preserved verbatim
+    assert bytes_eq(pkt1.view_of()[0..20], aad_header)
+    // Wire 4-byte nonce at tail is 1 (BE)
+    assert std.bytes.load_u32_be(pkt1.view_of(), pkt1.len() - 4u64) == 1u32
+
+    let opened1 = rx.open_rtp(pkt1.view_of(), 20u64)?
+    assert bytes_eq(opened1.view_of(), plaintext)
+
+    // Nonce monotonicity: second packet uses nonce 2 and produces distinct ciphertext
+    let pkt2 = tx.seal_rtp(aad_header, plaintext)?
+    assert tx.next_tx_nonce() == 3u32
+    assert std.bytes.load_u32_be(pkt2.view_of(), pkt2.len() - 4u64) == 2u32
+    assert !bytes_eq(pkt1.view_of()[20..36], pkt2.view_of()[20..36])
+    let opened2 = rx.open_rtp(pkt2.view_of(), 20u64)?
+    assert bytes_eq(opened2.view_of(), plaintext)
+
+    // Tampered tag rejection
+    let bad_tag = pkt1.clone()
+    let tag_idx = bad_tag.len() - 6u64
+    let bad_tag_s = Vec.slice_mut<u8>(mut bad_tag, 0u64, bad_tag.len())
+    bad_tag_s[tag_idx] = bad_tag_s[tag_idx] ^ 0x01u8
+    let rejected_tag = try {
+        let _ = rx.open_rtp(bad_tag.view_of(), 20u64)?
+        false
+    } catch {
+        _ => true
+    }
+    assert rejected_tag
+
+    // Tampered AAD rejection
+    let bad_aad = pkt1.clone()
+    let bad_aad_s = Vec.slice_mut<u8>(mut bad_aad, 0u64, bad_aad.len())
+    bad_aad_s[2u64] = bad_aad_s[2u64] ^ 0x80u8
+    let rejected_aad = try {
+        let _ = rx.open_rtp(bad_aad.view_of(), 20u64)?
+        false
+    } catch {
+        _ => true
+    }
+    assert rejected_aad
+
+    // Truncated packet rejection
+    let rejected_short = try {
+        let _ = rx.open_rtp(pkt1.view_of()[0..35], 20u64)?
+        false
+    } catch {
+        _ => true
+    }
+    assert rejected_short
+
+    // RTCP roundtrip (8B header + 16B SR body)
+    let rtcp_plain: [u8; 24] = [
+        0x80, 0xc8, 0x00, 0x05, 0x11, 0x22, 0x33, 0x44,
+        0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11,
+        0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99,
+    ]
+    let rtcp_sealed = tx.seal_rtcp(rtcp_plain)?
+    assert rtcp_sealed.len() == rtcp_plain.len + 20u64
+    assert bytes_eq(rtcp_sealed.view_of()[0..8], rtcp_plain[0..8])
+    let rtcp_opened = rx.open_rtcp(rtcp_sealed.view_of())?
+    assert bytes_eq(rtcp_opened.view_of(), rtcp_plain)
+}
+
+test "transport AEAD Aes256GcmRtpSize RTP and RTCP roundtrip and tamper rejection" {
+    assert (try run_transport_rtp_rtcp_suite(.Aes256GcmRtpSize)) is .Ok(_)
+}
+
+test "transport AEAD XChaCha20Poly1305RtpSize RTP and RTCP roundtrip and tamper rejection" {
+    assert (try run_transport_rtp_rtcp_suite(.XChaCha20Poly1305RtpSize)) is .Ok(_)
+}
+
+// =========================================================================
+// 2. ULEB128 & HashRatchet tests
+// =========================================================================
+
+test "uleb128 encode decode roundtrip and error rejection" {
+    let values: [u64; 7] = [0u64, 1u64, 127u64, 128u64, 16384u64, 0xFFFF_FFFFu64, 0xFFFF_FFFF_FFFF_FFFFu64]
+    for i in 0u64..7u64 {
+        let buf = std.bytes.Bytes.new()
+        encode_uleb128(values[i], mut buf)
+        let off: u64 = 0u64
+        let decoded = try { decode_uleb128(buf.view_of(), mut off)? } catch { _ => 999999u64 }
+        assert decoded == values[i]
+        assert off == buf.len()
+    }
+
+    // Truncated ULEB128 rejected
+    let trunc: [u8; 2] = [0x80u8, 0x80u8]
+    let off1: u64 = 0u64
+    assert (try decode_uleb128(trunc, mut off1)) is .Err(_)
+
+    // Overflowing ULEB128 rejected (10th byte = 0x02 sets bit 64)
+    let ovf: [u8; 10] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02]
+    let off2: u64 = 0u64
+    assert (try decode_uleb128(ovf, mut off2)) is .Err(_)
+}
+
+test "hash ratchet derives per-sender base secret and ratchets across generations" {
+    let exporter: [u8; 32] = [0x42u8; 32]
+    let base_a = match (try derive_sender_base_secret(exporter, 1001u64)) {
+        .Ok(b) => b
+        .Err(_) => { assert false; [0u8; 16] }
+    }
+    let base_b = match (try derive_sender_base_secret(exporter, 1002u64)) {
+        .Ok(b) => b
+        .Err(_) => { assert false; [0u8; 16] }
+    }
+    assert !bytes_eq(base_a, base_b)
+
+    let r1 = HashRatchet.from_base_secret(base_a)
+    let r2 = HashRatchet.from_base_secret(base_a)
+    defer r1.wipe()
+    defer r2.wipe()
+
+    let k0 = match (try r1.key_for_generation(0u32)) { .Ok(k) => k, .Err(_) => { assert false; [0u8; 16] } }
+    let k1 = match (try r1.key_for_generation(1u32)) { .Ok(k) => k, .Err(_) => { assert false; [0u8; 16] } }
+    let k5 = match (try r1.key_for_generation(5u32)) { .Ok(k) => k, .Err(_) => { assert false; [0u8; 16] } }
+    assert !bytes_eq(k0, k1)
+    assert !bytes_eq(k1, k5)
+
+    // Out-of-order fetch of generation 3 hits cache and matches fresh ratchet jumping directly to 5 then 3
+    let k3_cached = match (try r1.key_for_generation(3u32)) { .Ok(k) => k, .Err(_) => { assert false; [0u8; 16] } }
+    let k5_direct = match (try r2.key_for_generation(5u32)) { .Ok(k) => k, .Err(_) => { assert false; [0u8; 16] } }
+    let k3_direct = match (try r2.key_for_generation(3u32)) { .Ok(k) => k, .Err(_) => { assert false; [0u8; 16] } }
+    assert bytes_eq(k5, k5_direct)
+    assert bytes_eq(k3_cached, k3_direct)
+
+    // Generation extraction from truncated nonce matches (nonce >> 24) & 0xFF
+    assert HashRatchet.generation_from_nonce(0x05_00_00_01u32) == 5u32
+    let k5_via_nonce = match (try r1.key_for_nonce(0x05_12_34_56u32)) { .Ok(k) => k, .Err(_) => { assert false; [0u8; 16] } }
+    assert bytes_eq(k5_via_nonce, k5)
+}
+
+// =========================================================================
+// 3. DAVE Frame Crypto tests (Opus, Silence bypass, H.264 Annex-B, Tamper, Replay)
+// =========================================================================
+
+test "dave opus frame roundtrip silence bypass tamper and replay rejection" {
+    let exporter: [u8; 32] = [0x99u8; 32]
+    let base = match (try derive_sender_base_secret(exporter, 777u64)) {
+        .Ok(b) => b
+        .Err(_) => { assert false; [0u8; 16] }
+    }
+    let enc = DaveFrameEncryptor.from_base_secret(base)
+    let dec = DaveFrameDecryptor.from_base_secret(base)
+    defer enc.disable()
+    defer dec.wipe()
+
+    // Opus silence frame 0xF8 0xFF 0xFE bypasses encryption without DAVE magic trailer
+    let sil_out = match (try enc.encrypt_frame(.OpusAudio, OPUS_SILENCE_FRAME)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<u8>() }
+    }
+    assert bytes_eq(sil_out.view_of(), OPUS_SILENCE_FRAME)
+    let sil_dec = match (try dec.decrypt_frame(.OpusAudio, sil_out.view_of())) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<u8>() }
+    }
+    assert bytes_eq(sil_dec.view_of(), OPUS_SILENCE_FRAME)
+
+    // Regular Opus audio frame encrypts with 0xFAFA magic trailer and decrypts back identically
+    let opus_plain: [u8; 12] = [0xFC, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b]
+    let encrypted = match (try enc.encrypt_frame(.OpusAudio, opus_plain)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<u8>() }
+    }
+    let enc_v = encrypted.view_of()
+    assert encrypted.len() >= opus_plain.len + DAVE_MIN_FOOTER_LEN
+    assert enc_v[encrypted.len() - 2u64] == 0xFAu8
+    assert enc_v[encrypted.len() - 1u64] == 0xFAu8
+    assert !bytes_eq(enc_v[0..12], opus_plain)
+
+    // Tampered 8-byte truncated tag must fail BEFORE accepting replay nonce!
+    let tampered = encrypted.clone()
+    let tamp_len = tampered.len()
+    let tamp_s = Vec.slice_mut<u8>(mut tampered, 0u64, tamp_len)
+    let tag_pos = tamp_len - tamp_s[tamp_len - 3u64].to_u64()
+    tamp_s[tag_pos] = tamp_s[tag_pos] ^ 0xFFu8
+    assert (try dec.decrypt_frame(.OpusAudio, tampered.view_of())) is .Err(_)
+
+    // Original untouched packet still decrypts cleanly (failed tamper did NOT poison replay window!)
+    let decrypted = match (try dec.decrypt_frame(.OpusAudio, encrypted.view_of())) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<u8>() }
+    }
+    assert bytes_eq(decrypted.view_of(), opus_plain)
+
+    // Replaying the exact same encrypted packet must be rejected
+    assert (try dec.decrypt_frame(.OpusAudio, encrypted.view_of())) is .Err(_)
+}
+
+test "dave h264 annex-b keeps sps pps and idr header readable while encrypting payload without emulation" {
+    let base: [u8; 16] = [
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01,
+    ]
+    let enc = DaveFrameEncryptor.from_base_secret(base)
+    let dec = DaveFrameDecryptor.from_base_secret(base)
+    defer enc.disable()
+    defer dec.wipe()
+
+    // Synthetic H.264 Annex-B IDR access unit:
+    //   SPS (type 7): 00 00 00 01 67 64 00 1f ac d9
+    //   PPS (type 8): 00 00 00 01 68 eb e3 cb
+    //   IDR (type 5): 00 00 01 65 <24 bytes VCL slice payload>
+    let h264_plain = std.bytes.Bytes.new()
+    let sps: [u8; 10] = [0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x1f, 0xac, 0xd9]
+    let pps: [u8; 8] = [0x00, 0x00, 0x00, 0x01, 0x68, 0xeb, 0xe3, 0xcb]
+    let idr_hdr: [u8; 4] = [0x00, 0x00, 0x01, 0x65]
+    let idr_body: [u8; 24] = [
+        0x88, 0x84, 0x21, 0xa0, 0x01, 0x02, 0x03, 0x04,
+        0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+        0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14,
+    ]
+    h264_plain.push_bytes(sps)
+    h264_plain.push_bytes(pps)
+    h264_plain.push_bytes(idr_hdr)
+    h264_plain.push_bytes(idr_body)
+    let plain_vec = h264_plain.into_vec()
+
+    let encrypted = match (try enc.encrypt_frame(.H264Video, plain_vec.view_of())) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<u8>() }
+    }
+
+    // Unencrypted prefix (SPS + PPS + IDR start code + 0x65 NAL header = 22 bytes) stays readable!
+    assert bytes_eq(encrypted.view_of()[0..10], sps)
+    assert bytes_eq(encrypted.view_of()[10..18], pps)
+    assert bytes_eq(encrypted.view_of()[18..22], idr_hdr)
+    // IDR slice payload (bytes 22..46) MUST be encrypted!
+    assert !bytes_eq(encrypted.view_of()[22..46], idr_body)
+    // Encrypted IDR payload + supplemental footer (bytes 22..len) must have zero start-code emulation!
+    assert !has_start_code_emulation(encrypted.view_of()[22..encrypted.len()])
+
+    // Tampering with unencrypted SPS (covered by GCM AAD!) must be rejected
+    let tampered_sps = encrypted.clone()
+    let tsps_s = Vec.slice_mut<u8>(mut tampered_sps, 0u64, tampered_sps.len())
+    tsps_s[5u64] = tsps_s[5u64] ^ 0x01u8
+    assert (try dec.decrypt_frame(.H264Video, tampered_sps.view_of())) is .Err(_)
+
+    // Decrypting authentic frame restores exact Annex-B bitstream
+    let decrypted = match (try dec.decrypt_frame(.H264Video, encrypted.view_of())) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<u8>() }
+    }
+    assert bytes_eq(decrypted.view_of(), plain_vec.view_of())
+}
+
+// =========================================================================
+// 4. DAVE Voice Gateway Protocol State Machine tests (OPs 21-31)
+// =========================================================================
+
+test "dave json codecs for OPs 21 22 23 24 31" {
+    let op21 = match (try decode_op21_json("{\"protocol_version\":1,\"transition_id\":42}")) {
+        .Ok(v) => v
+        .Err(_) => { assert false; PrepareTransitionPayload { protocol_version: 0, transition_id: 0 } }
+    }
+    assert op21.protocol_version == 1u16
+    assert op21.transition_id == 42u16
+
+    let op22 = match (try decode_op22_json("{\"transition_id\":42}")) {
+        .Ok(v) => v
+        .Err(_) => { assert false; ExecuteTransitionPayload { transition_id: 0 } }
+    }
+    assert op22.transition_id == 42u16
+
+    let op23_str = encode_op23_json(42u16)
+    assert op23_str == "{\"transition_id\":42}"
+
+    let op24 = match (try decode_op24_json("{\"protocol_version\":1,\"epoch\":1}")) {
+        .Ok(v) => v
+        .Err(_) => { assert false; PrepareEpochPayload { protocol_version: 0, epoch: 0 } }
+    }
+    assert op24.protocol_version == 1u16
+    assert op24.epoch == 1u64
+
+    let op31_str = encode_op31_json(9u16)
+    assert op31_str == "{\"transition_id\":9}"
+}
+
+test "dave session epoch 1 init transition_id 0 immediate and transition_id > 0 prepare ready execute" {
+    let group_id: u64 = 123456789u64
+    let alice_id: u64 = 10001u64
+    let bob_id: u64 = 20002u64
+
+    let alice = DaveSession.new(group_id, alice_id)
+    let bob = DaveSession.new(group_id, bob_id)
+    assert (try alice.add_recognized_user(bob_id)) is .Ok(_)
+    assert (try bob.add_recognized_user(alice_id)) is .Ok(_)
+    assert alice.status() == .Inactive
+
+    // OP 25 ExternalSender
+    let ext_sig: [u8; 4] = [0xaa, 0xbb, 0xcc, 0xdd]
+    let ext_id: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03]
+    let ext_payload = match (try encode_op25_external_sender(ext_sig, ext_id)) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<u8>() }
+    }
+    assert (try alice.on_external_sender(ext_payload.view_of())) is .Ok(_)
+    assert alice.external_sender is .Some(_)
+
+    // OP 24 PrepareEpoch(epoch = 1) -> emits MLS OP 26 KeyPackage with ciphersuite 0x0002 + BE user_id
+    let ep1_msgs = match (try alice.on_prepare_epoch(PrepareEpochPayload { protocol_version: 1u16, epoch: 1u64 })) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<DaveOutboundMessage>() }
+    }
+    assert ep1_msgs.len() == 1u64
+    match ep1_msgs.get(0u64)? {
+        .SendKeyPackage(kp) => {
+            let hdr = match (try parse_mls_key_package_header(kp.view_of())) {
+                .Ok(h) => h
+                .Err(_) => { assert false; ParsedKeyPackageHeader { mls_version: 0, cipher_suite: 0, user_id: 0 } }
+            }
+            assert hdr.mls_version == MLS_VERSION_1_0
+            assert hdr.cipher_suite == DAVE_CIPHERSUITE_P256_AES128GCM_SHA256
+            assert hdr.user_id == alice_id
+        }
+        _ => assert false
+    }
+    assert alice.status() == .PendingEpoch
+
+    // OP 30 Welcome with transition_id == 0 -> executes immediately!
+    let welcome_body = build_mls_commit_payload(group_id, 1u64, b"epoch-1-welcome")
+    let op30_t0 = encode_op30_welcome(0u16, welcome_body.view_of())
+    let a_out0 = match (try alice.on_welcome(op30_t0.view_of())) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<DaveOutboundMessage>() }
+    }
+    let b_out0 = match (try bob.on_welcome(op30_t0.view_of())) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<DaveOutboundMessage>() }
+    }
+    assert a_out0.len() == 0u64
+    assert b_out0.len() == 0u64
+    assert alice.current_epoch == 1u64
+    assert bob.current_epoch == 1u64
+    assert alice.status() == .Active
+
+    // Alice encrypts an Opus frame in epoch 1; Bob decrypts it
+    let ep1_frame = match (try alice.encrypt_frame(.OpusAudio, b"hello epoch 1")) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<u8>() }
+    }
+    let ep1_plain = match (try bob.decrypt_frame(alice_id, .OpusAudio, ep1_frame.view_of())) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<u8>() }
+    }
+    assert bytes_eq(ep1_plain.view_of(), b"hello epoch 1")
+
+    // Capture an in-flight epoch 1 frame from Alice before epoch 2 activates
+    let inflight_ep1 = match (try alice.encrypt_frame(.OpusAudio, b"in-flight ep1")) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<u8>() }
+    }
+
+    // OP 27 Proposals (Append) -> emits OP 28 CommitWelcome
+    let op27 = encode_op27_proposals(.Append, b"add-charlie-proposal")
+    let prop_msgs = match (try alice.on_proposals(op27.view_of())) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<DaveOutboundMessage>() }
+    }
+    assert prop_msgs.len() == 1u64
+    let commit_bytes = match prop_msgs.get(0u64)? {
+        .SendCommitWelcome(c) => c
+        _ => { assert false; Vec.new<u8>() }
+    }
+
+    // OP 29 AnnounceCommitTransition with transition_id = 7 (> 0) -> stages & emits OP 23 TransitionReady(7)
+    let op29_t7 = encode_op29_announce_commit(7u16, commit_bytes.view_of())
+    let a_ready = match (try alice.on_announce_commit_transition(op29_t7.view_of())) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<DaveOutboundMessage>() }
+    }
+    let b_ready = match (try bob.on_announce_commit_transition(op29_t7.view_of())) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<DaveOutboundMessage>() }
+    }
+    assert a_ready.len() == 1u64 && a_ready.get(0u64)? == .SendTransitionReady(7u16)
+    assert b_ready.len() == 1u64 && b_ready.get(0u64)? == .SendTransitionReady(7u16)
+    assert alice.current_epoch == 1u64
+    assert alice.has_pending_transition(7u16)
+
+    // OP 22 ExecuteTransition(7) activates epoch 2
+    let a_exec = match (try alice.on_execute_transition(ExecuteTransitionPayload { transition_id: 7u16 })) {
+        .Ok(ok) => ok
+        .Err(_) => false
+    }
+    let b_exec = match (try bob.on_execute_transition(ExecuteTransitionPayload { transition_id: 7u16 })) {
+        .Ok(ok) => ok
+        .Err(_) => false
+    }
+    assert a_exec && b_exec
+    assert alice.current_epoch == 2u64
+    assert bob.current_epoch == 2u64
+    assert !alice.has_pending_transition(7u16)
+
+    // Bob can STILL decrypt the in-flight epoch 1 frame via retained previous-epoch ratchet!
+    let inflight_dec = match (try bob.decrypt_frame(alice_id, .OpusAudio, inflight_ep1.view_of())) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<u8>() }
+    }
+    assert bytes_eq(inflight_dec.view_of(), b"in-flight ep1")
+
+    // And Bob decrypts new epoch 2 frames too
+    let ep2_frame = match (try alice.encrypt_frame(.OpusAudio, b"hello epoch 2")) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<u8>() }
+    }
+    let ep2_plain = match (try bob.decrypt_frame(alice_id, .OpusAudio, ep2_frame.view_of())) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<u8>() }
+    }
+    assert bytes_eq(ep2_plain.view_of(), b"hello epoch 2")
+}
+
+test "dave session invalid commit triggers OP 31 recovery with fresh key package" {
+    let s = DaveSession.new(5555u64, 9999u64)
+    let ep1 = match (try s.on_prepare_epoch(PrepareEpochPayload { protocol_version: 1u16, epoch: 1u64 })) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<DaveOutboundMessage>() }
+    }
+    let kp1 = match ep1.get(0u64)? {
+        .SendKeyPackage(k) => k
+        _ => { assert false; Vec.new<u8>() }
+    }
+
+    // Corrupt commit (wrong MLS version prefix 0xDEAD) on transition_id = 12
+    let bad_commit = encode_op29_announce_commit(12u16, b"\xde\xad\xbe\xef")
+    let recovery = match (try s.on_announce_commit_transition(bad_commit.view_of())) {
+        .Ok(v) => v
+        .Err(_) => { assert false; Vec.new<DaveOutboundMessage>() }
+    }
+    assert recovery.len() == 2u64
+    assert recovery.get(0u64)? == .SendInvalidCommitWelcome(12u16)
+    match recovery.get(1u64)? {
+        .SendKeyPackage(kp2) => {
+            // Fresh KeyPackage differs from initial KeyPackage and still carries user 9999 + ciphersuite 0x0002
+            assert !bytes_eq(kp1.view_of(), kp2.view_of())
+            let hdr = match (try parse_mls_key_package_header(kp2.view_of())) {
+                .Ok(h) => h
+                .Err(_) => { assert false; ParsedKeyPackageHeader { mls_version: 0, cipher_suite: 0, user_id: 0 } }
+            }
+            assert hdr.cipher_suite == DAVE_CIPHERSUITE_P256_AES128GCM_SHA256
+            assert hdr.user_id == 9999u64
+        }
+        _ => assert false
+    }
+}
+
+priv fn roundtrip_via_service(sender_id: u64, plain: [u8]) -> Vec<u8> needs { dante.ports.DaveCrypto } fails { dante.ports.CryptoError } {
+    let enc = dante.ports.DaveCrypto.encrypt_frame(.OpusAudio, plain)?
+    dante.ports.DaveCrypto.decrypt_frame(sender_id, .OpusAudio, enc.view_of())?
+}
+
+test "dave session crypto layer implements dante.ports.DaveCrypto" {
+    let uid: u64 = 424242u64
+    let sess = DaveSession.new(8888u64, uid)
+    let welcome = encode_op30_welcome(0u16, build_mls_commit_payload(8888u64, 1u64, b"layer-welcome").view_of())
+    assert (try sess.on_welcome(welcome.view_of())) is .Ok(_)
+
+    let handle = DaveSessionHandle.new(move sess)
+    defer handle.release()
+    let got = provide { DaveSessionCrypto(handle) } {
+        match (try roundtrip_via_service(uid, b"service layer roundtrip")) {
+            .Ok(v) => v
+            .Err(_) => { assert false; Vec.new<u8>() }
+        }
+    }
+    assert bytes_eq(got.view_of(), b"service layer roundtrip")
+}
+
+test "pure-blood xchacha20_poly1305 matches libsodium byte-for-byte" {
+    let key: [u8; 32] = [
+        0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+        0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f,
+        0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
+        0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f,
+    ]
+    let nonce24: [u8; 24] = [
+        0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+        0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+        0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57,
+    ]
+    let aad = b"discord-rtpsize-aad-header"
+    let plain = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+
+    let pure_sealed = xchacha20_poly1305_seal(key, nonce24, aad, plain)?
+    let sodium_sealed = provide { SodiumAead } {
+        assert sodium_ensure_init()
+        sodium_xchacha20_poly1305_seal(key, nonce24, aad, plain)?
+    }
+    assert bytes_eq(pure_sealed.view_of(), sodium_sealed.view_of())
+
+    let opened_by_sodium = provide { SodiumAead } {
+        sodium_xchacha20_poly1305_open(key, nonce24, aad, pure_sealed.view_of())?
+    }
+    assert bytes_eq(opened_by_sodium.view_of(), plain)
+
+    let opened_by_pure = xchacha20_poly1305_open(key, nonce24, aad, sodium_sealed.view_of())?
+    assert bytes_eq(opened_by_pure.view_of(), plain)
+}
+
+test "aes128_gcm_seal_tag8 matches truncated std.crypto.aes_gcm_seal and rejects bad tags" {
+    let key16: [u8; 16] = [
+        0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c,
+        0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83, 0x08,
+    ]
+    let nonce12 = dave_gcm_iv(0x01020304u32)
+    let aad = b"unencrypted-nal-header"
+    let plain = b"secret video slice payload bytes"
+
+    let (ct, tag8) = aes128_gcm_seal_tag8(key16, nonce12, aad, plain)?
+    let full_sealed = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(key16, nonce12, aad, plain, mut full_sealed)?
+    let fv = full_sealed.view_of()
+    assert bytes_eq(ct.view_of(), fv[0..plain.len])
+    assert bytes_eq(tag8, fv[plain.len..plain.len + 8u64])
+
+    let pt = aes128_gcm_open_tag8(key16, nonce12, aad, ct.view_of(), tag8)?
+    assert bytes_eq(pt.view_of(), plain)
+
+    // Flipping 1 bit in tag8 must fail
+    let bad_tag = tag8
+    bad_tag[7] = bad_tag[7] ^ 0x01u8
+    assert (try aes128_gcm_open_tag8(key16, nonce12, aad, ct.view_of(), bad_tag)) is .Err(_)
+
+    // Empty plaintext with AAD also roundtrips and verifies
+    let (empty_ct, empty_tag8) = aes128_gcm_seal_tag8(key16, nonce12, aad, b"")?
+    assert empty_ct.len() == 0u64
+    let empty_pt = aes128_gcm_open_tag8(key16, nonce12, aad, empty_ct.view_of(), empty_tag8)?
+    assert empty_pt.len() == 0u64
+}
+
+test "replay window allows out-of-order within 64 and rejects duplicates and stale nonces" {
+    let w = ReplayWindow.new()
+    assert w.check_and_accept(10u32)
+    assert w.check_and_accept(15u32)
+    assert w.check_and_accept(12u32)
+    assert !w.check_and_accept(12u32) // duplicate
+    assert !w.check_and_accept(10u32) // duplicate
+    assert w.check_and_accept(100u32) // advances max to 100
+    assert w.check_and_accept(37u32)  // diff = 63 (in window)
+    assert !w.check_and_accept(36u32) // diff = 64 (too old)
+    assert !w.check_and_accept(37u32) // duplicate
+}
+
+test "dave session OP 21 downgrade to passthrough and server binary frame dispatch" {
+    let s = DaveSession.new(777u64, 1234u64)
+    // Dispatch OP 25 via server binary envelope [2B seq BE][1B op][payload]
+    let ext = encode_op25_external_sender(b"\x01\x02\x03\x04", b"\x00\x00\x00\x00\x00\x00\x00\x01")?
+    let bin25 = std.bytes.Bytes.new()
+    bin25.push_u16_be(1u16)
+    bin25.push_byte(OP_EXTERNAL_SENDER)
+    bin25.push_bytes(ext.view_of())
+    let _ = s.on_binary_frame(bin25.view_of())?
+    assert s.external_sender is .Some(_)
+
+    // Activate epoch 1 via OP 30 binary frame (transition_id = 0)
+    let w_body = encode_op30_welcome(0u16, build_mls_commit_payload(777u64, 1u64, b"w1").view_of())
+    let bin30 = std.bytes.Bytes.new()
+    bin30.push_u16_be(2u16)
+    bin30.push_byte(OP_WELCOME)
+    bin30.push_bytes(w_body.view_of())
+    let _ = s.on_binary_frame(bin30.view_of())?
+    assert s.status() == .Active
+
+    // OP 21 PrepareTransition(protocol_version = 0, transition_id = 5) -> emits OP 23 Ready(5)
+    let prep = s.on_prepare_transition(PrepareTransitionPayload { protocol_version: 0u16, transition_id: 5u16 })?
+    assert prep.len() == 1u64 && prep.get(0u64)? == .SendTransitionReady(5u16)
+    assert s.status() == .Active
+
+    // OP 22 ExecuteTransition(5) downgrades to passthrough
+    assert s.on_execute_transition(ExecuteTransitionPayload { transition_id: 5u16 })?
+    assert s.status() == .Inactive
+    assert s.protocol_version == 0u16
+    assert s.current_epoch == 0u64
+    let pass_out = s.encrypt_frame(.OpusAudio, b"plain passthrough")?
+    assert bytes_eq(pass_out.view_of(), b"plain passthrough")
+}

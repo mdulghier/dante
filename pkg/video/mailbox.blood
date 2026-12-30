@@ -1,0 +1,718 @@
+namespace dante.video
+
+/// Single-plane 32-bit BGRA CoreVideo pixel format ('BGRA').
+pub const PIXEL_FORMAT_BGRA32: u32 = 0x42475241u32
+
+/// Maximum number of concurrent video slots in a `FrameMailbox`.
+pub const MAILBOX_MAX_SLOTS: u32 = 16u32
+
+/// Reserved slot for local AVFoundation camera preview/capture.
+pub const SLOT_LOCAL_CAMERA: u32 = 1u32
+
+/// Reserved slot for local ScreenCaptureKit display/window share.
+pub const SLOT_LOCAL_SCREEN: u32 = 2u32
+
+/// First slot reserved for remote call participants (slots 3..15).
+pub const SLOT_REMOTE_BASE: u32 = 3u32
+
+priv const ATOMIC_RELAXED: i32 = 0i32
+priv const ATOMIC_ACQUIRE: i32 = 2i32
+priv const ATOMIC_RELEASE: i32 = 3i32
+
+priv const CF_NUMBER_SINT32_TYPE: i64 = 3i64
+priv const CF_NUMBER_SINT64_TYPE: i64 = 4i64
+
+// Native FrameSlotTable memory layout:
+// Header (64 bytes):
+//   +0:  session_gen (u64, atomic)
+//   +8:  lock (u32 os_unfair_lock + 4 bytes pad)
+//   +16: slot_count (u64 = 16)
+//   +24: closed (u64, atomic: 0 = active, 1 = closed)
+// Slots (16 * 64 bytes = 1024 bytes, starting at +64):
+//   +0:  pixel_buffer (u64, retained CVPixelBufferRef or 0)
+//   +8:  version (u64, atomic monotonic counter)
+//   +16: width (u64)
+//   +24: height (u64)
+//   +32: timestamp_ms (u64)
+//   +40: frame_gen (u64)
+priv const TABLE_HEADER_BYTES: u64 = 64u64
+priv const SLOT_STRIDE_BYTES: u64 = 64u64
+priv const TABLE_TOTAL_BYTES: u64 = 64u64 + 16u64 * 64u64
+
+priv const OFF_SESSION_GEN: u64 = 0u64
+priv const OFF_LOCK: u64 = 8u64
+priv const OFF_SLOT_COUNT: u64 = 16u64
+priv const OFF_CLOSED: u64 = 24u64
+
+priv const SLOT_OFF_PB: u64 = 0u64
+priv const SLOT_OFF_VER: u64 = 8u64
+priv const SLOT_OFF_W: u64 = 16u64
+priv const SLOT_OFF_H: u64 = 24u64
+priv const SLOT_OFF_TS: u64 = 32u64
+priv const SLOT_OFF_GEN: u64 = 40u64
+
+/// Native C, CoreFoundation, CoreVideo, and atomic primitives shared across `dante.video`.
+pub extern service CvSys {
+    fn calloc(count: u64, size: u64) -> u64 = "calloc"
+    fn free(ptr: u64) = "free"
+    fn memcpy(dst: u64, src: u64, n: u64) -> u64 = "memcpy"
+    fn atomic_load_8(ptr: u64, order: i32) -> u64 = "__atomic_load_8"
+    fn atomic_store_8(ptr: u64, val: u64, order: i32) = "__atomic_store_8"
+    fn lock_acquire(lock_ptr: u64) = "os_unfair_lock_lock"
+    fn lock_release(lock_ptr: u64) = "os_unfair_lock_unlock"
+
+    fn cf_release(cf: u64) = "CFRelease"
+    fn cf_retain(cf: u64) -> u64 = "CFRetain"
+    fn cf_dict_create_mutable(alloc: u64, capacity: i64, key_cb: u64, val_cb: u64) -> u64 = "CFDictionaryCreateMutable"
+    fn cf_dict_set_value(dict: u64, key: u64, val: u64) = "CFDictionarySetValue"
+    fn cf_number_create(alloc: u64, num_type: i64, val_ptr: u64) -> u64 = "CFNumberCreate"
+
+    @c_symbol("kCFTypeDictionaryKeyCallBacks")
+    fn cf_key_callbacks() -> std.ffi.Ptr<u8>
+    @c_symbol("kCFTypeDictionaryValueCallBacks")
+    fn cf_val_callbacks() -> std.ffi.Ptr<u8>
+    @c_symbol("kCFBooleanTrue")
+    fn cf_bool_true_sym() -> std.ffi.Ptr<u64>
+    @c_symbol("kCFBooleanFalse")
+    fn cf_bool_false_sym() -> std.ffi.Ptr<u64>
+    @c_symbol("kCFAllocatorNull")
+    fn cf_allocator_null_sym() -> std.ffi.Ptr<u64>
+
+    @c_symbol("kCVPixelBufferIOSurfacePropertiesKey")
+    fn cv_iosurface_key_sym() -> std.ffi.Ptr<u64>
+    @c_symbol("kCVPixelBufferPixelFormatTypeKey")
+    fn cv_pixel_format_key_sym() -> std.ffi.Ptr<u64>
+    @c_symbol("kCVPixelBufferWidthKey")
+    fn cv_width_key_sym() -> std.ffi.Ptr<u64>
+    @c_symbol("kCVPixelBufferHeightKey")
+    fn cv_height_key_sym() -> std.ffi.Ptr<u64>
+    @c_symbol("kCVPixelBufferMetalCompatibilityKey")
+    fn cv_metal_compat_key_sym() -> std.ffi.Ptr<u64>
+
+    fn cv_pb_create(alloc: u64, width: u64, height: u64, pixel_format: u32, attrs: u64, out_pb: u64) -> i32 = "CVPixelBufferCreate"
+    fn cv_pb_retain(pb: u64) -> u64 = "CVPixelBufferRetain"
+    fn cv_pb_release(pb: u64) = "CVPixelBufferRelease"
+    fn cv_pb_get_width(pb: u64) -> u64 = "CVPixelBufferGetWidth"
+    fn cv_pb_get_height(pb: u64) -> u64 = "CVPixelBufferGetHeight"
+    fn cv_pb_get_bytes_per_row(pb: u64) -> u64 = "CVPixelBufferGetBytesPerRow"
+    fn cv_pb_get_pixel_format(pb: u64) -> u32 = "CVPixelBufferGetPixelFormatType"
+    fn cv_pb_lock_base(pb: u64, flags: u64) -> i32 = "CVPixelBufferLockBaseAddress"
+    fn cv_pb_unlock_base(pb: u64, flags: u64) -> i32 = "CVPixelBufferUnlockBaseAddress"
+    fn cv_pb_get_base(pb: u64) -> u64 = "CVPixelBufferGetBaseAddress"
+}
+
+/// Read a raw `u64` from native memory.
+pub fn mem_read_u64(addr: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(addr).read()
+}
+
+/// Write a raw `u64` to native memory.
+pub fn mem_write_u64(addr: u64, val: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(addr).write(val)
+}
+
+/// Read a raw `i64` from native memory.
+pub fn mem_read_i64(addr: u64) -> i64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<i64>(addr).read()
+}
+
+/// Write a raw `i64` to native memory.
+pub fn mem_write_i64(addr: u64, val: i64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<i64>(addr).write(val)
+}
+
+/// Read a raw `u32` from native memory.
+pub fn mem_read_u32(addr: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(addr).read()
+}
+
+/// Write a raw `u32` to native memory.
+pub fn mem_write_u32(addr: u64, val: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(addr).write(val)
+}
+
+/// Write a raw `i32` to native memory.
+pub fn mem_write_i32(addr: u64, val: i32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<i32>(addr).write(val)
+}
+
+/// Read a raw `u8` from native memory.
+pub fn mem_read_u8(addr: u64) -> u8 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u8>(addr).read()
+}
+
+/// Write a raw `u8` to native memory.
+pub fn mem_write_u8(addr: u64, val: u8) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(addr).write(val)
+}
+
+/// Copy a Blood byte slice into a newly `calloc`-allocated native buffer.
+pub fn alloc_native_bytes(bytes: [u8]) -> u64 needs { CvSys, std.Unsafe } {
+    let n = bytes.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let buf = CvSys.calloc(1u64, n)
+    if buf == 0u64 {
+        return 0u64
+    }
+    let i = 0u64
+    while i < n {
+        mem_write_u8(buf + i, bytes[i])
+        i = i + 1u64
+    }
+    buf
+}
+
+/// Copy `len` bytes from a native pointer into a Blood `Vec<u8>`.
+pub fn copy_native_to_vec(ptr: u64, len: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    if ptr == 0u64 || len == 0u64 {
+        return out
+    }
+    let i = 0u64
+    while i < len {
+        out.push(mem_read_u8(ptr + i))
+        i = i + 1u64
+    }
+    out
+}
+
+/// Dereference `kCFBooleanTrue`.
+pub fn cf_bool_true() -> u64 needs { CvSys, std.Unsafe } {
+    CvSys.cf_bool_true_sym().read()
+}
+
+/// Dereference `kCFBooleanFalse`.
+pub fn cf_bool_false() -> u64 needs { CvSys, std.Unsafe } {
+    CvSys.cf_bool_false_sym().read()
+}
+
+/// Dereference `kCFAllocatorNull`.
+pub fn cf_allocator_null() -> u64 needs { CvSys, std.Unsafe } {
+    CvSys.cf_allocator_null_sym().read()
+}
+
+/// Create a mutable `CFDictionary` properly configured with CFType retain/release callbacks.
+pub fn cf_dict_new(capacity: i64) -> u64 needs { CvSys } {
+    let kcb = CvSys.cf_key_callbacks().raw()
+    let vcb = CvSys.cf_val_callbacks().raw()
+    CvSys.cf_dict_create_mutable(0u64, capacity, kcb, vcb)
+}
+
+/// Create a `CFNumber` wrapping a 32-bit signed integer. Caller must `CFRelease`.
+pub fn cf_number_i32(val: i32) -> u64 needs { CvSys, std.Unsafe } {
+    let box_ptr = CvSys.calloc(1u64, 8u64)
+    if box_ptr == 0u64 {
+        return 0u64
+    }
+    mem_write_i32(box_ptr, val)
+    let num = CvSys.cf_number_create(0u64, CF_NUMBER_SINT32_TYPE, box_ptr)
+    CvSys.free(box_ptr)
+    num
+}
+
+/// Create a `CFNumber` wrapping a 64-bit signed integer. Caller must `CFRelease`.
+pub fn cf_number_i64(val: i64) -> u64 needs { CvSys, std.Unsafe } {
+    let box_ptr = CvSys.calloc(1u64, 8u64)
+    if box_ptr == 0u64 {
+        return 0u64
+    }
+    mem_write_i64(box_ptr, val)
+    let num = CvSys.cf_number_create(0u64, CF_NUMBER_SINT64_TYPE, box_ptr)
+    CvSys.free(box_ptr)
+    num
+}
+
+/// Build a CoreVideo pixel buffer attributes dictionary requesting IOSurface-backed
+/// Metal-compatible `kCVPixelFormatType_32BGRA`. Pass `width == 0` / `height == 0`
+/// to omit explicit dimensions (e.g. for VideoToolbox decoder destination attributes).
+pub fn cf_make_iosurface_bgra_attrs(width: u64, height: u64) -> u64 needs { CvSys, std.Unsafe } {
+    let attrs = cf_dict_new(5i64)
+    if attrs == 0u64 {
+        return 0u64
+    }
+    let io_props = cf_dict_new(0i64)
+    if io_props != 0u64 {
+        let io_key = CvSys.cv_iosurface_key_sym().read()
+        CvSys.cf_dict_set_value(attrs, io_key, io_props)
+        CvSys.cf_release(io_props)
+    }
+    let metal_key = CvSys.cv_metal_compat_key_sym().read()
+    CvSys.cf_dict_set_value(attrs, metal_key, cf_bool_true())
+
+    let fmt_num = cf_number_i32(PIXEL_FORMAT_BGRA32.to_i32())
+    if fmt_num != 0u64 {
+        let fmt_key = CvSys.cv_pixel_format_key_sym().read()
+        CvSys.cf_dict_set_value(attrs, fmt_key, fmt_num)
+        CvSys.cf_release(fmt_num)
+    }
+    if width > 0u64 {
+        let w_num = cf_number_i64(width.to_i64())
+        if w_num != 0u64 {
+            let w_key = CvSys.cv_width_key_sym().read()
+            CvSys.cf_dict_set_value(attrs, w_key, w_num)
+            CvSys.cf_release(w_num)
+        }
+    }
+    if height > 0u64 {
+        let h_num = cf_number_i64(height.to_i64())
+        if h_num != 0u64 {
+            let h_key = CvSys.cv_height_key_sym().read()
+            CvSys.cf_dict_set_value(attrs, h_key, h_num)
+            CvSys.cf_release(h_num)
+        }
+    }
+    attrs
+}
+
+/// Create a single-plane `kCVPixelFormatType_32BGRA` (`0x42475241`) IOSurface-backed
+/// `CVPixelBuffer` ready for zero-copy Metal / `ui.Window.bind_external` presentation.
+/// Caller owns the returned `+1` `CVPixelBufferRef` and must release via `pixel_buffer_release`.
+pub fn create_bgra_iosurface_pixel_buffer(width: u64, height: u64) -> Option<u64> needs { CvSys, std.Unsafe } {
+    if width == 0u64 || height == 0u64 {
+        return .None
+    }
+    let attrs = cf_dict_new(2i64)
+    if attrs == 0u64 {
+        return .None
+    }
+    let io_props = cf_dict_new(0i64)
+    if io_props != 0u64 {
+        let io_key = CvSys.cv_iosurface_key_sym().read()
+        CvSys.cf_dict_set_value(attrs, io_key, io_props)
+        CvSys.cf_release(io_props)
+    }
+    let metal_key = CvSys.cv_metal_compat_key_sym().read()
+    CvSys.cf_dict_set_value(attrs, metal_key, cf_bool_true())
+
+    let out_box = CvSys.calloc(1u64, 8u64)
+    if out_box == 0u64 {
+        CvSys.cf_release(attrs)
+        return .None
+    }
+    let rc = CvSys.cv_pb_create(0u64, width, height, PIXEL_FORMAT_BGRA32, attrs, out_box)
+    let pb = mem_read_u64(out_box)
+    CvSys.free(out_box)
+    CvSys.cf_release(attrs)
+    if rc == 0i32 && pb != 0u64 {
+        .Some(pb)
+    } else {
+        .None
+    }
+}
+
+pub fn pixel_buffer_retain(pb: u64) -> u64 needs { CvSys } {
+    if pb == 0u64 { return 0u64 }
+    CvSys.cv_pb_retain(pb)
+}
+
+pub fn pixel_buffer_release(pb: u64) needs { CvSys } {
+    if pb == 0u64 { return () }
+    CvSys.cv_pb_release(pb)
+}
+
+pub fn pixel_buffer_width(pb: u64) -> u64 needs { CvSys } {
+    if pb == 0u64 { return 0u64 }
+    CvSys.cv_pb_get_width(pb)
+}
+
+pub fn pixel_buffer_height(pb: u64) -> u64 needs { CvSys } {
+    if pb == 0u64 { return 0u64 }
+    CvSys.cv_pb_get_height(pb)
+}
+
+pub fn pixel_buffer_bytes_per_row(pb: u64) -> u64 needs { CvSys } {
+    if pb == 0u64 { return 0u64 }
+    CvSys.cv_pb_get_bytes_per_row(pb)
+}
+
+pub fn pixel_buffer_format(pb: u64) -> u32 needs { CvSys } {
+    if pb == 0u64 { return 0u32 }
+    CvSys.cv_pb_get_pixel_format(pb)
+}
+
+priv fn clamp_u8(v: i64) -> u32 {
+    if v < 0i64 {
+        0u32
+    } else if v > 255i64 {
+        255u32
+    } else {
+        v.to_u32()
+    }
+}
+
+/// Smooth falloff around a moving highlight, evaluated in normalized image space.
+@inline
+priv fn light(distance: f32, scale: f32) -> f32 {
+    let v = distance * scale
+    1.0 / (1.0 + v * v)
+}
+
+@inline
+priv fn coverage(distance: f32, pixel: f32) -> f32 {
+    std.num.min<f32>(1.0, std.num.max<f32>(0.0, distance / (2.0 * pixel) + 0.5))
+}
+
+@inline
+priv fn channel(value: f32) -> u32 {
+    clamp_u8(value.to_i64())
+}
+
+/// The fallback textures are illuminated folds of colour. Compute the moving
+/// curves once per column so the inner loop only shades their cross section.
+/// Variant 0 is the camera, 1 and 2 are sharing previews, 3 is the sample desktop.
+pub fn fill_test_pattern(pb: u64, frame_index: u64, variant: u32) needs { CvSys, std.Unsafe } {
+    if pb == 0u64 || CvSys.cv_pb_lock_base(pb, 0u64) != 0i32 { return }
+    defer { let _ = CvSys.cv_pb_unlock_base(pb, 0u64) }
+    let base = CvSys.cv_pb_get_base(pb)
+    let w = CvSys.cv_pb_get_width(pb)
+    let h = CvSys.cv_pb_get_height(pb)
+    let stride = CvSys.cv_pb_get_bytes_per_row(pb)
+    if base == 0u64 || w == 0 || h == 0 || stride < w * 4 { return }
+    let phase = (frame_index % 720u64).to_f32() * (6.283185 / 720.0)
+    let desktop = variant == 3u32
+    let cool = variant != 0u32
+    let dy = 1.0 / h.to_f32()
+    for x in 0..w {
+        let u = (x.to_f32() + 0.5) / w.to_f32()
+        let t = if cool { 1.0 - u } else { u }
+        let a = if cool {
+            0.23 + 0.23 * std.f32.sin(t * 5.2 + phase) + t * 0.19
+        } else {
+            0.55 + 0.22 * std.f32.sin(t * 4.7 - 0.55 + phase) - t * 0.34
+        }
+        let b = if cool {
+            0.27 + t * 0.49 - 0.24 * std.f32.sin(t * 4.8 + phase)
+        } else {
+            0.58 - 0.19 * std.f32.cos(t * 4.1 + 0.7 - phase)
+        }
+        let c = if cool {
+            0.78 - 0.21 * std.f32.sin(t * 4.7 + phase) + 0.03 * t
+        } else {
+            0.91 - 0.47 * t + 0.15 * std.f32.sin(t * 5.2 + phase)
+        }
+        let key = light(t - 0.77, 3.2)
+        let side = light(t - 0.12, 4.3)
+        let slope = 1.11 - 0.78 * u + 0.22 * std.f32.sin(4.0 * u)
+        for y in 0..h {
+            let v = (y.to_f32() + 0.5) * dy
+            let (r, g, blue) = if desktop {
+                let glow = light(v - 0.72 + 0.58 * u, 3.0)
+                let edge = light(v - slope, 8.0)
+                (22.0 + 74.0 * glow + 34.0 * edge + 30.0 * u,
+                 33.0 + 81.0 * glow + 31.0 * edge + 14.0 * t,
+                 64.0 + 116.0 * glow + 47.0 * edge)
+            } else {
+                let first = v - a
+                let second = v - b
+                let third = v - c
+                let sky = light(first + 0.16, 3.1)
+                let haze = light(second + 0.10, 4.6)
+                let sun = key * (sky * 0.64 + haze * 0.42)
+                let shade = side * sky * 0.80
+                let rim = light(first, 9.0) * (0.25 + 0.75 * t)
+                // Blend the curved edges over a pixel footprint to keep motion smooth.
+                let front = coverage(first, dy)
+                sun *= 1.0 - front * (0.73 - 0.58 * light(first, 15.0))
+                shade *= 1.0 - front * 0.46
+                rim *= 1.0 - front * (0.6 - 0.6 * light(first, 110.0))
+                let mid = coverage(second, dy)
+                let near = coverage(third, dy)
+                sun *= (1.0 - 0.78 * mid) * (1.0 - 0.66 * near)
+                shade *= (1.0 - 0.66 * mid) * (1.0 - 0.75 * near)
+                rim += mid * (light(second, 9.0) * (0.08 + side * 0.85) + light(second, 160.0) * 0.19 - rim)
+                rim += near * ((0.09 + 0.34 * t) * light(third, 13.0) + 0.1 * light(third, 120.0) - rim)
+                if cool {
+                    (6.0 + 20.0 * shade + 39.0 * sun + 74.0 * rim,
+                     17.0 + 48.0 * shade + 156.0 * sun + 84.0 * rim,
+                     35.0 + 101.0 * shade + 168.0 * sun + 92.0 * rim)
+                } else {
+                    (19.0 + 56.0 * shade + 231.0 * sun + 103.0 * rim,
+                     14.0 + 51.0 * shade + 124.0 * sun + 79.0 * rim,
+                     39.0 + 129.0 * shade + 82.0 * sun + 95.0 * rim)
+                }
+            }
+            let bgra = channel(blue) | (channel(g) << 8u32) | (channel(r) << 16u32) | 0xFF00_0000u32
+            mem_write_u32(base + y * stride + x * 4u64, bgra)
+        }
+    }
+}
+
+/// Retained snapshot of the latest frame in a `FrameMailbox` slot.
+/// Caller owns a `+1` reference on `pixel_buffer` and must release via `release_snapshot`
+/// (or `pixel_buffer_release`) once bound/inspected.
+@derive(Copy, Eq, Show)
+pub struct FrameSnapshot {
+    pub slot: u32
+    pub pixel_buffer: u64
+    pub version: u64
+    pub width: u64
+    pub height: u64
+    pub timestamp_ms: u64
+    pub generation: u64
+}
+
+/// Release the retained `CVPixelBufferRef` held by a `FrameSnapshot`.
+pub fn release_snapshot(snap: FrameSnapshot) needs { CvSys } {
+    pixel_buffer_release(snap.pixel_buffer)
+}
+
+/// Native heap-allocated atomic slot table (16 slots) shared between producer callbacks
+/// (camera, screen share, VideoToolbox decoders) and the UI renderer.
+@derive(Copy, Eq, Show)
+pub struct FrameSlotTable {
+    pub raw: u64
+}
+
+/// Generation-tagged retained latest-frame mailbox over a `FrameSlotTable`.
+@derive(Copy, Eq, Show)
+pub struct FrameMailbox {
+    pub table: FrameSlotTable
+}
+
+priv fn slot_addr(table_ptr: u64, slot: u32) -> u64 {
+    table_ptr + TABLE_HEADER_BYTES + slot.to_u64() * SLOT_STRIDE_BYTES
+}
+
+/// Allocate a new 16-slot native `FrameSlotTable` tagged with `initial_gen`.
+pub fn FrameSlotTable.create(initial_gen: u64) -> FrameSlotTable needs { CvSys, std.Unsafe } {
+    let ptr = CvSys.calloc(1u64, TABLE_TOTAL_BYTES)
+    if ptr != 0u64 {
+        CvSys.atomic_store_8(ptr + OFF_SESSION_GEN, initial_gen, ATOMIC_RELEASE)
+        mem_write_u64(ptr + OFF_SLOT_COUNT, MAILBOX_MAX_SLOTS.to_u64())
+        CvSys.atomic_store_8(ptr + OFF_CLOSED, 0u64, ATOMIC_RELEASE)
+    }
+    FrameSlotTable { raw: ptr }
+}
+
+/// Read the active call generation atomically.
+pub fn FrameSlotTable.generation(t: FrameSlotTable) -> u64 needs { CvSys } {
+    if t.raw == 0u64 { return 0u64 }
+    CvSys.atomic_load_8(t.raw + OFF_SESSION_GEN, ATOMIC_ACQUIRE)
+}
+
+/// Update the active call generation atomically (synchronized with publishers).
+pub fn FrameSlotTable.set_generation(t: FrameSlotTable, new_gen: u64) needs { CvSys } {
+    if t.raw == 0u64 { return () }
+    CvSys.lock_acquire(t.raw + OFF_LOCK)
+    CvSys.atomic_store_8(t.raw + OFF_SESSION_GEN, new_gen, ATOMIC_RELEASE)
+    CvSys.lock_release(t.raw + OFF_LOCK)
+}
+
+/// Fast lock-free read of a slot's current version counter (0 if never published).
+pub fn FrameSlotTable.slot_version(t: FrameSlotTable, slot: u32) -> u64 needs { CvSys } {
+    if t.raw == 0u64 || slot >= MAILBOX_MAX_SLOTS {
+        return 0u64
+    }
+    let sa = slot_addr(t.raw, slot)
+    CvSys.atomic_load_8(sa + SLOT_OFF_VER, ATOMIC_ACQUIRE)
+}
+
+/// Thread-safe raw publish entrypoint callable from any OS callback thread (`@c_fn`).
+/// Retains `pb` if `expected_gen` matches the active generation and the table is open;
+/// stale-generation frames are ignored safely without retaining.
+/// Returns `true` if published, `false` if rejected (stale generation, invalid slot, or closed).
+pub fn mailbox_publish_raw(table_ptr: u64, slot: u32, expected_gen: u64, pb: u64, timestamp_ms: u64) -> bool needs { CvSys, std.Unsafe } {
+    if table_ptr == 0u64 || pb == 0u64 || slot >= MAILBOX_MAX_SLOTS {
+        return false
+    }
+    if CvSys.atomic_load_8(table_ptr + OFF_CLOSED, ATOMIC_ACQUIRE) != 0u64 {
+        return false
+    }
+    if CvSys.atomic_load_8(table_ptr + OFF_SESSION_GEN, ATOMIC_ACQUIRE) != expected_gen {
+        return false
+    }
+    let w = CvSys.cv_pb_get_width(pb)
+    let h = CvSys.cv_pb_get_height(pb)
+    let sa = slot_addr(table_ptr, slot)
+
+    CvSys.lock_acquire(table_ptr + OFF_LOCK)
+    let closed_now = CvSys.atomic_load_8(table_ptr + OFF_CLOSED, ATOMIC_ACQUIRE)
+    let gen_now = CvSys.atomic_load_8(table_ptr + OFF_SESSION_GEN, ATOMIC_ACQUIRE)
+    let accepted = closed_now == 0u64 && gen_now == expected_gen
+    let old_pb = 0u64
+    if accepted {
+        let _ = CvSys.cv_pb_retain(pb)
+        old_pb = mem_read_u64(sa + SLOT_OFF_PB)
+        mem_write_u64(sa + SLOT_OFF_PB, pb)
+        mem_write_u64(sa + SLOT_OFF_W, w)
+        mem_write_u64(sa + SLOT_OFF_H, h)
+        mem_write_u64(sa + SLOT_OFF_TS, timestamp_ms)
+        mem_write_u64(sa + SLOT_OFF_GEN, expected_gen)
+        let prev_ver = CvSys.atomic_load_8(sa + SLOT_OFF_VER, ATOMIC_RELAXED)
+        CvSys.atomic_store_8(sa + SLOT_OFF_VER, prev_ver + 1u64, ATOMIC_RELEASE)
+    }
+    CvSys.lock_release(table_ptr + OFF_LOCK)
+
+    if old_pb != 0u64 {
+        CvSys.cv_pb_release(old_pb)
+    }
+    accepted
+}
+
+/// Publish an already-owned (`+1`) `CVPixelBufferRef`, releasing the caller's reference
+/// unconditionally so stale-generation frames are never leaked.
+pub fn mailbox_publish_owned_raw(table_ptr: u64, slot: u32, expected_gen: u64, pb: u64, timestamp_ms: u64) -> bool needs { CvSys, std.Unsafe } {
+    let ok = mailbox_publish_raw(table_ptr, slot, expected_gen, pb, timestamp_ms)
+    pixel_buffer_release(pb)
+    ok
+}
+
+/// Atomically snapshot a slot if its version is newer than `last_seen_version`.
+/// Returns `.None` without locking when no new frame has arrived.
+/// When `.Some(snap)` is returned, `snap.pixel_buffer` is retained (`+1`) and must be
+/// released by the caller via `release_snapshot(snap)`.
+pub fn FrameSlotTable.snapshot_if_newer(t: FrameSlotTable, slot: u32, last_seen_version: u64) -> Option<FrameSnapshot> needs { CvSys, std.Unsafe } {
+    if t.raw == 0u64 || slot >= MAILBOX_MAX_SLOTS {
+        return .None
+    }
+    let sa = slot_addr(t.raw, slot)
+    let fast_ver = CvSys.atomic_load_8(sa + SLOT_OFF_VER, ATOMIC_ACQUIRE)
+    if fast_ver == 0u64 || fast_ver == last_seen_version {
+        return .None
+    }
+    CvSys.lock_acquire(t.raw + OFF_LOCK)
+    let pb = mem_read_u64(sa + SLOT_OFF_PB)
+    let ver = CvSys.atomic_load_8(sa + SLOT_OFF_VER, ATOMIC_RELAXED)
+    let w = mem_read_u64(sa + SLOT_OFF_W)
+    let h = mem_read_u64(sa + SLOT_OFF_H)
+    let ts = mem_read_u64(sa + SLOT_OFF_TS)
+    let fgen = mem_read_u64(sa + SLOT_OFF_GEN)
+    let has_frame = pb != 0u64 && ver != last_seen_version
+    if has_frame {
+        let _ = CvSys.cv_pb_retain(pb)
+    }
+    CvSys.lock_release(t.raw + OFF_LOCK)
+
+    if has_frame {
+        .Some(FrameSnapshot {
+            slot,
+            pixel_buffer: pb,
+            version: ver,
+            width: w,
+            height: h,
+            timestamp_ms: ts,
+            generation: fgen,
+        })
+    } else {
+        .None
+    }
+}
+
+/// Clear a single slot and release any retained pixel buffer outside the lock.
+pub fn FrameSlotTable.clear_slot(t: FrameSlotTable, slot: u32) needs { CvSys, std.Unsafe } {
+    if t.raw == 0u64 || slot >= MAILBOX_MAX_SLOTS {
+        return ()
+    }
+    let sa = slot_addr(t.raw, slot)
+    CvSys.lock_acquire(t.raw + OFF_LOCK)
+    let old_pb = mem_read_u64(sa + SLOT_OFF_PB)
+    mem_write_u64(sa + SLOT_OFF_PB, 0u64)
+    mem_write_u64(sa + SLOT_OFF_W, 0u64)
+    mem_write_u64(sa + SLOT_OFF_H, 0u64)
+    mem_write_u64(sa + SLOT_OFF_TS, 0u64)
+    CvSys.lock_release(t.raw + OFF_LOCK)
+    if old_pb != 0u64 {
+        CvSys.cv_pb_release(old_pb)
+    }
+}
+
+/// Clear all 16 slots and release all retained pixel buffers.
+pub fn FrameSlotTable.clear_all(t: FrameSlotTable) needs { CvSys, std.Unsafe } {
+    let i = 0u32
+    while i < MAILBOX_MAX_SLOTS {
+        t.clear_slot(i)
+        i = i + 1u32
+    }
+}
+
+/// Close and free the native `FrameSlotTable`, releasing all retained pixel buffers.
+/// Call only after all producers (decoders, camera, screen capture) have been invalidated/stopped.
+pub fn FrameSlotTable.destroy(t: FrameSlotTable) needs { CvSys, std.Unsafe } {
+    if t.raw == 0u64 {
+        return ()
+    }
+    CvSys.lock_acquire(t.raw + OFF_LOCK)
+    CvSys.atomic_store_8(t.raw + OFF_CLOSED, 1u64, ATOMIC_RELEASE)
+    CvSys.lock_release(t.raw + OFF_LOCK)
+    t.clear_all()
+    CvSys.free(t.raw)
+}
+
+/// Create a new `FrameMailbox` initialized to call generation `initial_gen`.
+pub fn FrameMailbox.new(initial_gen: u64) -> FrameMailbox needs { CvSys, std.Unsafe } {
+    FrameMailbox { table: FrameSlotTable.create(initial_gen) }
+}
+
+/// Return the raw native `FrameSlotTable` pointer for C / ObjC capture & decode callbacks.
+pub fn FrameMailbox.raw_table(mb: FrameMailbox) -> u64 {
+    mb.table.raw
+}
+
+pub fn FrameMailbox.generation(mb: FrameMailbox) -> u64 needs { CvSys } {
+    mb.table.generation()
+}
+
+pub fn FrameMailbox.set_generation(mb: FrameMailbox, new_gen: u64) needs { CvSys } {
+    mb.table.set_generation(new_gen)
+}
+
+/// Advance the active generation and clear all existing frames from the old call.
+pub fn FrameMailbox.advance_generation(mb: FrameMailbox) -> u64 needs { CvSys, std.Unsafe } {
+    let next = mb.table.generation() + 1u64
+    mb.table.set_generation(next)
+    mb.table.clear_all()
+    next
+}
+
+pub fn FrameMailbox.slot_version(mb: FrameMailbox, slot: u32) -> u64 needs { CvSys } {
+    mb.table.slot_version(slot)
+}
+
+/// Publish a borrowed `CVPixelBufferRef` into `slot` if `expected_gen` matches the active generation.
+pub fn FrameMailbox.publish(mb: FrameMailbox, slot: u32, expected_gen: u64, pb: u64, timestamp_ms: u64) -> bool needs { CvSys, std.Unsafe } {
+    mailbox_publish_raw(mb.table.raw, slot, expected_gen, pb, timestamp_ms)
+}
+
+/// Publish an owned (`+1`) `CVPixelBufferRef` into `slot`, releasing the caller's ref even if rejected.
+pub fn FrameMailbox.publish_owned(mb: FrameMailbox, slot: u32, expected_gen: u64, pb: u64, timestamp_ms: u64) -> bool needs { CvSys, std.Unsafe } {
+    mailbox_publish_owned_raw(mb.table.raw, slot, expected_gen, pb, timestamp_ms)
+}
+
+/// Snapshot the latest frame in `slot` only if its version exceeds `last_seen_version`.
+pub fn FrameMailbox.snapshot(mb: FrameMailbox, slot: u32, last_seen_version: u64) -> Option<FrameSnapshot> needs { CvSys, std.Unsafe } {
+    mb.table.snapshot_if_newer(slot, last_seen_version)
+}
+
+pub fn FrameMailbox.clear_slot(mb: FrameMailbox, slot: u32) needs { CvSys, std.Unsafe } {
+    mb.table.clear_slot(slot)
+}
+
+pub fn FrameMailbox.clear_all(mb: FrameMailbox) needs { CvSys, std.Unsafe } {
+    mb.table.clear_all()
+}
+
+pub fn FrameMailbox.destroy(mb: FrameMailbox) needs { CvSys, std.Unsafe } {
+    mb.table.destroy()
+}
+
+/// Convenience helper for Local Studio / camera-fallback preview: allocates a fresh
+/// IOSurface-backed `32BGRA` pixel buffer, renders `fill_test_pattern`, publishes it
+/// into `mb` at `slot` under `expected_gen`, and releases the temporary ownership ref.
+pub fn fill_and_publish_test_pattern(
+    mb: FrameMailbox,
+    slot: u32,
+    expected_gen: u64,
+    width: u64,
+    height: u64,
+    frame_index: u64,
+    variant: u32,
+    timestamp_ms: u64,
+) -> bool needs { CvSys, std.Unsafe } {
+    let .Some(pb) = create_bgra_iosurface_pixel_buffer(width, height) else {
+        return false
+    }
+    fill_test_pattern(pb, frame_index, variant)
+    mb.publish_owned(slot, expected_gen, pb, timestamp_ms)
+}

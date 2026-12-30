@@ -1,0 +1,357 @@
+/// Colour, type and the controls everything else is built from.
+///
+/// The panel is opaque black so it reads as one piece with the camera housing. Surfaces are solid
+/// steps up from that black, never glass on glass. Colour only ever carries state: mint is live or
+/// on, red is muted or ending, amber is a weak connection. Lines are whole points because half-point
+/// hairlines smear on 1x displays.
+namespace dante.ui
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+fn black() -> ui.Color { rgb(0x000000u32) }
+fn raised() -> ui.Color { rgb(0x17171Au32) }
+fn raised_hover() -> ui.Color { rgb(0x202024u32) }
+fn raised_down() -> ui.Color { rgb(0x2A2A2Fu32) }
+fn line() -> ui.Color { rgb(0x242428u32) }
+fn ink() -> ui.Color { rgb(0xF4F4F6u32) }
+fn ink_2() -> ui.Color { rgb(0xA6A6B0u32) }
+fn ink_3() -> ui.Color { rgb(0x7D7D88u32) }
+fn mint() -> ui.Color { rgb(0x3EDC8Bu32) }
+fn red() -> ui.Color { rgb(0xFF6259u32) }
+fn amber() -> ui.Color { rgb(0xF6B940u32) }
+fn smoke(alpha: f32) -> ui.Color { ui.Color.from_rgb(0x050506u32, alpha) }
+
+fn type_style(pt: f32, face: u8, color: ui.Color) -> ui.Style {
+    ui.Style { font: ui.Font.sized(pt, face), color: .Some(color) }
+}
+
+fn style_title() -> ui.Style { type_style(13.0, ui.FACE_SEMIBOLD, ink()) }
+fn style_body() -> ui.Style { type_style(13.0, ui.FACE_MEDIUM, ink()) }
+fn style_detail() -> ui.Style { type_style(12.0, ui.FACE_REGULAR, ink_3()) }
+fn style_section() -> ui.Style { type_style(11.0, ui.FACE_MEDIUM, ink_3()) }
+fn style_number() -> ui.Style { type_style(12.0, ui.FACE_TABULAR_MONO, ink_2()) }
+
+/// Keep user-provided names on one line without cutting a multi-scalar character.
+fn fit_label(mut v: ui.View<dante.model.UserIntent>, name: str, font: ui.Font, width: f32) -> str {
+    if v.measure_text(name, font) <= width { return name.clone() }
+    let limit = width - v.measure_text("…", font)
+    let end = 0u64
+    while end < name.len() {
+        let next = std.text.next_grapheme(name, end)
+        if v.measure_bytes(name[0..next], font) > limit { break }
+        end = next
+    }
+    let prefix = name[0..end]
+    "${prefix}…"
+}
+
+fn card() -> ui.Style {
+    ui.Style { bg: .Some(raised()), radius: 12.0, corners: .Squircle, clip_children: true }
+}
+
+@derive(Copy, Eq)
+enum Tone { Plain, Neutral, Primary, Live, Muted, Danger }
+
+fn tone_ink(tone: Tone) -> ui.Color {
+    match tone {
+        .Plain => ink_2()
+        .Primary => rgb(0x0C0C0Eu32)
+        .Live => mint()
+        .Muted => red()
+        .Neutral | .Danger => ink()
+    }
+}
+
+fn control(tone: Tone, radius: f32) -> ui.Style {
+    let (fill, hover, down) = match tone {
+        .Plain => (ui.Color.clear(), raised_hover(), raised_down())
+        .Neutral => (rgb(0x1F1F23u32), rgb(0x2A2A2Fu32), rgb(0x35353Bu32))
+        .Primary => (rgb(0xF0F0F3u32), rgb(0xFFFFFFu32), rgb(0xCFCFD6u32))
+        .Live => (rgb(0x12301Fu32), rgb(0x183E29u32), rgb(0x1E4C33u32))
+        .Muted => (rgb(0x3A1614u32), rgb(0x491C19u32), rgb(0x57221Fu32))
+        .Danger => (rgb(0xDC3A34u32), rgb(0xEC4840u32), rgb(0xBB2D29u32))
+    }
+    ui.Style { bg: .Some(fill), hover_bg: .Some(hover), pressed_bg: .Some(down), radius, corners: .Squircle }
+}
+
+fn symbol(mut v: ui.View<dante.model.UserIntent>, key: str, name: str, pt: f32, color: ui.Color) {
+    v.system_symbol(key, name, pt + 5.0, pt, ui.FACE_MEDIUM, ui.IconTint.Color { color })
+    v.decorative()
+}
+
+fn icon_button(
+    mut v: ui.View<dante.model.UserIntent>, key: str, label: str, glyph: str,
+    size: ui.Size, icon_pt: f32, tone: Tone, move msg: dante.model.UserIntent,
+) {
+    let st = v.style(control(tone, std.num.min<f32>(size.h * 0.3, 11.0)))
+    v.row(key, ui.Box { style: st, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        symbol(mut v, "sym", glyph, icon_pt, tone_ink(tone))
+    }
+}
+
+fn square(pt: f32) -> ui.Size { ui.Size { w: pt, h: pt } }
+
+fn text_button(
+    mut v: ui.View<dante.model.UserIntent>, key: str, label: str, height: f32,
+    tone: Tone, move msg: dante.model.UserIntent,
+) {
+    let st = v.style(control(tone, std.num.min<f32>(height * 0.3, 11.0)))
+    let label_st = v.style(type_style(if height < 30.0 { 12.0 } else { 13.0 }, ui.FACE_SEMIBOLD, tone_ink(tone)))
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: height }, pad: ui.Insets.xy(13.0, 0.0), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        v.text("label", label, label_st)
+    }
+}
+
+/// One cap per key, the way they sit on the keyboard.
+fn keycaps(mut v: ui.View<dante.model.UserIntent>, key: str, keys: str) {
+    let cap = v.style(ui.Style { bg: .Some(rgb(0x2B2B30u32)), radius: 5.0, corners: .Squircle })
+    let label = v.style(type_style(11.0, ui.FACE_MEDIUM, ink_2()))
+    v.row(key, ui.Box { w: .Hug, gap: 3.0, align: .Center }) { mut v =>
+        let at = 0u64
+        while at < keys.len() {
+            let next = std.text.next_grapheme(keys, at)
+            v.row("cap_${at}", ui.Box { style: cap, w: .Hug, min_w: 18.0, h: .Fixed { pt: 18.0 }, pad: ui.Insets.xy(4.0, 0.0), align: .Center, justify: .Center }) { mut v =>
+                v.text("key", keys[at..next], label)
+            }
+            at = next
+        }
+    }
+    v.decorative()
+}
+
+/// Equal segments with an indicator that slides between them.
+fn segments(
+    mut v: ui.View<dante.model.UserIntent>, key: str, labels: [str], choice: u64, width: f32,
+    pick: u64 -> dante.model.UserIntent,
+) {
+    let track = v.style(ui.Style { bg: .Some(rgb(0x111113u32)), radius: 9.0, corners: .Squircle })
+    let thumb = v.style(ui.Style { bg: .Some(rgb(0x2E2E34u32)), radius: 7.0, corners: .Squircle })
+    let on = v.style(type_style(12.0, ui.FACE_SEMIBOLD, ink()))
+    let off = v.style(ui.Style { hover_color: .Some(ink()), inherit_hover: true, ..type_style(12.0, ui.FACE_MEDIUM, ink_2()) })
+    let item = (width - 4.0) / labels.len().to_f32()
+    v.stack(key, ui.Box { style: track, w: .Fixed { pt: width }, h: .Fixed { pt: 30.0 } }) { mut v =>
+        let at = v.spring("thumb", choice.to_f32(), motion.SNAP)
+        v.row("rail", ui.Box { h: .Fill, pad: ui.Insets { left: 2.0 + at * item, top: 2.0, bottom: 2.0 } }) { mut v =>
+            v.rect("thumb", ui.Box { style: thumb, w: .Fixed { pt: item }, h: .Fill })
+        }
+        v.row("items", ui.Box { h: .Fill, pad: ui.Insets.all(2.0) }) { mut v =>
+            for i in 0..labels.len() {
+                v.row("seg_${i}", ui.Box { w: .Fixed { pt: item }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(pick(i))
+                    v.describe_radio(i == choice)
+                    v.describe_label(labels[i])
+                    v.text("label", labels[i], if i == choice { on } else { off })
+                }
+            }
+        }
+    }
+}
+
+/// A whole-row switch.
+fn toggle_row(
+    mut v: ui.View<dante.model.UserIntent>, key: str, title: str, hint: str, enabled: bool,
+    move msg: dante.model.UserIntent,
+) {
+    let row = v.style(ui.Style { hover_bg: .Some(rgb(0x1C1C20u32)), pressed_bg: .Some(raised_hover()) })
+    let title_st = v.style(style_body())
+    let hint_st = v.style(style_detail())
+    let track = v.style(ui.Style { bg: .Some(if enabled { rgb(0x2DBE74u32) } else { rgb(0x3A3A41u32) }), corners: .Capsule })
+    let knob = v.style(ui.Style { bg: .Some(rgb(0xFFFFFFu32)), corners: .Circle })
+    v.row(key, ui.Box { style: row, h: .Fixed { pt: 52.0 }, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        v.on_click(move msg)
+        v.describe_switch(enabled)
+        v.describe_label(title)
+        v.col("copy", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("title", title, title_st)
+            v.text("hint", hint, hint_st)
+        }
+        let at = v.spring("knob", if enabled { 1.0 } else { 0.0 }, motion.SNAP)
+        v.row("track", ui.Box { style: track, w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 20.0 }, align: .Center, pad: ui.Insets { left: 2.0 + 14.0 * at } }) { mut v =>
+            v.rect("knob", ui.Box { style: knob, w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 } })
+        }
+    }
+}
+
+/// Where a drag sits along its control, 0 to 1.
+pub fn drag_fraction(ev: ui.DragEvent) -> f32 {
+    if ev.rect.w <= 0.0 { return 0.0 }
+    clamp_f32((ev.x - ev.rect.x) / ev.rect.w, 0.0, 1.0)
+}
+
+/// Volume runs 0 to 2 and catches at 100% so the original level is easy to find again.
+pub fn volume_from_fraction(fraction: f32) -> f32 {
+    let volume = clamp_f32(fraction, 0.0, 1.0) * 2.0
+    if (volume - 1.0).abs() < 0.06 { 1.0 } else { volume }
+}
+
+fn volume_slider(mut v: ui.View<dante.model.UserIntent>, p: dante.model.VoiceParticipant, width: f32, overlay: bool) {
+    let over = ui.Style { overlay, blocks_input: false }
+    let level = if p.local_muted { 0.0 } else { clamp_f32(p.local_volume, 0.0, 2.0) * 0.5 }
+    let track = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xFFFFFFu32, 0.10)), corners: .Capsule, ..over })
+    let fill = v.style(ui.Style { bg: .Some(ink()), corners: .Capsule, ..over })
+    let user = p.user_id
+    v.stack("volume", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 20.0 } }) { mut v =>
+        v.on_drag { ev =>
+            if ev.kind is .Cancel { .None } else {
+                .Some(dante.model.UserIntent.SetParticipantVolume { user_id: user.clone(), volume: volume_from_fraction(drag_fraction(ev)) })
+            }
+        }
+        v.on_click(.SetParticipantVolume { user_id: user.clone(), volume: p.local_volume })
+        v.on_key(.Left, ui.Mods {}, .SetParticipantVolume { user_id: user.clone(), volume: clamp_f32(p.local_volume - 0.1, 0.0, 2.0) })
+        v.on_key(.Right, ui.Mods {}, .SetParticipantVolume { user_id: user.clone(), volume: clamp_f32(p.local_volume + 0.1, 0.0, 2.0) })
+        v.describe_label("Volume for ${p.display_name}")
+        v.describe_range(p.local_volume, 0.0, 2.0, true, true)
+        v.row("lane", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.rect("track", ui.Box { style: track, h: .Fixed { pt: 4.0 } })
+        }
+        v.row("level", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.rect("fill", ui.Box { style: fill, w: .Fixed { pt: std.num.max<f32>(4.0, width * level) }, h: .Fixed { pt: 4.0 } })
+        }
+    }
+}
+
+/// A monogram on a colour that stays with the person. Speaking lights a ring that breathes with the voice.
+fn avatar(
+    mut v: ui.View<dante.model.UserIntent>, key: str, name: str, id: str, size: f32,
+    level: f32, speaking: bool, dim: bool, overlay: bool,
+) {
+    let hues: [(u32, u32); 9] = [
+        (0x2A3B70u32, 0xBCCDFFu32), (0x4B3170u32, 0xDFC6FFu32), (0x6B3A24u32, 0xFFCDB4u32),
+        (0x1C5152u32, 0xA6EDE6u32), (0x6A2F55u32, 0xFFC2E2u32), (0x57491Bu32, 0xF7E39Cu32),
+        (0x2B5530u32, 0xBDEFBFu32), (0x1F4C6Bu32, 0xB2E0FFu32), (0x5E2F37u32, 0xFFC3C8u32),
+    ]
+    let (fill, tint) = hues[id.hash() % 9]
+    let over = ui.Style { overlay, blocks_input: false }
+    let disc = v.style(ui.Style { bg: .Some(rgb(fill)), corners: .Circle, opacity: if dim { 0.45 } else { 1.0 }, ..over })
+    let mono = v.style(ui.Style { font: ui.Font.aligned(size * 0.38, ui.FACE_SEMIBOLD, .Center), text_trim: .Cap, color: .Some(rgb(tint)) })
+    let gap = std.num.max<f32>(1.5, size * 0.05)
+    let width = std.num.max<f32>(1.5, size * 0.04)
+    let glow = v.spring("${key}_ring", if speaking { 1.0 } else { 0.0 }, motion.SNAP)
+    v.stack(key, ui.Box.fixed(size, size)) { mut v =>
+        v.row("disc", ui.Box { style: disc, w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center }) { mut v =>
+            v.text("monogram", initials_of(name), mono)
+        }
+        if glow > 0.01 {
+            v.canvas("ring", square(size)) { mut c, _ =>
+                c.set_overlay(overlay)
+                let mid = ui.canvas.Pt.new(size * 0.5, size * 0.5)
+                c.arc(mid, size * 0.5 - width * 0.5, 0.0, 6.2831855, ui.canvas.StrokeStyle {
+                    width, ink: mint().with_alpha(glow * (0.7 + 0.3 * ui.clamp01(level * 1.4)))
+                })
+                c.arc(mid, size * 0.5 - width - gap * 0.5, 0.0, 6.2831855, ui.canvas.StrokeStyle {
+                    width: gap + 0.5, ink: black().with_alpha(glow)
+                })
+            }
+            v.decorative()
+        }
+    }
+}
+
+/// Rounded bars that follow the voice, each on its own beat while someone speaks.
+fn waveform(mut v: ui.View<dante.model.UserIntent>, key: str, bars: u64, height: f32, level: f32, speaking: bool, color: ui.Color) {
+    let strength = if speaking { 0.45 + 0.55 * ui.clamp01(level) } else { 0.0 }
+    v.canvas(key, ui.Size { w: bars.to_f32() * 4.0 - 1.0, h: height }) { mut c, t =>
+        let phase = t.cycle_ms(860u64) * 6.283185
+        let mid = height * 0.5
+        for i in 0..bars {
+            let x = 1.5 + i.to_f32() * 4.0
+            let shape = 0.45 + 0.55 * std.f32.sin(3.14159 * (i.to_f32() + 0.5) / bars.to_f32())
+            let beat = 0.72 + 0.28 * std.f32.sin(phase + 2.4 * i.to_f32())
+            let half = 0.25 + (mid - 1.5) * strength * shape * beat
+            c.line(ui.canvas.Pt.new(x, mid - half), ui.canvas.Pt.new(x, mid + half), ui.canvas.StrokeStyle {
+                width: 2.5, caps: ui.CAP_ROUND, ink: color
+                drift: if speaking { .Breathe { period_ns: 660_000_000u64 + i * 47_000_000u64, low: 0.7 } } else { .Still }
+            })
+        }
+    }
+    v.decorative()
+}
+
+fn dot(mut v: ui.View<dante.model.UserIntent>, key: str, size: f32, color: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(color), corners: .Circle })
+    v.rect(key, ui.Box { style: st, w: .Fixed { pt: size }, h: .Fixed { pt: size } })
+}
+
+fn rule(mut v: ui.View<dante.model.UserIntent>, key: str, inset: f32) {
+    let st = v.style(ui.Style { bg: .Some(line()) })
+    v.row(key, ui.Box { pad: ui.Insets { left: inset } }) { mut v =>
+        v.rect("line", ui.Box { style: st, h: .Fixed { pt: 1.0 } })
+    }
+}
+
+/// Let content run out into the panel instead of cutting it off.
+fn fade_bottom(mut v: ui.View<dante.model.UserIntent>, height: f32) {
+    let st = v.style(ui.Style { gradient: .Some(ui.Gradient { from: black().with_alpha(0.0), to: black(), vertical: true }) })
+    v.col("fade", ui.Box { h: .Fill, justify: .End }) { mut v => v.rect("shade", ui.Box { style: st, h: .Fixed { pt: height } }) }
+}
+
+/// Hints stay quieter than anything typed over them.
+fn field_ink(value: str) -> ui.Color { if value == "" { ink_3() } else { ink() } }
+
+/// Clamp `v` to `[lo, hi]` safely against NaN.
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) { return lo }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Format a non-negative `f32` with 1 decimal place (e.g., `1.4`).
+pub fn format_f32_1(v: f32) -> str {
+    let safe = if std.f32.is_finite(v) && v >= 0.0 { v } else { 0.0 }
+    let tenths = std.f32.round(safe * 10.0).to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "${whole}.${frac}"
+}
+
+/// Format a signed dB value rounded to integer (e.g., `-42 dB`).
+pub fn format_db(db: f32) -> str {
+    let clamped = clamp_f32(db, -80.0, 0.0)
+    let mag = std.f32.round(std.f32.abs(clamped)).to_u64()
+    if clamped < -0.5 { "-${mag} dB" } else { "0 dB" }
+}
+
+/// Format a volume multiplier `0.0..=2.0` as an integer percentage (`0%`..`200%`).
+pub fn format_vol_pct(vol: f32) -> str {
+    let pct = std.f32.round(clamp_f32(vol, 0.0, 2.0) * 100.0).to_u64()
+    "${pct}%"
+}
+
+/// Extract 1-2 uppercase ASCII initials from a display name.
+pub fn initials_of(name: str) -> str {
+    let n = name.len()
+    if n == 0u64 { return "?" }
+    let out = ""
+    let take_next = true
+    let count: u64 = 0u64
+    for i in 0..n {
+        let b = name.byte(i)
+        if b == ' ' || b == '_' || b == '-' || b == '.' {
+            take_next = true
+        } else if take_next && b >= 33u8 && b <= 126u8 {
+            let up: u8 = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+            out.push_byte(up)
+            count += 1u64
+            take_next = false
+            if count >= 2u64 { break }
+        }
+    }
+    if count == 0u64 { "?" } else { out }
+}
+
+fn phase_label(p: dante.model.CallPhase) -> str {
+    match p {
+        .Idle => "Idle"
+        .ConnectingGateway => "Connecting"
+        .JoiningVoice => "Joining"
+        .HandshakingUdp => "Connecting"
+        .NegotiatingDave => "Securing"
+        .Connected => "Connected"
+        .Reconnecting => "Reconnecting"
+        .LocalStudio => "Local Studio"
+        .Failed => "Call failed"
+    }
+}

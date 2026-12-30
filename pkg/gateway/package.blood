@@ -1,0 +1,10 @@
+Package {
+    name: "dante.gateway"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "dante.model" }
+        Dep { name: "dante.ports" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+    ]
+}

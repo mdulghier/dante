@@ -1,0 +1,7 @@
+Package {
+    name: "dante.rtp"
+    caps: []
+    deps: [
+        Dep { name: "dante.model" }
+    ]
+}

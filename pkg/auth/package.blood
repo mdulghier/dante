@@ -1,0 +1,35 @@
+Package {
+    name: "dante.auth"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "dante.model" }
+        Dep { name: "dante.ports" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "CFRelease",
+            "CFDataCreate",
+            "CFDataGetLength",
+            "CFDataGetBytePtr",
+            "CFDictionaryCreateMutable",
+            "CFDictionarySetValue",
+            "CFNumberCreate",
+            "kCFTypeDictionaryKeyCallBacks",
+            "kCFTypeDictionaryValueCallBacks",
+            "kSecAttrKeyType",
+            "kSecAttrKeyTypeRSA",
+            "kSecAttrKeySizeInBits",
+            "kSecKeyAlgorithmRSAEncryptionOAEPSHA256",
+            "SecKeyCreateRandomKey",
+            "SecKeyCopyPublicKey",
+            "SecKeyCopyExternalRepresentation",
+            "SecKeyCreateEncryptedData",
+            "SecKeyCreateDecryptedData",
+        ]
+        macos: Link {
+            frameworks: ["CoreFoundation", "Security"]
+        }
+    }
+}

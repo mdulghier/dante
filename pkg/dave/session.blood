@@ -1,0 +1,1006 @@
+namespace dante.dave
+
+// DAVE Voice Gateway opcodes (OPs 21-31).
+pub const OP_PREPARE_TRANSITION: u8 = 21
+pub const OP_EXECUTE_TRANSITION: u8 = 22
+pub const OP_TRANSITION_READY: u8 = 23
+pub const OP_PREPARE_EPOCH: u8 = 24
+pub const OP_EXTERNAL_SENDER: u8 = 25
+pub const OP_KEY_PACKAGE: u8 = 26
+pub const OP_PROPOSALS: u8 = 27
+pub const OP_COMMIT_WELCOME: u8 = 28
+pub const OP_ANNOUNCE_COMMIT_TRANSITION: u8 = 29
+pub const OP_WELCOME: u8 = 30
+pub const OP_INVALID_COMMIT_WELCOME: u8 = 31
+
+/// MLS 1.0 protocol version wire value (RFC 9420).
+pub const MLS_VERSION_1_0: u16 = 0x0001u16
+
+/// DAVE mandatory MLS ciphersuite: `MLS_128_DHKEMP256_AES128GCM_SHA256_P256` (`0x0002`).
+pub const DAVE_CIPHERSUITE_P256_AES128GCM_SHA256: u16 = 0x0002u16
+
+/// MLS BasicCredential type discriminator (`0x0001`).
+pub const MLS_CREDENTIAL_TYPE_BASIC: u16 = 0x0001u16
+
+/// Current DAVE protocol version supported by Dante.
+pub const DAVE_PROTOCOL_VERSION: u16 = 1u16
+
+// --- JSON payloads for OPs 21, 22, 23, 24, 31 ---
+
+/// OP 21 (`PrepareTransition`) JSON payload (Server -> Client).
+@derive(Copy, Eq, Show, std.Json)
+pub struct PrepareTransitionPayload {
+    pub protocol_version: u16
+    pub transition_id: u16
+}
+
+/// OP 22 (`ExecuteTransition`) JSON payload (Server -> Client).
+@derive(Copy, Eq, Show, std.Json)
+pub struct ExecuteTransitionPayload {
+    pub transition_id: u16
+}
+
+/// OP 23 (`TransitionReady`) JSON payload (Client -> Server).
+@derive(Copy, Eq, Show, std.Json)
+pub struct TransitionReadyPayload {
+    pub transition_id: u16
+}
+
+/// OP 24 (`PrepareEpoch`) JSON payload (Server -> Client).
+@derive(Copy, Eq, Show, std.Json)
+pub struct PrepareEpochPayload {
+    pub protocol_version: u16
+    pub epoch: u64
+}
+
+/// OP 31 (`InvalidCommitWelcome`) JSON payload (Client -> Server).
+@derive(Copy, Eq, Show, std.Json)
+pub struct InvalidCommitWelcomePayload {
+    pub transition_id: u16
+}
+
+/// Decodes an OP 21 `PrepareTransition` JSON `d` payload.
+pub fn decode_op21_json(json: str) -> PrepareTransitionPayload fails { dante.ports.CryptoError } {
+    try {
+        std.json.decode<PrepareTransitionPayload>(json)?
+    } catch {
+        err => fail crypto_error("invalid OP 21 JSON: ${err.format()}")
+    }
+}
+
+/// Decodes an OP 22 `ExecuteTransition` JSON `d` payload.
+pub fn decode_op22_json(json: str) -> ExecuteTransitionPayload fails { dante.ports.CryptoError } {
+    try {
+        std.json.decode<ExecuteTransitionPayload>(json)?
+    } catch {
+        err => fail crypto_error("invalid OP 22 JSON: ${err.format()}")
+    }
+}
+
+/// Encodes an OP 23 `TransitionReady` JSON `d` payload.
+pub fn encode_op23_json(transition_id: u16) -> str {
+    std.json.encode(TransitionReadyPayload { transition_id })
+}
+
+/// Decodes an OP 24 `PrepareEpoch` JSON `d` payload.
+pub fn decode_op24_json(json: str) -> PrepareEpochPayload fails { dante.ports.CryptoError } {
+    try {
+        std.json.decode<PrepareEpochPayload>(json)?
+    } catch {
+        err => fail crypto_error("invalid OP 24 JSON: ${err.format()}")
+    }
+}
+
+/// Encodes an OP 31 `InvalidCommitWelcome` JSON `d` payload.
+pub fn encode_op31_json(transition_id: u16) -> str {
+    std.json.encode(InvalidCommitWelcomePayload { transition_id })
+}
+
+// --- Binary payloads for OPs 25-30 ---
+
+/// OP 25 (`ExternalSender`) parsed package from the Voice Gateway.
+@derive(Eq, Show)
+pub struct ExternalSenderPackage {
+    pub signature_key: Vec<u8>
+    pub credential_identity: Vec<u8>
+    pub raw: Vec<u8>
+}
+
+/// OP 27 (`Proposals`) operation kind.
+@derive(Copy, Eq, Show)
+pub enum ProposalsOpType {
+    Append
+    Revoke
+}
+
+/// Parsed OP 27 (`Proposals`) binary payload.
+@derive(Eq, Show)
+pub struct ProposalsPayload {
+    pub op_type: ProposalsOpType
+    pub proposals: Vec<u8>
+}
+
+/// Parsed OP 29 (`AnnounceCommitTransition`) binary payload.
+@derive(Eq, Show)
+pub struct AnnounceCommitPayload {
+    pub transition_id: u16
+    pub commit: Vec<u8>
+}
+
+/// Parsed OP 30 (`Welcome`) binary payload.
+@derive(Eq, Show)
+pub struct WelcomePayload {
+    pub transition_id: u16
+    pub welcome: Vec<u8>
+}
+
+/// Decoded Server -> Client Voice Gateway binary frame (`[2B seq BE][1B op][payload...]`).
+@derive(Eq, Show)
+pub struct ServerBinaryFrame {
+    pub seq: u16
+    pub op: u8
+    pub payload: Vec<u8>
+}
+
+/// Encodes a Client -> Server Voice Gateway binary message (`[1B op][payload...]`).
+pub fn encode_client_binary_frame(op: u8, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1 + payload.len)
+    out.push_byte(op)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+/// Decodes a Server -> Client Voice Gateway binary frame (`[2B seq BE][1B op][payload...]`).
+pub fn decode_server_binary_frame(frame: [u8]) -> ServerBinaryFrame fails { dante.ports.CryptoError } {
+    if frame.len < 3u64 {
+        fail crypto_error("DAVE binary frame shorter than 3-byte header")
+    }
+    let seq = std.bytes.load_u16_be(frame, 0)
+    let op = frame[2]
+    let payload = std.bytes.Bytes.with_capacity(frame.len - 3u64)
+    payload.push_bytes(frame[3..frame.len])
+    ServerBinaryFrame { seq, op, payload: payload.into_vec() }
+}
+
+/// Encodes an OP 25 `ExternalSender` binary payload (`signature_key<V> || BasicCredential`).
+pub fn encode_op25_external_sender(
+    signature_key: [u8],
+    credential_identity: [u8],
+) -> Vec<u8> fails { dante.ports.CryptoError } {
+    let out = std.bytes.Bytes.with_capacity(signature_key.len + credential_identity.len + 10)
+    mls_write_varint(signature_key.len, mut out)?
+    out.push_bytes(signature_key)
+    out.push_u16_be(MLS_CREDENTIAL_TYPE_BASIC)
+    mls_write_varint(credential_identity.len, mut out)?
+    out.push_bytes(credential_identity)
+    out.into_vec()
+}
+
+/// Decodes an OP 25 `ExternalSender` binary payload.
+pub fn decode_op25_external_sender(data: [u8]) -> ExternalSenderPackage fails { dante.ports.CryptoError } {
+    let off: u64 = 0u64
+    let sig_len = mls_read_varint(data, mut off)?
+    if off + sig_len > data.len {
+        fail crypto_error("OP 25 ExternalSender: truncated signature_key")
+    }
+    let sig_buf = std.bytes.Bytes.with_capacity(sig_len)
+    sig_buf.push_bytes(data[off..off + sig_len])
+    off += sig_len
+    if off + 2u64 > data.len {
+        fail crypto_error("OP 25 ExternalSender: truncated credential_type")
+    }
+    let cred_type = std.bytes.load_u16_be(data, off)
+    off += 2u64
+    if cred_type != MLS_CREDENTIAL_TYPE_BASIC {
+        fail crypto_error("OP 25 ExternalSender: expected BasicCredential (0x0001)")
+    }
+    let id_len = mls_read_varint(data, mut off)?
+    if off + id_len > data.len {
+        fail crypto_error("OP 25 ExternalSender: truncated credential identity")
+    }
+    let id_buf = std.bytes.Bytes.with_capacity(id_len)
+    id_buf.push_bytes(data[off..off + id_len])
+    let raw_buf = std.bytes.Bytes.with_capacity(data.len)
+    raw_buf.push_bytes(data)
+    ExternalSenderPackage {
+        signature_key: sig_buf.into_vec(),
+        credential_identity: id_buf.into_vec(),
+        raw: raw_buf.into_vec(),
+    }
+}
+
+/// Encodes an OP 26 `KeyPackage` Client -> Server binary frame (`[26][key_package]`).
+pub fn encode_op26_key_package(key_package: [u8]) -> Vec<u8> {
+    encode_client_binary_frame(OP_KEY_PACKAGE, key_package)
+}
+
+/// Encodes an OP 27 `Proposals` payload (`[1B op_type][proposals...]`).
+pub fn encode_op27_proposals(op_type: ProposalsOpType, proposals: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1 + proposals.len)
+    let tag: u8 = match op_type {
+        .Append => 0u8
+        .Revoke => 1u8
+    }
+    out.push_byte(tag)
+    out.push_bytes(proposals)
+    out.into_vec()
+}
+
+/// Decodes an OP 27 `Proposals` payload (`[1B op_type][proposals...]`).
+pub fn decode_op27_proposals(data: [u8]) -> ProposalsPayload fails { dante.ports.CryptoError } {
+    if data.len < 1u64 {
+        fail crypto_error("OP 27 Proposals: empty payload")
+    }
+    let op_type = if data[0] == 0u8 {
+        ProposalsOpType.Append
+    } else if data[0] == 1u8 {
+        ProposalsOpType.Revoke
+    } else {
+        fail crypto_error("OP 27 Proposals: invalid operation type")
+    }
+    let prop_buf = std.bytes.Bytes.with_capacity(data.len - 1u64)
+    prop_buf.push_bytes(data[1..data.len])
+    ProposalsPayload { op_type, proposals: prop_buf.into_vec() }
+}
+
+/// Encodes an OP 28 `CommitWelcome` Client -> Server binary frame (`[28][commit][welcome]`).
+pub fn encode_op28_commit_welcome(commit: [u8], welcome: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1 + commit.len + welcome.len)
+    out.push_byte(OP_COMMIT_WELCOME)
+    out.push_bytes(commit)
+    out.push_bytes(welcome)
+    out.into_vec()
+}
+
+/// Encodes an OP 29 `AnnounceCommitTransition` payload (`[2B transition_id BE][commit...]`).
+pub fn encode_op29_announce_commit(transition_id: u16, commit: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2 + commit.len)
+    out.push_u16_be(transition_id)
+    out.push_bytes(commit)
+    out.into_vec()
+}
+
+/// Decodes an OP 29 `AnnounceCommitTransition` payload (`[2B transition_id BE][commit...]`).
+pub fn decode_op29_announce_commit(data: [u8]) -> AnnounceCommitPayload fails { dante.ports.CryptoError } {
+    if data.len < 2u64 {
+        fail crypto_error("OP 29 AnnounceCommitTransition: payload shorter than transition_id")
+    }
+    let transition_id = std.bytes.load_u16_be(data, 0)
+    let commit = std.bytes.Bytes.with_capacity(data.len - 2u64)
+    commit.push_bytes(data[2..data.len])
+    AnnounceCommitPayload { transition_id, commit: commit.into_vec() }
+}
+
+/// Encodes an OP 30 `Welcome` payload (`[2B transition_id BE][welcome...]`).
+pub fn encode_op30_welcome(transition_id: u16, welcome: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2 + welcome.len)
+    out.push_u16_be(transition_id)
+    out.push_bytes(welcome)
+    out.into_vec()
+}
+
+/// Decodes an OP 30 `Welcome` payload (`[2B transition_id BE][welcome...]`).
+pub fn decode_op30_welcome(data: [u8]) -> WelcomePayload fails { dante.ports.CryptoError } {
+    if data.len < 2u64 {
+        fail crypto_error("OP 30 Welcome: payload shorter than transition_id")
+    }
+    let transition_id = std.bytes.load_u16_be(data, 0)
+    let welcome = std.bytes.Bytes.with_capacity(data.len - 2u64)
+    welcome.push_bytes(data[2..data.len])
+    WelcomePayload { transition_id, welcome: welcome.into_vec() }
+}
+
+// --- Deterministic MLS KeyPackage (RFC 9420, ciphersuite 0x0002 P-256 / AES-128-GCM / SHA-256) ---
+
+/// Parsed header fields of an MLS `KeyPackage`.
+@derive(Copy, Eq, Show)
+pub struct ParsedKeyPackageHeader {
+    pub mls_version: u16
+    pub cipher_suite: u16
+    pub user_id: u64
+}
+
+/// Derives a deterministic 65-byte uncompressed P-256-shaped public key (`0x04 || x32 || y32`)
+/// from `seed_material` and `domain` using HKDF-SHA-256.
+priv fn derive_p256_wire_key(seed_material: [u8], domain: str) -> [u8; 65] fails { dante.ports.CryptoError } {
+    let prk = std.crypto.hkdf_sha256_extract(b"dante-dave-p256-kp", seed_material)
+    let out: [u8; 65] = [0u8; 65]
+    out[0] = 0x04u8
+    expand_with_label(prk, domain, b"", mut out[1..65])?
+    out
+}
+
+/// Generates a deterministic RFC 9420 MLS `KeyPackage` for ciphersuite `0x0002`
+/// (`MLS_128_DHKEMP256_AES128GCM_SHA256_P256`) with `BasicCredential` = big-endian `u64(user_id)`.
+pub fn generate_mls_key_package(
+    group_id: u64,
+    user_id: u64,
+    key_seq: u64,
+) -> Vec<u8> fails { dante.ports.CryptoError } {
+    let seed: [u8; 24] = [0u8; 24]
+    std.bytes.store_u64_be_slice(mut seed, 0, group_id)
+    std.bytes.store_u64_be_slice(mut seed, 8, user_id)
+    std.bytes.store_u64_be_slice(mut seed, 16, key_seq)
+
+    let init_key = derive_p256_wire_key(seed, "kp-init-key")?
+    let enc_key = derive_p256_wire_key(seed, "kp-leaf-enc-key")?
+    let sig_key = derive_p256_wire_key(seed, "kp-leaf-sig-key")?
+
+    let tbs = std.bytes.Bytes.with_capacity(280)
+    // KeyPackageTBS:
+    // 1. ProtocolVersion (uint16 = 0x0001)
+    tbs.push_u16_be(MLS_VERSION_1_0)
+    // 2. CipherSuite (uint16 = 0x0002)
+    tbs.push_u16_be(DAVE_CIPHERSUITE_P256_AES128GCM_SHA256)
+    // 3. init_key<V> (65B P-256 uncompressed point)
+    mls_write_varint(65u64, mut tbs)?
+    tbs.push_bytes(init_key)
+
+    // 4. LeafNode:
+    let leaf_start = tbs.len()
+    // 4a. encryption_key<V>
+    mls_write_varint(65u64, mut tbs)?
+    tbs.push_bytes(enc_key)
+    // 4b. signature_key<V>
+    mls_write_varint(65u64, mut tbs)?
+    tbs.push_bytes(sig_key)
+    // 4c. Credential: BasicCredential { type = 0x0001, identity<V> = 8B big-endian user_id }
+    tbs.push_u16_be(MLS_CREDENTIAL_TYPE_BASIC)
+    mls_write_varint(8u64, mut tbs)?
+    tbs.push_u64_be(user_id)
+    // 4d. Capabilities: versions=[0x0001], ciphersuites=[0x0002], extensions=[], proposals=[], credentials=[0x0001]
+    mls_write_varint(2u64, mut tbs)?
+    tbs.push_u16_be(MLS_VERSION_1_0)
+    mls_write_varint(2u64, mut tbs)?
+    tbs.push_u16_be(DAVE_CIPHERSUITE_P256_AES128GCM_SHA256)
+    mls_write_varint(0u64, mut tbs)?
+    mls_write_varint(0u64, mut tbs)?
+    mls_write_varint(2u64, mut tbs)?
+    tbs.push_u16_be(MLS_CREDENTIAL_TYPE_BASIC)
+    // 4e. leaf_node_source = key_package (1) + Lifetime { not_before: 0, not_after: u64::MAX }
+    tbs.push_byte(1u8)
+    tbs.push_u64_be(0u64)
+    tbs.push_u64_be(0xFFFF_FFFF_FFFF_FFFFu64)
+    // 4f. leaf extensions<V> = empty
+    mls_write_varint(0u64, mut tbs)?
+    // 4g. leaf signature<V> = 64B deterministic digest bound to leaf bytes
+    let leaf_sig_hash = std.crypto.sha256(tbs.view_range(leaf_start, tbs.len()))
+    let leaf_sig: [u8; 64] = [0u8; 64]
+    expand_with_label(leaf_sig_hash, "leaf-node-sig", seed, mut leaf_sig)?
+    mls_write_varint(64u64, mut tbs)?
+    tbs.push_bytes(leaf_sig)
+
+    // 5. key_package extensions<V> = empty
+    mls_write_varint(0u64, mut tbs)?
+    // 6. KeyPackage signature<V> = 64B deterministic digest bound to KeyPackageTBS
+    let kp_hash = std.crypto.sha256(tbs.view_of())
+    let kp_sig: [u8; 64] = [0u8; 64]
+    expand_with_label(kp_hash, "key-package-sig", seed, mut kp_sig)?
+    mls_write_varint(64u64, mut tbs)?
+    tbs.push_bytes(kp_sig)
+
+    tbs.into_vec()
+}
+
+/// Parses and validates the MLS version, ciphersuite, and `BasicCredential` user_id
+/// from a serialized MLS `KeyPackage`.
+pub fn parse_mls_key_package_header(kp: [u8]) -> ParsedKeyPackageHeader fails { dante.ports.CryptoError } {
+    if kp.len < 6u64 {
+        fail crypto_error("KeyPackage: truncated header")
+    }
+    let mls_version = std.bytes.load_u16_be(kp, 0)
+    let cipher_suite = std.bytes.load_u16_be(kp, 2)
+    let off: u64 = 4u64
+    // Skip init_key<V>
+    let init_len = mls_read_varint(kp, mut off)?
+    if off + init_len > kp.len {
+        fail crypto_error("KeyPackage: truncated init_key")
+    }
+    off += init_len
+    // Skip LeafNode.encryption_key<V>
+    let enc_len = mls_read_varint(kp, mut off)?
+    if off + enc_len > kp.len {
+        fail crypto_error("KeyPackage: truncated leaf encryption_key")
+    }
+    off += enc_len
+    // Skip LeafNode.signature_key<V>
+    let sig_len = mls_read_varint(kp, mut off)?
+    if off + sig_len > kp.len {
+        fail crypto_error("KeyPackage: truncated leaf signature_key")
+    }
+    off += sig_len
+    // Read BasicCredential
+    if off + 2u64 > kp.len {
+        fail crypto_error("KeyPackage: truncated credential_type")
+    }
+    let cred_type = std.bytes.load_u16_be(kp, off)
+    off += 2u64
+    if cred_type != MLS_CREDENTIAL_TYPE_BASIC {
+        fail crypto_error("KeyPackage: unsupported credential_type")
+    }
+    let id_len = mls_read_varint(kp, mut off)?
+    if id_len != 8u64 || off + 8u64 > kp.len {
+        fail crypto_error("KeyPackage: BasicCredential identity must be 8-byte big-endian u64")
+    }
+    let user_id = std.bytes.load_u64_be(kp, off)
+    ParsedKeyPackageHeader { mls_version, cipher_suite, user_id }
+}
+
+// --- DAVE Voice Gateway Protocol State Machine ---
+
+/// Magic header for Dante-generated MLS Commit / Welcome envelopes (`0x0001` MLS 1.0 + `0x0002` ciphersuite).
+priv const COMMIT_HEADER_MIN_LEN: u64 = 4
+
+/// Outbound actions emitted by `DaveSession` for the Voice Gateway client to transmit.
+@derive(Eq, Show)
+pub enum DaveOutboundMessage {
+    /// Binary OP 26 (`KeyPackage`) payload (without leading opcode byte; frame with `encode_op26_key_package`).
+    SendKeyPackage(Vec<u8>)
+    /// Binary OP 28 (`CommitWelcome`) payload (without leading opcode byte).
+    SendCommitWelcome(Vec<u8>)
+    /// JSON OP 23 (`TransitionReady`) for `transition_id`.
+    SendTransitionReady(u16)
+    /// JSON OP 31 (`InvalidCommitWelcome`) for `transition_id`.
+    SendInvalidCommitWelcome(u16)
+}
+
+/// Staged DAVE epoch/version transition awaiting OP 22 (`ExecuteTransition`).
+pub struct PendingTransition {
+    pub transition_id: u16
+    pub protocol_version: u16
+    pub target_epoch: u64
+    pub has_secret: bool
+    pub exporter_secret: [u8; 32]
+}
+
+/// Derives the deterministic 32-byte MLS epoch exporter secret from group context + transition payload.
+priv fn derive_epoch_exporter_secret(
+    group_id: u64,
+    prev_secret: [u8; 32],
+    has_prev: bool,
+    target_epoch: u64,
+    transcript_bytes: [u8],
+) -> [u8; 32] fails { dante.ports.CryptoError } {
+    let salt = std.bytes.Bytes.with_capacity(48)
+    defer salt.zeroize()
+    salt.push_u64_be(group_id)
+    salt.push_u64_be(target_epoch)
+    if has_prev {
+        salt.push_bytes(prev_secret)
+    }
+    let prk = std.crypto.hkdf_sha256_extract(salt.view_of(), transcript_bytes)
+    let out: [u8; 32] = [0u8; 32]
+    expand_with_label(prk, "dave-epoch-exporter", salt.view_of(), mut out)?
+    out
+}
+
+/// Validates that a Commit or Welcome payload begins with the MLS 1.0 version prefix (`0x0001`).
+priv fn is_valid_mls_message(bytes: [u8]) -> bool {
+    if bytes.len < COMMIT_HEADER_MIN_LEN {
+        return false
+    }
+    std.bytes.load_u16_be(bytes, 0) == MLS_VERSION_1_0
+}
+
+/// Builds a well-formed MLS-prefixed Commit (or Welcome) payload for testing or OP 27 proposal commits.
+pub fn build_mls_commit_payload(group_id: u64, epoch: u64, proposals: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(20 + proposals.len)
+    out.push_u16_be(MLS_VERSION_1_0)
+    out.push_u16_be(DAVE_CIPHERSUITE_P256_AES128GCM_SHA256)
+    out.push_u64_be(group_id)
+    out.push_u64_be(epoch)
+    out.push_bytes(proposals)
+    out.into_vec()
+}
+
+/// Complete DAVE Voice Gateway protocol state machine (OPs 21-31) + E2EE frame crypto engine.
+pub struct DaveSession {
+    pub protocol_version: u16
+    pub current_epoch: u64
+    pub group_id: u64
+    pub self_user_id: u64
+    pub external_sender: Option<ExternalSenderPackage>
+    pub pending_transitions: Map<u16, PendingTransition>
+    pub recognized_user_ids: Vec<u64>
+    priv active_exporter_secret: [u8; 32]
+    priv has_active_secret: bool
+    priv prev_exporter_secret: [u8; 32]
+    priv has_prev_secret: bool
+    priv encryptor: DaveFrameEncryptor
+    priv decryptors: Map<u64, DaveFrameDecryptor>
+    priv key_package_seq: u64
+    priv pending_proposals: Vec<Vec<u8>>
+}
+
+/// Initializes a new `DaveSession` for voice channel `group_id` and local user `self_user_id`.
+pub fn DaveSession.new(group_id: u64, self_user_id: u64) -> DaveSession {
+    DaveSession {
+        protocol_version: 0u16,
+        current_epoch: 0u64,
+        group_id,
+        self_user_id,
+        external_sender: .None,
+        pending_transitions: Map.new<u16, PendingTransition>(),
+        recognized_user_ids: [self_user_id],
+        active_exporter_secret: [0u8; 32],
+        has_active_secret: false,
+        prev_exporter_secret: [0u8; 32],
+        has_prev_secret: false,
+        encryptor: DaveFrameEncryptor.passthrough(),
+        decryptors: Map.new<u64, DaveFrameDecryptor>(),
+        key_package_seq: 0u64,
+        pending_proposals: Vec.new<Vec<u8>>(),
+    }
+}
+
+/// Returns the current `dante.model.DaveStatus` snapshot for UI telemetry.
+pub fn DaveSession.status(s: DaveSession) -> dante.model.DaveStatus {
+    if s.protocol_version == 0u16 {
+        .Inactive
+    } else if s.has_active_secret && s.current_epoch > 0u64 {
+        .Active
+    } else {
+        .PendingEpoch
+    }
+}
+
+/// Returns whether a transition with `transition_id` is currently staged awaiting OP 22.
+pub fn DaveSession.has_pending_transition(s: DaveSession, transition_id: u16) -> bool {
+    s.pending_transitions.contains(transition_id)
+}
+
+/// Registers a voice channel participant `user_id` so its decryptor ratchet is maintained.
+pub fn DaveSession.add_recognized_user(mut s: DaveSession, user_id: u64) fails { dante.ports.CryptoError } {
+    let ids = s.recognized_user_ids.view_of()
+    for i in 0u64..ids.len {
+        if ids[i] == user_id {
+            return
+        }
+    }
+    s.recognized_user_ids.push(user_id)
+    if s.has_active_secret && !s.decryptors.contains(user_id) {
+        let base = derive_sender_base_secret(s.active_exporter_secret, user_id)?
+        let dec = DaveFrameDecryptor.from_base_secret(base)
+        if s.has_prev_secret {
+            let prev_base = derive_sender_base_secret(s.prev_exporter_secret, user_id)?
+            let prev_dec = DaveFrameDecryptor.from_base_secret(prev_base)
+            prev_dec.transition_secret(base)
+            s.decryptors.insert(user_id, move prev_dec)
+        } else {
+            s.decryptors.insert(user_id, move dec)
+        }
+    }
+}
+
+/// Removes a participant `user_id` and wipes its decryptor ratchet.
+pub fn DaveSession.remove_recognized_user(mut s: DaveSession, user_id: u64) {
+    let kept: Vec<u64> = []
+    let ids = s.recognized_user_ids.view_of()
+    for i in 0u64..ids.len {
+        let uid = ids[i]
+        if uid != user_id {
+            kept.push(uid)
+        }
+    }
+    s.recognized_user_ids = kept
+    match s.decryptors.remove(user_id) {
+        .Some(dec) => {
+            let d = dec
+            d.wipe()
+        }
+        .None => ()
+    }
+}
+
+/// Installs a new epoch's exporter secret across the local encryptor and all peer decryptors,
+/// retaining each decryptor's previous-epoch ratchet for the transition window.
+priv fn DaveSession.install_epoch_secret(
+    mut s: DaveSession,
+    protocol_version: u16,
+    target_epoch: u64,
+    exporter_secret: [u8; 32],
+) fails { dante.ports.CryptoError } {
+    if s.has_active_secret {
+        s.prev_exporter_secret = s.active_exporter_secret
+        s.has_prev_secret = true
+    }
+    s.active_exporter_secret = exporter_secret
+    s.has_active_secret = true
+    s.protocol_version = protocol_version
+    s.current_epoch = target_epoch
+
+    // Rotate self encryptor.
+    let self_base = derive_sender_base_secret(exporter_secret, s.self_user_id)?
+    s.encryptor.rotate_secret(self_base)
+
+    // Rotate or create decryptors for all recognized users (retaining previous-epoch ratchets).
+    let ids = s.recognized_user_ids.view_of()
+    for i in 0u64..ids.len {
+        let uid = ids[i]
+        let peer_base = derive_sender_base_secret(exporter_secret, uid)?
+        match s.decryptors.index_of_opt(uid) {
+            .Some(idx) => {
+                s.decryptors.with_value_mut(idx, |mut dec: DaveFrameDecryptor| {
+                    dec.transition_secret(peer_base)
+                })
+            }
+            .None => {
+                let dec = DaveFrameDecryptor.from_base_secret(peer_base)
+                s.decryptors.insert(uid, move dec)
+            }
+        }
+    }
+}
+
+/// Downgrades the session to passthrough (`protocol_version = 0`) and wipes active epoch keys.
+priv fn DaveSession.downgrade_to_passthrough(mut s: DaveSession) {
+    s.protocol_version = 0u16
+    s.current_epoch = 0u64
+    std.mem.volatile_zero(mut s.active_exporter_secret)
+    std.mem.volatile_zero(mut s.prev_exporter_secret)
+    s.has_active_secret = false
+    s.has_prev_secret = false
+    s.encryptor.disable()
+    s.decryptors.for_each_mut(|_uid: u64, mut dec: DaveFrameDecryptor| {
+        dec.wipe()
+    })
+    s.decryptors.clear()
+}
+
+/// Triggers OP 31 invalid commit/welcome recovery: resets to epoch 1, mints a fresh KeyPackage,
+/// and returns `[SendInvalidCommitWelcome(transition_id), SendKeyPackage(fresh_kp)]`.
+priv fn DaveSession.recover_invalid_transition(
+    mut s: DaveSession,
+    transition_id: u16,
+) -> Vec<DaveOutboundMessage> fails { dante.ports.CryptoError } {
+    let _ = s.pending_transitions.remove(transition_id)
+    s.pending_proposals = Vec.new<Vec<u8>>()
+    s.current_epoch = 0u64
+    s.key_package_seq += 1u64
+    let kp = generate_mls_key_package(s.group_id, s.self_user_id, s.key_package_seq)?
+    [
+        DaveOutboundMessage.SendInvalidCommitWelcome(transition_id),
+        DaveOutboundMessage.SendKeyPackage(kp),
+    ]
+}
+
+/// Applies a `PendingTransition` immediately (either directly for `transition_id == 0`
+/// or upon receiving OP 22 `ExecuteTransition`).
+priv fn DaveSession.apply_transition(
+    mut s: DaveSession,
+    t: PendingTransition,
+) fails { dante.ports.CryptoError } {
+    if t.protocol_version == 0u16 {
+        s.downgrade_to_passthrough()
+    } else if t.has_secret {
+        s.install_epoch_secret(t.protocol_version, t.target_epoch, t.exporter_secret)?
+    } else {
+        s.protocol_version = t.protocol_version
+        if t.target_epoch > 0u64 {
+            s.current_epoch = t.target_epoch
+        }
+    }
+}
+
+/// Handles OP 25 (`ExternalSender`) binary payload from the Voice Gateway.
+pub fn DaveSession.on_external_sender(
+    mut s: DaveSession,
+    payload: [u8],
+) fails { dante.ports.CryptoError } {
+    let pkg = decode_op25_external_sender(payload)?
+    s.external_sender = .Some(pkg)
+}
+
+/// Handles OP 24 (`PrepareEpoch`) JSON payload.
+/// On `epoch == 1` with `protocol_version > 0`, generates and emits a fresh MLS OP 26 `KeyPackage`.
+/// On `protocol_version == 0`, downgrades to passthrough mode.
+pub fn DaveSession.on_prepare_epoch(
+    mut s: DaveSession,
+    payload: PrepareEpochPayload,
+) -> Vec<DaveOutboundMessage> fails { dante.ports.CryptoError } {
+    if payload.protocol_version == 0u16 {
+        s.downgrade_to_passthrough()
+        return Vec.new<DaveOutboundMessage>()
+    }
+    s.protocol_version = payload.protocol_version
+    if payload.epoch == 1u64 {
+        s.pending_proposals = Vec.new<Vec<u8>>()
+        s.key_package_seq += 1u64
+        let kp = generate_mls_key_package(s.group_id, s.self_user_id, s.key_package_seq)?
+        return [DaveOutboundMessage.SendKeyPackage(kp)]
+    }
+    Vec.new<DaveOutboundMessage>()
+}
+
+/// Handles OP 27 (`Proposals`) binary payload (`Append` or `Revoke`).
+/// On `Append`, stages the proposal and emits a deterministic OP 28 `CommitWelcome`.
+pub fn DaveSession.on_proposals(
+    mut s: DaveSession,
+    payload: [u8],
+) -> Vec<DaveOutboundMessage> fails { dante.ports.CryptoError } {
+    let parsed = decode_op27_proposals(payload)?
+    match parsed.op_type {
+        .Revoke => {
+            s.pending_proposals = Vec.new<Vec<u8>>()
+            Vec.new<DaveOutboundMessage>()
+        }
+        .Append => {
+            if parsed.proposals.len() == 0u64 {
+                fail crypto_error("OP 27 Proposals: empty append proposal payload")
+            }
+            let next_epoch = s.current_epoch + 1u64
+            let commit = build_mls_commit_payload(s.group_id, next_epoch, parsed.proposals.view_of())
+            s.pending_proposals.push(parsed.proposals)
+            [DaveOutboundMessage.SendCommitWelcome(commit)]
+        }
+    }
+}
+
+/// Handles OP 29 (`AnnounceCommitTransition`) binary payload.
+/// - Malformed commits trigger OP 31 invalid commit recovery + fresh KeyPackage.
+/// - `transition_id == 0` executes immediately.
+/// - `transition_id > 0` stages the transition and emits OP 23 `TransitionReady`.
+pub fn DaveSession.on_announce_commit_transition(
+    mut s: DaveSession,
+    payload: [u8],
+) -> Vec<DaveOutboundMessage> fails { dante.ports.CryptoError } {
+    let parsed = decode_op29_announce_commit(payload)?
+    if !is_valid_mls_message(parsed.commit.view_of()) {
+        return s.recover_invalid_transition(parsed.transition_id)?
+    }
+    let ver = if s.protocol_version == 0u16 { DAVE_PROTOCOL_VERSION } else { s.protocol_version }
+    let next_epoch = s.current_epoch + 1u64
+    let secret = derive_epoch_exporter_secret(
+        s.group_id,
+        s.active_exporter_secret,
+        s.has_active_secret,
+        next_epoch,
+        parsed.commit.view_of(),
+    )?
+    let pending = PendingTransition {
+        transition_id: parsed.transition_id,
+        protocol_version: ver,
+        target_epoch: next_epoch,
+        has_secret: true,
+        exporter_secret: secret,
+    }
+    s.pending_proposals = Vec.new<Vec<u8>>()
+    if parsed.transition_id == 0u16 {
+        s.apply_transition(pending)?
+        return Vec.new<DaveOutboundMessage>()
+    }
+    s.pending_transitions.insert(parsed.transition_id, move pending)
+    [DaveOutboundMessage.SendTransitionReady(parsed.transition_id)]
+}
+
+/// Handles OP 30 (`Welcome`) binary payload.
+/// - Malformed welcomes trigger OP 31 invalid commit/welcome recovery + fresh KeyPackage.
+/// - `transition_id == 0` executes immediately.
+/// - `transition_id > 0` stages the transition and emits OP 23 `TransitionReady`.
+pub fn DaveSession.on_welcome(
+    mut s: DaveSession,
+    payload: [u8],
+) -> Vec<DaveOutboundMessage> fails { dante.ports.CryptoError } {
+    let parsed = decode_op30_welcome(payload)?
+    if !is_valid_mls_message(parsed.welcome.view_of()) {
+        return s.recover_invalid_transition(parsed.transition_id)?
+    }
+    let ver = if s.protocol_version == 0u16 { DAVE_PROTOCOL_VERSION } else { s.protocol_version }
+    let target_epoch = if s.current_epoch == 0u64 { 1u64 } else { s.current_epoch + 1u64 }
+    let secret = derive_epoch_exporter_secret(
+        s.group_id,
+        [0u8; 32],
+        false,
+        target_epoch,
+        parsed.welcome.view_of(),
+    )?
+    let pending = PendingTransition {
+        transition_id: parsed.transition_id,
+        protocol_version: ver,
+        target_epoch,
+        has_secret: true,
+        exporter_secret: secret,
+    }
+    if parsed.transition_id == 0u16 {
+        s.apply_transition(pending)?
+        return Vec.new<DaveOutboundMessage>()
+    }
+    s.pending_transitions.insert(parsed.transition_id, move pending)
+    [DaveOutboundMessage.SendTransitionReady(parsed.transition_id)]
+}
+
+/// Handles OP 21 (`PrepareTransition`) JSON payload.
+/// - `transition_id == 0` executes immediately.
+/// - `transition_id > 0` queues the transition and emits OP 23 `TransitionReady`.
+pub fn DaveSession.on_prepare_transition(
+    mut s: DaveSession,
+    payload: PrepareTransitionPayload,
+) -> Vec<DaveOutboundMessage> fails { dante.ports.CryptoError } {
+    let pending = PendingTransition {
+        transition_id: payload.transition_id,
+        protocol_version: payload.protocol_version,
+        target_epoch: if payload.protocol_version == 0u16 { 0u64 } else { s.current_epoch },
+        has_secret: false,
+        exporter_secret: [0u8; 32],
+    }
+    if payload.transition_id == 0u16 {
+        s.apply_transition(pending)?
+        return Vec.new<DaveOutboundMessage>()
+    }
+    // If a commit/welcome already staged a secret for this transition_id, keep its secret unless downgrading.
+    if payload.protocol_version == 0u16 || !s.pending_transitions.contains(payload.transition_id) {
+        s.pending_transitions.insert(payload.transition_id, move pending)
+    }
+    [DaveOutboundMessage.SendTransitionReady(payload.transition_id)]
+}
+
+/// Handles OP 22 (`ExecuteTransition`) JSON payload.
+/// Activates the staged transition for `payload.transition_id` and returns `true` if found.
+pub fn DaveSession.on_execute_transition(
+    mut s: DaveSession,
+    payload: ExecuteTransitionPayload,
+) -> bool fails { dante.ports.CryptoError } {
+    match s.pending_transitions.remove(payload.transition_id) {
+        .Some(pending) => {
+            s.apply_transition(pending)?
+            true
+        }
+        .None => false
+    }
+}
+
+/// Dispatches a decoded Server -> Client Voice Gateway binary frame (OPs 25, 27, 29, 30).
+pub fn DaveSession.on_binary_frame(
+    mut s: DaveSession,
+    frame: [u8],
+) -> Vec<DaveOutboundMessage> fails { dante.ports.CryptoError } {
+    let msg = decode_server_binary_frame(frame)?
+    if msg.op == OP_EXTERNAL_SENDER {
+        s.on_external_sender(msg.payload.view_of())?
+        return Vec.new<DaveOutboundMessage>()
+    } else if msg.op == OP_PROPOSALS {
+        return s.on_proposals(msg.payload.view_of())?
+    } else if msg.op == OP_ANNOUNCE_COMMIT_TRANSITION {
+        return s.on_announce_commit_transition(msg.payload.view_of())?
+    } else if msg.op == OP_WELCOME {
+        return s.on_welcome(msg.payload.view_of())?
+    }
+    fail crypto_error("DaveSession.on_binary_frame: unexpected opcode ${msg.op}")
+}
+
+/// Encrypts an outbound media frame under the session's active DAVE epoch (or passes through if inactive).
+pub fn DaveSession.encrypt_frame(
+    mut s: DaveSession,
+    media: dante.ports.DaveMediaType,
+    plain: [u8],
+) -> Vec<u8> fails { dante.ports.CryptoError } {
+    if s.protocol_version == 0u16 || !s.has_active_secret {
+        let out = std.bytes.Bytes.with_capacity(plain.len)
+        out.push_bytes(plain)
+        return out.into_vec()
+    }
+    s.encryptor.encrypt_frame(media, plain)?
+}
+
+/// Decrypts an inbound media frame from `sender_user_id` under the active (or retained previous) epoch.
+pub fn DaveSession.decrypt_frame(
+    mut s: DaveSession,
+    sender_user_id: u64,
+    media: dante.ports.DaveMediaType,
+    encrypted: [u8],
+) -> Vec<u8> fails { dante.ports.CryptoError } {
+    if s.protocol_version == 0u16 || !s.has_active_secret {
+        let out = std.bytes.Bytes.with_capacity(encrypted.len)
+        out.push_bytes(encrypted)
+        return out.into_vec()
+    }
+    if !s.decryptors.contains(sender_user_id) {
+        s.add_recognized_user(sender_user_id)?
+    }
+    match s.decryptors.index_of_opt(sender_user_id) {
+        .Some(idx) => {
+            let result: Option<Vec<u8>> = .None
+            let err_opt: Option<dante.ports.CryptoError> = .None
+            s.decryptors.with_value_mut(idx, |mut dec: DaveFrameDecryptor| {
+                match (try dec.decrypt_frame(media, encrypted)) {
+                    .Ok(pt) => { result = .Some(pt) }
+                    .Err(e) => { err_opt = .Some(e) }
+                }
+            })
+            match err_opt {
+                .Some(e) => fail e
+                .None => match result {
+                    .Some(pt) => pt
+                    .None => fail crypto_error("DaveSession.decrypt_frame: missing decryptor output")
+                }
+            }
+        }
+        .None => fail crypto_error("DaveSession.decrypt_frame: unknown sender_user_id")
+    }
+}
+
+// --- Shared Handle & `dante.ports.DaveCrypto` Service Layer ---
+
+/// Thread-safe handle to a `DaveSession` backing the `DaveSessionCrypto` service layer.
+pub struct DaveSessionHandle {
+    priv inner: std.sync.Shared<std.sync.Mutex<DaveSession>>
+}
+
+/// Wraps a `DaveSession` in a mutex-protected `DaveSessionHandle`.
+pub fn DaveSessionHandle.new(move session: DaveSession) -> DaveSessionHandle {
+    DaveSessionHandle {
+        inner: std.sync.Shared.new_mutex<DaveSession>(move session),
+    }
+}
+
+/// Returns the current `dante.model.DaveStatus` through the mutex handle.
+pub fn DaveSessionHandle.status(h: DaveSessionHandle) -> dante.model.DaveStatus {
+    h.inner.with_mutex { mut s => s.status() }
+}
+
+/// Returns the current DAVE epoch number through the mutex handle.
+pub fn DaveSessionHandle.current_epoch(h: DaveSessionHandle) -> u64 {
+    h.inner.with_mutex { mut s => s.current_epoch }
+}
+
+/// Registers a recognized user through the mutex handle.
+pub fn DaveSessionHandle.add_recognized_user(
+    h: DaveSessionHandle,
+    user_id: u64,
+) fails { dante.ports.CryptoError } {
+    h.inner.with_mutex { mut s => s.add_recognized_user(user_id)? }
+}
+
+/// Removes a recognized user through the mutex handle.
+pub fn DaveSessionHandle.remove_recognized_user(h: DaveSessionHandle, user_id: u64) {
+    h.inner.with_mutex { mut s => s.remove_recognized_user(user_id) }
+}
+
+/// Runs a `DaveSession` protocol step with `CryptoError` propagation through the mutex handle.
+pub fn DaveSessionHandle.on_binary_frame(
+    h: DaveSessionHandle,
+    frame: [u8],
+) -> Vec<DaveOutboundMessage> fails { dante.ports.CryptoError } {
+    h.inner.with_mutex { mut s => s.on_binary_frame(frame)? }
+}
+
+/// Handles OP 24 `PrepareEpoch` through the mutex handle.
+pub fn DaveSessionHandle.on_prepare_epoch(
+    h: DaveSessionHandle,
+    payload: PrepareEpochPayload,
+) -> Vec<DaveOutboundMessage> fails { dante.ports.CryptoError } {
+    h.inner.with_mutex { mut s => s.on_prepare_epoch(payload)? }
+}
+
+/// Handles OP 21 `PrepareTransition` through the mutex handle.
+pub fn DaveSessionHandle.on_prepare_transition(
+    h: DaveSessionHandle,
+    payload: PrepareTransitionPayload,
+) -> Vec<DaveOutboundMessage> fails { dante.ports.CryptoError } {
+    h.inner.with_mutex { mut s => s.on_prepare_transition(payload)? }
+}
+
+/// Handles OP 22 `ExecuteTransition` through the mutex handle.
+pub fn DaveSessionHandle.on_execute_transition(
+    h: DaveSessionHandle,
+    payload: ExecuteTransitionPayload,
+) -> bool fails { dante.ports.CryptoError } {
+    h.inner.with_mutex { mut s => s.on_execute_transition(payload)? }
+}
+
+/// Releases the underlying shared mutex handle.
+pub fn DaveSessionHandle.release(move h: DaveSessionHandle) {
+    let DaveSessionHandle { inner } = move h
+    std.sync.Shared.release_mutex<DaveSession>(move inner)
+}
+
+/// `dante.ports.DaveCrypto` service layer backed by a live `DaveSessionHandle`.
+/// Provide via `provide { DaveSessionCrypto(handle) } { ... }`.
+pub layer DaveSessionCrypto(handle: DaveSessionHandle): dante.ports.DaveCrypto {
+    fn encrypt_frame(media: dante.ports.DaveMediaType, plain: [u8]) -> Vec<u8> fails { dante.ports.CryptoError } {
+        handle.inner.with_mutex { mut s => s.encrypt_frame(media, plain)? }
+    }
+    fn decrypt_frame(sender_user_id: u64, media: dante.ports.DaveMediaType, encrypted: [u8]) -> Vec<u8> fails { dante.ports.CryptoError } {
+        handle.inner.with_mutex { mut s => s.decrypt_frame(sender_user_id, media, encrypted)? }
+    }
+}

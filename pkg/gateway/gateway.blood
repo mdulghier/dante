@@ -1,0 +1,1304 @@
+/// Pure-Blood Discord Main Gateway v10 client (`namespace dante.gateway`).
+///
+/// Split into pure JSON frame encoders/decoders, a deterministic sans-I/O `GatewayMachine`
+/// (heartbeat tracking, ACK timeout detection, Identify vs Resume selection, outbound queueing,
+/// and `schedule`-driven exponential backoff), and the live `run_gateway_session` loop over
+/// `http.WsConn`.
+namespace dante.gateway
+
+/// Default Discord Main Gateway v10 JSON WebSocket endpoint.
+pub const DEFAULT_GATEWAY_URL: str = "wss://gateway.discord.gg/?v=10&encoding=json"
+
+/// Discord Gateway opcodes.
+pub const OP_DISPATCH: u64 = 0u64
+pub const OP_HEARTBEAT: u64 = 1u64
+pub const OP_IDENTIFY: u64 = 2u64
+pub const OP_VOICE_STATE_UPDATE: u64 = 4u64
+pub const OP_RESUME: u64 = 6u64
+pub const OP_RECONNECT: u64 = 7u64
+pub const OP_INVALID_SESSION: u64 = 9u64
+pub const OP_HELLO: u64 = 10u64
+pub const OP_HEARTBEAT_ACK: u64 = 11u64
+pub const OP_STREAM_CREATE: u64 = 18u64
+pub const OP_STREAM_DELETE: u64 = 19u64
+pub const OP_STREAM_WATCH: u64 = 20u64
+pub const OP_STREAM_SET_PAUSED: u64 = 22u64
+
+/// Default intents bitmask for `.Bot` tokens: `GUILDS (1<<0) | GUILD_VOICE_STATES (1<<7)`.
+pub const DEFAULT_BOT_INTENTS: u64 = (1u64 << 0u64) | (1u64 << 7u64)
+
+priv const POLL_TIMEOUT_MS: u64 = 50u64
+priv const WRITE_TIMEOUT_MS: u64 = 5_000u64
+priv const CLOSE_TIMEOUT_MS: u64 = 1_500u64
+priv const MIN_RECONNECT_DELAY_MS: u64 = 250u64
+
+// ---------------------------------------------------------------------------
+// Outbound JSON payload builders
+// ---------------------------------------------------------------------------
+
+/// Encodes an OP 1 Heartbeat payload (`{"op":1,"d":seq|null}`).
+pub fn encode_heartbeat(seq: Option<u64>) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(32u64)
+    w.begin_object()
+    w.field_u64("op", OP_HEARTBEAT)
+    match seq {
+        .Some(s) => w.field_u64("d", s)
+        .None => w.field_null("d")
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes an OP 2 Identify payload with custom intents (included only for `.Bot`).
+pub fn encode_identify_with_intents(
+    token: str,
+    kind: dante.model.TokenKind,
+    intents: u64,
+) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(192u64)
+    w.begin_object()
+    w.field_u64("op", OP_IDENTIFY)
+    w.key("d")
+    w.begin_object()
+    w.field_str("token", token)
+    w.key("properties")
+    w.begin_object()
+    w.field_str("os", "macos")
+    w.field_str("browser", "dante")
+    w.field_str("device", "dante")
+    w.end_object()
+    match kind {
+        .Bot => w.field_u64("intents", intents)
+        .User => ()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes an OP 2 Identify payload (`intents` included for `.Bot`, omitted for `.User`).
+pub fn encode_identify(token: str, kind: dante.model.TokenKind) -> str {
+    encode_identify_with_intents(token, kind, DEFAULT_BOT_INTENTS)
+}
+
+/// Encodes an OP 6 Resume payload.
+pub fn encode_resume(token: str, session_id: str, seq: u64) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(160u64)
+    w.begin_object()
+    w.field_u64("op", OP_RESUME)
+    w.key("d")
+    w.begin_object()
+    w.field_str("token", token)
+    w.field_str("session_id", session_id)
+    w.field_u64("seq", seq)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes an OP 4 Voice State Update payload (joining, updating mute/deaf/video, or leaving).
+pub fn encode_voice_state_update(
+    guild_id: Option<str>,
+    channel_id: Option<str>,
+    self_mute: bool,
+    self_deaf: bool,
+    self_video: bool,
+) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(160u64)
+    w.begin_object()
+    w.field_u64("op", OP_VOICE_STATE_UPDATE)
+    w.key("d")
+    w.begin_object()
+    match guild_id {
+        .Some(gid) => w.field_str("guild_id", gid)
+        .None => w.field_null("guild_id")
+    }
+    match channel_id {
+        .Some(cid) => w.field_str("channel_id", cid)
+        .None => w.field_null("channel_id")
+    }
+    w.field_bool("self_mute", self_mute)
+    w.field_bool("self_deaf", self_deaf)
+    w.field_bool("self_video", self_video)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes an OP 18 Go Live Stream Create payload.
+pub fn encode_stream_create(guild_id: Option<str>, channel_id: str) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(160u64)
+    w.begin_object()
+    w.field_u64("op", OP_STREAM_CREATE)
+    w.key("d")
+    w.begin_object()
+    match guild_id {
+        .Some(gid) => {
+            w.field_str("type", "guild")
+            w.field_str("guild_id", gid)
+        }
+        .None => {
+            w.field_str("type", "call")
+            w.field_null("guild_id")
+        }
+    }
+    w.field_str("channel_id", channel_id)
+    w.field_null("preferred_region")
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes an OP 19 Go Live Stream Delete payload.
+pub fn encode_stream_delete(stream_key: str) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(96u64)
+    w.begin_object()
+    w.field_u64("op", OP_STREAM_DELETE)
+    w.key("d")
+    w.begin_object()
+    w.field_str("stream_key", stream_key)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes an OP 20 Go Live Stream Watch payload.
+pub fn encode_stream_watch(stream_key: str) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(96u64)
+    w.begin_object()
+    w.field_u64("op", OP_STREAM_WATCH)
+    w.key("d")
+    w.begin_object()
+    w.field_str("stream_key", stream_key)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes an OP 22 Go Live Stream Set Paused payload.
+pub fn encode_stream_set_paused(stream_key: str, paused: bool) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(112u64)
+    w.begin_object()
+    w.field_u64("op", OP_STREAM_SET_PAUSED)
+    w.key("d")
+    w.begin_object()
+    w.field_str("stream_key", stream_key)
+    w.field_bool("paused", paused)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Inbound frame decoder (`GatewayFrame` & `parse_gateway_payload`)
+// ---------------------------------------------------------------------------
+
+/// Decoded inbound Discord Main Gateway v10 frame.
+@derive(Show)
+pub enum GatewayFrame {
+    Hello { heartbeat_interval_ms: u64 }
+    HeartbeatAck
+    HeartbeatRequest
+    Reconnect
+    InvalidSession { resumable: bool }
+    Ready {
+        seq: Option<u64>
+        session_id: str
+        resume_url: Option<str>
+        user: dante.model.AccountUser
+        guilds: Vec<dante.model.GuildInfo>
+        /// Servers whose voice members came with READY, as they do for user accounts.
+        roster_guild_ids: Vec<str>
+        roster: Vec<dante.model.VoiceMember>
+    }
+    Resumed { seq: Option<u64> }
+    GuildCreate {
+        seq: Option<u64>
+        guild: dante.model.GuildInfo
+        voice_channels: Vec<dante.model.VoiceChannelInfo>
+        roster: Vec<dante.model.VoiceMember>
+    }
+    Dispatch {
+        seq: Option<u64>
+        event_name: str
+        event: dante.model.GatewayEvent
+    }
+    CallState {
+        seq: Option<u64>
+        event_name: str
+        channel_id: str
+        active: bool
+        ringing_count: u32
+    }
+    Ignored {
+        op: u64
+        seq: Option<u64>
+        event_name: Option<str>
+    }
+}
+
+priv fn gateway_json_err(context: str, err: std.json.Bad) -> dante.ports.NetError {
+    let at: u64 = err.at
+    let field_part: str = match err.field {
+        .Some(f) => " field '$f'"
+        .None => ""
+    }
+    dante.ports.NetError {
+        status: 0u16,
+        message: "$context: invalid JSON$field_part at byte $at (expected ${err.expected})",
+    }
+}
+
+priv fn parse_user_cursor(u: std.json.Cursor) -> dante.model.AccountUser fails { std.json.Bad } {
+    let id: str = u.field("id")?.as_str()?
+    let username: str = u.field("username")?.as_str()?
+    let global_name: Option<str> = u.opt_str("global_name")?
+    let display_name: str = match move global_name {
+        .Some(g) => if g.is_empty() { username.clone() } else { g }
+        .None => username.clone()
+    }
+    let avatar_hash: str = u.str_or("avatar", "")?
+    dante.model.AccountUser {
+        id,
+        username,
+        display_name,
+        avatar_hash,
+    }
+}
+
+priv fn parse_ready_guilds(mut arr: std.json.Cursor) -> Vec<dante.model.GuildInfo> fails { std.json.Bad } {
+    let out: Vec<dante.model.GuildInfo> = []
+    loop {
+        let .Some(elem) = arr.next_elem()? else { break }
+        let name_opt: Option<str> = elem.opt_str("name")?
+        if name_opt is .Some(name) {
+            let id: str = elem.field("id")?.as_str()?
+            let icon_hash: str = elem.str_or("icon", "")?
+            out.push(dante.model.GuildInfo { id, name, icon_hash })
+        }
+    }
+    out
+}
+
+priv fn parse_guild_create_channels(
+    mut arr: std.json.Cursor,
+    guild_id: str,
+    guild_name: str,
+    counts: Map<str, u32>,
+) -> Vec<dante.model.VoiceChannelInfo> fails { std.json.Bad } {
+    let out: Vec<dante.model.VoiceChannelInfo> = []
+    loop {
+        let .Some(elem) = arr.next_elem()? else { break }
+        let kind_num: u64 = elem.u64_or("type", 0u64)?
+        let kind: dante.model.VoiceChannelKind = if kind_num == 2u64 {
+            .GuildVoice
+        } else if kind_num == 13u64 {
+            .StageVoice
+        } else {
+            continue
+        }
+        let id: str = elem.field("id")?.as_str()?
+        let name: str = elem.str_or("name", "Voice")?
+        let active_user_count: u32 = counts.lookup(id) ?? 0u32
+        out.push(dante.model.VoiceChannelInfo {
+            id,
+            guild_id: .Some(guild_id.clone()),
+            guild_name: guild_name.clone(),
+            name,
+            kind,
+            active_user_count,
+            has_active_call: active_user_count > 0u32,
+        })
+    }
+    out
+}
+
+/// What a server calls one of its members: nickname, else display name, else username.
+priv fn member_name(member: std.json.Cursor) -> str fails { std.json.Bad } {
+    if member.opt_str("nick")? is .Some(nick) {
+        if !nick.is_empty() { return nick }
+    }
+    if member.opt_field("user")? is .Some(user) {
+        if user.opt_str("global_name")? is .Some(gname) {
+            if !gname.is_empty() { return gname }
+        }
+        if user.opt_str("username")? is .Some(uname) {
+            if !uname.is_empty() { return uname }
+        }
+    }
+    ""
+}
+
+priv fn voice_state_name(d: std.json.Cursor) -> str fails { std.json.Bad } {
+    match d.opt_field("member")? {
+        .Some(member) => member_name(member)?
+        .None => ""
+    }
+}
+
+/// Add everyone in voice in `guild` to `out`. Voice states carry only ids; the names are in the
+/// server's member list beside them. Returns whether the payload said anything about voice at all.
+priv fn parse_roster(guild: std.json.Cursor, guild_id: str, mut out: Vec<dante.model.VoiceMember>) -> bool fails { std.json.Bad } {
+    let .Some(found) = guild.opt_field("voice_states")? else { return false }
+    let names: Map<str, str> = Map.new()
+    if guild.opt_field("members")? is .Some(mc) {
+        let members: std.json.Cursor = mc
+        loop {
+            let .Some(member) = members.next_elem()? else { break }
+            if member.opt_field("user")? is .Some(user) {
+                if user.opt_str("id")? is .Some(id) { names.insert(id, member_name(member)?) }
+            }
+        }
+    }
+    let states: std.json.Cursor = found
+    loop {
+        let .Some(vs) = states.next_elem()? else { break }
+        let .Some(user_id) = vs.opt_str("user_id")? else { continue }
+        let .Some(channel_id) = vs.opt_str("channel_id")? else { continue }
+        let own = voice_state_name(vs)?
+        out.push(dante.model.VoiceMember {
+            display_name: if own.is_empty() { names.lookup(user_id) ?? "" } else { own }
+            user_id
+            guild_id: .Some(guild_id.clone())
+            channel_id
+            self_mute: vs.bool_or("self_mute", false)?
+            self_deaf: vs.bool_or("self_deaf", false)?
+            self_video: vs.bool_or("self_video", false)?
+            self_stream: vs.bool_or("self_stream", false)?
+        })
+    }
+    true
+}
+
+priv fn count_json_array_len(mut arr: std.json.Cursor) -> u32 fails { std.json.Bad } {
+    let n: u32 = 0u32
+    loop {
+        let .Some(_) = arr.next_elem()? else { break }
+        n += 1u32
+    }
+    n
+}
+
+priv fn parse_dispatch_frame(
+    seq: Option<u64>,
+    event_name: str,
+    d: std.json.Cursor,
+) -> GatewayFrame fails { std.json.Bad } {
+    match event_name {
+        "READY" => {
+            let session_id: str = d.field("session_id")?.as_str()?
+            let resume_url: Option<str> = d.opt_str("resume_gateway_url")?
+            let user: dante.model.AccountUser = parse_user_cursor(d.field("user")?)?
+            let guilds: Vec<dante.model.GuildInfo> = match d.opt_field("guilds")? {
+                .Some(gc) => {
+                    let gc_mut: std.json.Cursor = gc
+                    parse_ready_guilds(mut gc_mut)?
+                }
+                .None => []
+            }
+            let roster: Vec<dante.model.VoiceMember> = []
+            let roster_guild_ids: Vec<str> = []
+            if d.opt_field("guilds")? is .Some(gc) {
+                let each: std.json.Cursor = gc
+                loop {
+                    let .Some(guild) = each.next_elem()? else { break }
+                    let id: str = guild.field("id")?.as_str()?
+                    if parse_roster(guild, id, mut roster)? { roster_guild_ids.push(id) }
+                }
+            }
+            GatewayFrame.Ready { seq, session_id, resume_url, user, guilds, roster_guild_ids, roster }
+        }
+        "RESUMED" => GatewayFrame.Resumed { seq }
+        "GUILD_CREATE" => {
+            let id: str = d.field("id")?.as_str()?
+            let name: str = d.str_or("name", "")?
+            let icon_hash: str = d.str_or("icon", "")?
+            let roster: Vec<dante.model.VoiceMember> = []
+            let _ = parse_roster(d, id, mut roster)?
+            let counts: Map<str, u32> = Map.new()
+            for member in roster {
+                let prev: u32 = counts.lookup(member.channel_id) ?? 0u32
+                counts.insert(member.channel_id.clone(), prev + 1u32)
+            }
+            let voice_channels: Vec<dante.model.VoiceChannelInfo> = match d.opt_field("channels")? {
+                .Some(cc) => {
+                    let cc_mut: std.json.Cursor = cc
+                    parse_guild_create_channels(mut cc_mut, id, name, counts)?
+                }
+                .None => []
+            }
+            GatewayFrame.GuildCreate {
+                seq,
+                guild: dante.model.GuildInfo { id, name, icon_hash },
+                voice_channels,
+                roster,
+            }
+        }
+        "VOICE_STATE_UPDATE" => {
+            let guild_id: Option<str> = d.opt_str("guild_id")?
+            let channel_id: Option<str> = d.opt_str("channel_id")?
+            let user_id: str = d.field("user_id")?.as_str()?
+            let display_name: str = voice_state_name(d)?
+            let session_id: str = d.str_or("session_id", "")?
+            let self_mute: bool = d.bool_or("self_mute", false)?
+            let self_deaf: bool = d.bool_or("self_deaf", false)?
+            let self_video: bool = d.bool_or("self_video", false)?
+            let self_stream: bool = d.bool_or("self_stream", false)?
+            GatewayFrame.Dispatch {
+                seq,
+                event_name: event_name.clone(),
+                event: dante.model.GatewayEvent.VoiceStateUpdate {
+                    guild_id,
+                    channel_id,
+                    user_id,
+                    display_name,
+                    session_id,
+                    self_mute,
+                    self_deaf,
+                    self_video,
+                    self_stream,
+                },
+            }
+        }
+        "VOICE_SERVER_UPDATE" => {
+            let guild_id: Option<str> = d.opt_str("guild_id")?
+            let channel_id: Option<str> = d.opt_str("channel_id")?
+            let endpoint: str = d.str_or("endpoint", "")?
+            let token: str = d.str_or("token", "")?
+            GatewayFrame.Dispatch {
+                seq,
+                event_name: event_name.clone(),
+                event: dante.model.GatewayEvent.VoiceServerUpdate {
+                    guild_id,
+                    channel_id,
+                    endpoint,
+                    token,
+                },
+            }
+        }
+        "CALL_CREATE" | "CALL_UPDATE" => {
+            let channel_id: str = d.field("channel_id")?.as_str()?
+            let unavailable: bool = d.bool_or("unavailable", false)?
+            let ringing_count: u32 = match d.opt_field("ringing")? {
+                .Some(rc) => {
+                    let rc_mut: std.json.Cursor = rc
+                    count_json_array_len(mut rc_mut)?
+                }
+                .None => 0u32
+            }
+            GatewayFrame.CallState {
+                seq,
+                event_name: event_name.clone(),
+                channel_id,
+                active: !unavailable,
+                ringing_count,
+            }
+        }
+        "CALL_DELETE" => {
+            let channel_id: str = d.field("channel_id")?.as_str()?
+            GatewayFrame.CallState {
+                seq,
+                event_name: event_name.clone(),
+                channel_id,
+                active: false,
+                ringing_count: 0u32,
+            }
+        }
+        "STREAM_CREATE" => {
+            let stream_key: str = d.field("stream_key")?.as_str()?
+            let rtc_server_id: str = d.str_or("rtc_server_id", "")?
+            let rtc_channel_id: str = d.str_or("rtc_channel_id", "")?
+            let paused: bool = d.bool_or("paused", false)?
+            GatewayFrame.Dispatch {
+                seq,
+                event_name: event_name.clone(),
+                event: dante.model.GatewayEvent.StreamCreated {
+                    stream_key,
+                    rtc_server_id,
+                    rtc_channel_id,
+                    paused,
+                },
+            }
+        }
+        "STREAM_SERVER_UPDATE" => {
+            let stream_key: str = d.field("stream_key")?.as_str()?
+            let endpoint: str = d.str_or("endpoint", "")?
+            let token: str = d.str_or("token", "")?
+            GatewayFrame.Dispatch {
+                seq,
+                event_name: event_name.clone(),
+                event: dante.model.GatewayEvent.StreamServerUpdate {
+                    stream_key,
+                    endpoint,
+                    token,
+                },
+            }
+        }
+        "STREAM_DELETE" => {
+            let stream_key: str = d.field("stream_key")?.as_str()?
+            GatewayFrame.Dispatch {
+                seq,
+                event_name: event_name.clone(),
+                event: dante.model.GatewayEvent.StreamDeleted { stream_key },
+            }
+        }
+        _ => GatewayFrame.Ignored {
+            op: OP_DISPATCH,
+            seq,
+            event_name: .Some(event_name.clone()),
+        }
+    }
+}
+
+/// Decodes one JSON text frame received from the Discord Main Gateway v10.
+pub fn parse_gateway_payload(raw: str) -> GatewayFrame fails { dante.ports.NetError } {
+    let bytes: [u8] = raw
+    let c: std.json.Cursor = std.json.Cursor.new(bytes)
+    try {
+        let op: u64 = c.field("op")?.as_u64()?
+        let seq: Option<u64> = c.opt_u64("s")?
+        let event_name_opt: Option<str> = c.opt_str("t")?
+
+        if op == OP_HELLO {
+            let d: std.json.Cursor = c.field("d")?
+            let hb: u64 = d.field("heartbeat_interval")?.as_u64()?
+            return GatewayFrame.Hello { heartbeat_interval_ms: hb }
+        }
+        if op == OP_HEARTBEAT_ACK {
+            return GatewayFrame.HeartbeatAck
+        }
+        if op == OP_HEARTBEAT {
+            return GatewayFrame.HeartbeatRequest
+        }
+        if op == OP_RECONNECT {
+            return GatewayFrame.Reconnect
+        }
+        if op == OP_INVALID_SESSION {
+            let resumable: bool = match c.opt_field("d")? {
+                .Some(dc) => dc.as_bool()?
+                .None => false
+            }
+            return GatewayFrame.InvalidSession { resumable }
+        }
+        if op == OP_DISPATCH {
+            let .Some(ev_name) = event_name_opt else {
+                return GatewayFrame.Ignored { op, seq, event_name: .None }
+            }
+            let .Some(d) = c.opt_field("d")? else {
+                return GatewayFrame.Ignored { op, seq, event_name: .Some(ev_name) }
+            }
+            return parse_dispatch_frame(seq, ev_name, d)?
+        }
+        GatewayFrame.Ignored { op, seq, event_name: event_name_opt }
+    } catch {
+        err => fail gateway_json_err("parse_gateway_payload", err)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sans-I/O Gateway State Machine
+// ---------------------------------------------------------------------------
+
+/// Connection lifecycle phase of `GatewayMachine`.
+@derive(Copy, Eq, Show)
+pub enum GatewayPhase {
+    Disconnected
+    AwaitingHello
+    Identifying
+    Resuming
+    Ready
+    Reconnecting
+    ClosedFatal
+}
+
+/// Outbound command sent into `GatewayMachine` or `run_gateway_session`.
+@derive(Show)
+pub enum GatewayCommand {
+    SendVoiceState {
+        guild_id: Option<str>
+        channel_id: Option<str>
+        self_mute: bool
+        self_deaf: bool
+        self_video: bool
+    }
+    SendStreamCreate {
+        guild_id: Option<str>
+        channel_id: str
+    }
+    SendStreamDelete { stream_key: str }
+    SendStreamWatch { stream_key: str }
+    SendStreamSetPaused { stream_key: str, paused: bool }
+    SendRaw(str)
+    Shutdown
+}
+
+/// Imperative I/O action emitted by `GatewayMachine` for the transport runner.
+@derive(Eq, Show)
+pub enum GatewayAction {
+    SendText(str)
+    Reconnect { url: str, delay_ms: u64, resume: bool }
+    CloseFatal { reason: str }
+}
+
+priv fn build_backoff_schedule() -> schedule.Schedule {
+    let base: schedule.Schedule = schedule.exponential(1_000_000_000u64)
+    try {
+        let capped: schedule.Schedule = base.capped(30_000_000_000u64)?
+        capped.jittered(.Equal)?
+    } catch {
+        schedule.Error { .. } => base
+    }
+}
+
+priv fn normalize_resume_url(url: str) -> str {
+    if url.contains("?") {
+        url.clone()
+    } else if url.ends_with("/") {
+        "${url}?v=10&encoding=json"
+    } else {
+        "$url/?v=10&encoding=json"
+    }
+}
+
+priv fn is_fatal_close_code(code: u16) -> bool {
+    code == 4004u16 || code == 4010u16 || code == 4011u16 || code == 4012u16 || code == 4013u16 || code == 4014u16
+}
+
+priv fn is_non_resumable_close_code(code: u16) -> bool {
+    code == 1000u16 || code == 4003u16 || code == 4007u16 || code == 4009u16
+}
+
+/// Pure sans-I/O Discord Main Gateway v10 state machine.
+///
+/// Manages connection phase, heartbeat interval & ACK timeout detection, Identify vs Resume
+/// selection, outbound command buffering while handshaking, and exponential backoff via
+/// `schedule.Driver`.
+pub struct GatewayMachine {
+    priv token: std.Redacted<str>
+    priv kind: dante.model.TokenKind
+    priv gateway_url: str
+    priv resume_url: Option<str>
+    priv session_id: Option<str>
+    priv seq: Option<u64>
+    priv phase: GatewayPhase
+    priv heartbeat_interval_ms: u64
+    priv last_heartbeat_sent_ms: u64
+    priv next_heartbeat_due_ms: u64
+    priv awaiting_heartbeat_ack: bool
+    priv backoff: schedule.Driver
+    priv outbound_queue: Vec<str>
+    priv actions_queue: Vec<GatewayAction>
+    priv events_queue: Vec<dante.model.GatewayEvent>
+    priv tracked_guilds: Vec<dante.model.GuildInfo>
+    priv last_user: Option<dante.model.AccountUser>
+}
+
+/// Creates a new `GatewayMachine` configured with `token`, `kind`, and `gateway_url`.
+pub fn GatewayMachine.new(
+    token: str,
+    kind: dante.model.TokenKind,
+    gateway_url: str = DEFAULT_GATEWAY_URL,
+) -> GatewayMachine {
+    let sched: schedule.Schedule = build_backoff_schedule()
+    GatewayMachine {
+        token: std.Redacted.new<str>(token.clone()),
+        kind,
+        gateway_url: gateway_url.clone(),
+        resume_url: .None,
+        session_id: .None,
+        seq: .None,
+        phase: .Disconnected,
+        heartbeat_interval_ms: 0u64,
+        last_heartbeat_sent_ms: 0u64,
+        next_heartbeat_due_ms: 0u64,
+        awaiting_heartbeat_ack: false,
+        backoff: schedule.Driver.new(move sched),
+        outbound_queue: [],
+        actions_queue: [],
+        events_queue: [],
+        tracked_guilds: [],
+        last_user: .None,
+    }
+}
+
+/// Current lifecycle phase.
+pub fn GatewayMachine.phase(m: GatewayMachine) -> GatewayPhase { m.phase }
+
+/// Last observed Dispatch sequence number.
+pub fn GatewayMachine.seq(m: GatewayMachine) -> Option<u64> { m.seq }
+
+/// Current Gateway session ID, if established.
+pub fn GatewayMachine.session_id(m: GatewayMachine) -> Option<str> { m.session_id.clone() }
+
+/// Resume Gateway URL supplied by `READY`, if any.
+pub fn GatewayMachine.resume_url(m: GatewayMachine) -> Option<str> { m.resume_url.clone() }
+
+/// Active heartbeat interval in milliseconds (`0` before Hello).
+pub fn GatewayMachine.heartbeat_interval_ms(m: GatewayMachine) -> u64 { m.heartbeat_interval_ms }
+
+/// Whether a heartbeat is currently awaiting an OP 11 ACK.
+pub fn GatewayMachine.awaiting_heartbeat_ack(m: GatewayMachine) -> bool { m.awaiting_heartbeat_ack }
+
+/// Number of outbound JSON frames buffered until `Ready`.
+pub fn GatewayMachine.pending_outbound_count(m: GatewayMachine) -> u64 { m.outbound_queue.len() }
+
+/// True when both `session_id` and `seq` are present for OP 6 Resume.
+pub fn GatewayMachine.can_resume(m: GatewayMachine) -> bool {
+    m.session_id.is_some() && m.seq.is_some()
+}
+
+/// Selects the WebSocket URL to dial next (using `resume_url` when resumable).
+pub fn GatewayMachine.connect_url(m: GatewayMachine) -> str {
+    if m.can_resume() {
+        if m.resume_url is .Some(url) {
+            return normalize_resume_url(url)
+        }
+    }
+    m.gateway_url.clone()
+}
+
+/// Notifies the state machine that the WebSocket transport just opened at `now_ms`.
+pub fn GatewayMachine.on_socket_open(mut m: GatewayMachine, now_ms: u64) {
+    if m.phase is .ClosedFatal { return }
+    m.phase = .AwaitingHello
+    m.heartbeat_interval_ms = 0u64
+    m.last_heartbeat_sent_ms = now_ms
+    m.next_heartbeat_due_ms = 0u64
+    m.awaiting_heartbeat_ack = false
+}
+
+priv fn GatewayMachine.flush_outbound_queue(mut m: GatewayMachine) {
+    let queued: Vec<str> = std.mem.replace(mut m.outbound_queue, [])
+    for msg in move queued {
+        m.actions_queue.push(GatewayAction.SendText(move msg))
+    }
+}
+
+priv fn GatewayMachine.upsert_guild(mut m: GatewayMachine, move guild: dante.model.GuildInfo) {
+    for i in 0..m.tracked_guilds.len() {
+        if m.tracked_guilds[i].id == guild.id {
+            m.tracked_guilds[i] = move guild
+            return
+        }
+    }
+    m.tracked_guilds.push(move guild)
+}
+
+priv fn GatewayMachine.schedule_reconnect(
+    mut m: GatewayMachine,
+    reason: str,
+    allow_resume: bool,
+    now_ms: u64,
+    entropy: u64,
+) {
+    if !allow_resume {
+        m.session_id = .None
+        m.resume_url = .None
+        m.seq = .None
+    }
+    let will_resume: bool = allow_resume && m.can_resume()
+    m.phase = .Reconnecting
+    m.awaiting_heartbeat_ack = false
+    let now_ns: u64 = std.u64.saturating_mul(now_ms, 1_000_000u64)
+    let delay_ms: u64 = match m.backoff.step(now_ns, entropy, .None) {
+        .Continue { delay_ns, .. } => {
+            let ms: u64 = delay_ns / 1_000_000u64
+            if ms < MIN_RECONNECT_DELAY_MS { MIN_RECONNECT_DELAY_MS } else { ms }
+        }
+        .Done => 1_000u64
+    }
+    let url: str = m.connect_url()
+    m.events_queue.push(dante.model.GatewayEvent.Disconnected {
+        reason: reason.clone(),
+        will_resume,
+    })
+    m.actions_queue.push(GatewayAction.Reconnect {
+        url,
+        delay_ms,
+        resume: will_resume,
+    })
+}
+
+priv fn frame_seq(frame: GatewayFrame) -> Option<u64> {
+    match frame {
+        .Ready { seq, .. } => seq
+        .Resumed { seq } => seq
+        .GuildCreate { seq, .. } => seq
+        .Dispatch { seq, .. } => seq
+        .CallState { seq, .. } => seq
+        .Ignored { seq, .. } => seq
+        .Hello { .. } | .HeartbeatAck | .HeartbeatRequest | .Reconnect | .InvalidSession { .. } => .None
+    }
+}
+
+/// Processes one decoded `GatewayFrame` at monotonic timestamp `now_ms`.
+pub fn GatewayMachine.on_frame(
+    mut m: GatewayMachine,
+    move frame: GatewayFrame,
+    now_ms: u64,
+    entropy: u64 = 0u64,
+) {
+    if m.phase is .ClosedFatal { return }
+    if frame_seq(frame) is .Some(s) {
+        m.seq = .Some(s)
+    }
+    match move frame {
+        .Hello { heartbeat_interval_ms } => {
+            m.heartbeat_interval_ms = heartbeat_interval_ms
+            m.awaiting_heartbeat_ack = false
+            m.last_heartbeat_sent_ms = now_ms
+            m.next_heartbeat_due_ms = std.u64.saturating_add(now_ms, heartbeat_interval_ms)
+            let tok: str = m.token.expose().to_owned()
+            defer std.text.zeroize(mut tok)
+            if m.can_resume() {
+                let sid: str = m.session_id.clone() ?? ""
+                let s: u64 = m.seq ?? 0u64
+                m.phase = .Resuming
+                m.actions_queue.push(GatewayAction.SendText(encode_resume(tok, sid, s)))
+            } else {
+                m.phase = .Identifying
+                m.actions_queue.push(GatewayAction.SendText(encode_identify(tok, m.kind)))
+            }
+        }
+        .HeartbeatAck => {
+            m.awaiting_heartbeat_ack = false
+        }
+        .HeartbeatRequest => {
+            m.actions_queue.push(GatewayAction.SendText(encode_heartbeat(m.seq)))
+            m.last_heartbeat_sent_ms = now_ms
+            m.awaiting_heartbeat_ack = true
+            if m.heartbeat_interval_ms > 0u64 {
+                m.next_heartbeat_due_ms = std.u64.saturating_add(now_ms, m.heartbeat_interval_ms)
+            }
+        }
+        .Reconnect => {
+            m.schedule_reconnect("gateway requested reconnect", true, now_ms, entropy)
+        }
+        .InvalidSession { resumable } => {
+            m.schedule_reconnect("invalid session", resumable, now_ms, entropy)
+        }
+        .Ready { seq: _, session_id, resume_url, user, guilds, roster_guild_ids, roster } => {
+            m.phase = .Ready
+            m.session_id = .Some(session_id.clone())
+            m.resume_url = resume_url
+            m.last_user = .Some(user.clone())
+            m.backoff.reset()
+            m.events_queue.push(dante.model.GatewayEvent.Connected { session_id, user })
+            if !guilds.is_empty() {
+                m.tracked_guilds = guilds.clone()
+                m.events_queue.push(dante.model.GatewayEvent.GuildsLoaded(move guilds))
+            }
+            if !roster_guild_ids.is_empty() {
+                m.events_queue.push(dante.model.GatewayEvent.VoiceRosterLoaded { guild_ids: move roster_guild_ids, members: move roster })
+            }
+            m.flush_outbound_queue()
+        }
+        .Resumed { seq: _ } => {
+            m.phase = .Ready
+            m.backoff.reset()
+            if m.session_id is .Some(sid) {
+                if m.last_user is .Some(u) {
+                    m.events_queue.push(dante.model.GatewayEvent.Connected {
+                        session_id: sid.clone(),
+                        user: u.clone(),
+                    })
+                }
+            }
+            m.flush_outbound_queue()
+        }
+        .GuildCreate { seq: _, guild, voice_channels, roster } => {
+            let guild_id = guild.id.clone()
+            m.upsert_guild(move guild)
+            m.events_queue.push(dante.model.GatewayEvent.GuildsLoaded(m.tracked_guilds.clone()))
+            if !voice_channels.is_empty() {
+                m.events_queue.push(dante.model.GatewayEvent.ChannelsLoaded(move voice_channels))
+            }
+            m.events_queue.push(dante.model.GatewayEvent.VoiceRosterLoaded { guild_ids: [move guild_id], members: move roster })
+        }
+        .Dispatch { seq: _, event_name: _, event } => {
+            m.events_queue.push(move event)
+        }
+        .CallState { seq: _, event_name: _, channel_id, active, ringing_count } => {
+            let call_ch: dante.model.VoiceChannelInfo = dante.model.VoiceChannelInfo {
+                id: channel_id,
+                guild_id: .None,
+                guild_name: "",
+                name: "",
+                kind: .Dm,
+                active_user_count: ringing_count,
+                has_active_call: active,
+            }
+            m.events_queue.push(dante.model.GatewayEvent.ChannelsLoaded([move call_ch]))
+        }
+        .Ignored { .. } => ()
+    }
+}
+
+/// Parses a raw JSON text payload and advances the state machine.
+pub fn GatewayMachine.on_text_frame(
+    mut m: GatewayMachine,
+    raw: str,
+    now_ms: u64,
+    entropy: u64 = 0u64,
+) fails { dante.ports.NetError } {
+    let frame: GatewayFrame = parse_gateway_payload(raw)?
+    m.on_frame(move frame, now_ms, entropy)
+}
+
+/// Advances heartbeat timers at monotonic `now_ms`.
+///
+/// Emits OP 1 Heartbeat when due, or triggers a reconnect if the previous heartbeat was
+/// never acknowledged before the next interval elapsed.
+pub fn GatewayMachine.on_tick(mut m: GatewayMachine, now_ms: u64, entropy: u64 = 0u64) {
+    let active: bool = match m.phase {
+        .Identifying | .Resuming | .Ready => true
+        .Disconnected | .AwaitingHello | .Reconnecting | .ClosedFatal => false
+    }
+    if !active || m.heartbeat_interval_ms == 0u64 {
+        return
+    }
+    if now_ms < m.next_heartbeat_due_ms {
+        return
+    }
+    if m.awaiting_heartbeat_ack {
+        m.schedule_reconnect("heartbeat ack timeout", true, now_ms, entropy)
+        return
+    }
+    m.actions_queue.push(GatewayAction.SendText(encode_heartbeat(m.seq)))
+    m.last_heartbeat_sent_ms = now_ms
+    m.awaiting_heartbeat_ack = true
+    m.next_heartbeat_due_ms = std.u64.saturating_add(now_ms, m.heartbeat_interval_ms)
+}
+
+/// Enqueues an outbound `GatewayCommand`.
+///
+/// When `Ready`, emits `GatewayAction.SendText` immediately; otherwise buffers until the
+/// session reaches `Ready`/`Resumed`. `.Shutdown` transitions to `ClosedFatal`.
+pub fn GatewayMachine.enqueue_command(mut m: GatewayMachine, cmd: GatewayCommand) {
+    if m.phase is .ClosedFatal { return }
+    let payload: str = match cmd {
+        .SendVoiceState { guild_id, channel_id, self_mute, self_deaf, self_video } => {
+            encode_voice_state_update(guild_id, channel_id, self_mute, self_deaf, self_video)
+        }
+        .SendStreamCreate { guild_id, channel_id } => {
+            encode_stream_create(guild_id, channel_id)
+        }
+        .SendStreamDelete { stream_key } => encode_stream_delete(stream_key)
+        .SendStreamWatch { stream_key } => encode_stream_watch(stream_key)
+        .SendStreamSetPaused { stream_key, paused } => encode_stream_set_paused(stream_key, paused)
+        .SendRaw(raw) => raw.clone()
+        .Shutdown => {
+            m.phase = .ClosedFatal
+            m.outbound_queue.clear()
+            m.actions_queue.push(GatewayAction.CloseFatal { reason: "shutdown" })
+            return
+        }
+    }
+    if m.phase is .Ready {
+        m.actions_queue.push(GatewayAction.SendText(move payload))
+    } else {
+        m.outbound_queue.push(move payload)
+    }
+}
+
+/// Handles a WebSocket close or transport disconnect, classifying fatal vs resumable codes
+/// and scheduling exponential backoff via `schedule.Driver`.
+pub fn GatewayMachine.on_disconnect(
+    mut m: GatewayMachine,
+    close_code: Option<u16>,
+    reason: str,
+    now_ms: u64,
+    entropy: u64 = 0u64,
+) {
+    if m.phase is .ClosedFatal { return }
+    if close_code is .Some(code) {
+        if is_fatal_close_code(code) {
+            m.phase = .ClosedFatal
+            m.session_id = .None
+            m.resume_url = .None
+            m.seq = .None
+            let msg: str = if code == 4004u16 {
+                "Discord authentication failed (close 4004)"
+            } else {
+                "Fatal Discord gateway close $code: $reason"
+            }
+            m.events_queue.push(dante.model.GatewayEvent.AuthFailed(msg.clone()))
+            m.actions_queue.push(GatewayAction.CloseFatal { reason: msg })
+            return
+        }
+        if is_non_resumable_close_code(code) {
+            m.schedule_reconnect(reason, false, now_ms, entropy)
+            return
+        }
+    }
+    m.schedule_reconnect(reason, true, now_ms, entropy)
+}
+
+/// Drains all pending `GatewayAction`s in FIFO order.
+pub fn GatewayMachine.drain_actions(mut m: GatewayMachine) -> Vec<GatewayAction> {
+    std.mem.replace(mut m.actions_queue, [])
+}
+
+/// Drains all pending `dante.model.GatewayEvent`s in FIFO order.
+pub fn GatewayMachine.drain_events(mut m: GatewayMachine) -> Vec<dante.model.GatewayEvent> {
+    std.mem.replace(mut m.events_queue, [])
+}
+
+// ---------------------------------------------------------------------------
+// Live Gateway Runner over `http.WsConn`
+// ---------------------------------------------------------------------------
+
+priv fn clock_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn deadline_after_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms, 1_000_000u64))
+}
+
+priv fn random_entropy_u64() -> u64 needs { std.sys.Clock, std.sys.Random } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(8u64)? } catch { std.os.Errno { .. } => [] }
+    if raw.len() == 8u64 {
+        std.bytes.load_u64_le(raw.view_of(), 0u64)
+    } else {
+        std.sys.Clock.now()
+    }
+}
+
+priv fn flush_events(
+    mut machine: GatewayMachine,
+    events: std.sync.Sink<dante.model.GatewayEvent>,
+) -> bool {
+    let evs: Vec<dante.model.GatewayEvent> = machine.drain_events()
+    for ev in move evs {
+        if events.send(move ev) is .Err(_) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn drain_incoming_commands(
+    mut machine: GatewayMachine,
+    cmds: std.sync.Channel<GatewayCommand>,
+) -> bool {
+    loop {
+        match cmds.try_recv() {
+            .Ok(cmd) => {
+                let is_shutdown: bool = cmd is .Shutdown
+                machine.enqueue_command(cmd)
+                if is_shutdown {
+                    return false
+                }
+            }
+            .Err(.Empty) => return true
+            .Err(.Closed) => {
+                machine.enqueue_command(.Shutdown)
+                return false
+            }
+        }
+    }
+}
+
+priv fn interruptible_sleep_ms(
+    delay_ms: u64,
+    mut machine: GatewayMachine,
+    cmds: std.sync.Channel<GatewayCommand>,
+) -> bool needs { std.sys.Clock } {
+    let remaining: u64 = delay_ms
+    while remaining > 0u64 {
+        if !drain_incoming_commands(mut machine, cmds) {
+            return false
+        }
+        let step: u64 = if remaining > POLL_TIMEOUT_MS { POLL_TIMEOUT_MS } else { remaining }
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        remaining -= step
+    }
+    drain_incoming_commands(mut machine, cmds)
+}
+
+@derive(Copy, Eq)
+priv enum SessionStep {
+    Continue
+    Reconnect { delay_ms: u64 }
+    Stop
+}
+
+priv fn run_connected_ws(
+    move ws: http.WsConn,
+    mut machine: GatewayMachine,
+    cmds: std.sync.Channel<GatewayCommand>,
+    events: std.sync.Sink<dante.model.GatewayEvent>,
+) -> SessionStep
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    machine.on_socket_open(clock_now_ms())
+    let outcome: SessionStep = .Continue
+    let graceful_close: bool = true
+
+    loop {
+        if !drain_incoming_commands(mut machine, cmds) {
+            outcome = .Stop
+            break
+        }
+
+        let now_ms: u64 = clock_now_ms()
+        machine.on_tick(now_ms, random_entropy_u64())
+
+        if !flush_events(mut machine, events) {
+            outcome = .Stop
+            break
+        }
+
+        let actions: Vec<GatewayAction> = machine.drain_actions()
+        let action_break: bool = for action in move actions {
+            match move action {
+                .SendText(payload) => {
+                    let send_res: Result<(), http.WsConnError> = try {
+                        ws.send_text(payload, deadline_after_ms(WRITE_TIMEOUT_MS))?
+                        .Ok(())
+                    } catch {
+                        err => .Err(err)
+                    }
+                    if send_res is .Err(err) {
+                        graceful_close = false
+                        machine.on_disconnect(.None, "$err", clock_now_ms(), random_entropy_u64())
+                        let _ = flush_events(mut machine, events)
+                        let reconnect_delay: u64 = extract_reconnect_delay(mut machine)
+                        outcome = .Reconnect { delay_ms: reconnect_delay }
+                        break true
+                    }
+                }
+                .Reconnect { delay_ms, .. } => {
+                    outcome = .Reconnect { delay_ms }
+                    break true
+                }
+                .CloseFatal { .. } => {
+                    outcome = .Stop
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if action_break { break }
+
+        // Short poll timeout so outbound commands and heartbeats flush promptly.
+        let poll_res: Result<Option<http.WsEvent>, http.WsConnError> = try {
+            .Ok(ws.next_event(deadline_after_ms(POLL_TIMEOUT_MS))?)
+        } catch {
+            err => .Err(err)
+        }
+        match move poll_res {
+            .Ok(.Some(.Message(.Text(txt)))) => {
+                let _parsed: bool = try {
+                    machine.on_text_frame(txt, clock_now_ms(), random_entropy_u64())?
+                    true
+                } catch {
+                    dante.ports.NetError { .. } => false
+                }
+            }
+            .Ok(.Some(.Message(.Binary(_)))) => ()
+            .Ok(.Some(.Ping(_))) | .Ok(.Some(.Pong(_))) | .Ok(.Some(.Opened { .. })) => ()
+            .Ok(.Some(.Closed(closed))) => {
+                let (code, reason): (Option<u16>, str) = match move closed {
+                    .Clean(.Status { code, reason }) => (.Some(code), reason)
+                    .Clean(.NoStatus) => (.None, "peer closed without status")
+                    .Abnormal => (.None, "abnormal close")
+                }
+                graceful_close = false
+                machine.on_disconnect(code, reason, clock_now_ms(), random_entropy_u64())
+                let _ = flush_events(mut machine, events)
+                if machine.phase() is .ClosedFatal {
+                    outcome = .Stop
+                } else {
+                    outcome = .Reconnect { delay_ms: extract_reconnect_delay(mut machine) }
+                }
+                break
+            }
+            .Ok(.None) => {
+                graceful_close = false
+                machine.on_disconnect(.None, "gateway stream ended", clock_now_ms(), random_entropy_u64())
+                let _ = flush_events(mut machine, events)
+                outcome = .Reconnect { delay_ms: extract_reconnect_delay(mut machine) }
+                break
+            }
+            .Err(.Transport(.Timeout {})) => ()
+            .Err(err) => {
+                graceful_close = false
+                machine.on_disconnect(.None, "$err", clock_now_ms(), random_entropy_u64())
+                let _ = flush_events(mut machine, events)
+                outcome = .Reconnect { delay_ms: extract_reconnect_delay(mut machine) }
+                break
+            }
+        }
+    }
+
+    if graceful_close {
+        ws.close(http.WsClose.normal(), CLOSE_TIMEOUT_MS)
+    } else {
+        ws.abort()
+    }
+    outcome
+}
+
+priv fn extract_reconnect_delay(mut machine: GatewayMachine) -> u64 {
+    let actions: Vec<GatewayAction> = machine.drain_actions()
+    for action in move actions {
+        if action is .Reconnect { delay_ms, .. } {
+            return delay_ms
+        }
+    }
+    1_000u64
+}
+
+/// Runs a live Discord Main Gateway v10 session with automatic heartbeating, command
+/// dispatch, and exponential-backoff reconnection until `GatewayCommand.Shutdown`, channel
+/// closure, or a fatal Discord close code.
+pub fn run_gateway_session(
+    token: str,
+    kind: dante.model.TokenKind,
+    cmds: std.sync.Channel<GatewayCommand>,
+    events: std.sync.Sink<dante.model.GatewayEvent>,
+    gateway_url: str = DEFAULT_GATEWAY_URL,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let machine: GatewayMachine = GatewayMachine.new(token, kind, gateway_url)
+    let dial_cfg: http.WsDialConfig = http.WsDialConfig {}
+
+    loop {
+        if (machine.phase() is .ClosedFatal) || !drain_incoming_commands(mut machine, cmds) {
+            let _ = flush_events(mut machine, events)
+            break
+        }
+
+        let url: str = machine.connect_url()
+        let ws_res: Result<http.WsConn, http.WsConnError> = try {
+            .Ok(http.WsConn.connect(url, [], .None, dial_cfg)?)
+        } catch {
+            err => .Err(err)
+        }
+
+        let step: SessionStep = match move ws_res {
+            .Ok(ws) => run_connected_ws(move ws, mut machine, cmds, events)
+            .Err(err) => {
+                machine.on_disconnect(.None, "$err", clock_now_ms(), random_entropy_u64())
+                if !flush_events(mut machine, events) {
+                    .Stop
+                } else if machine.phase() is .ClosedFatal {
+                    .Stop
+                } else {
+                    .Reconnect { delay_ms: extract_reconnect_delay(mut machine) }
+                }
+            }
+        }
+
+        match step {
+            .Stop => break
+            .Continue => ()
+            .Reconnect { delay_ms } => {
+                if !interruptible_sleep_ms(delay_ms, mut machine, cmds) {
+                    break
+                }
+            }
+        }
+    }
+}

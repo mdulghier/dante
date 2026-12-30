@@ -1,0 +1,641 @@
+/// Discord Remote Auth Gateway v2 (QR Code Login) codec, REST ticket exchange, and live
+/// WebSocket session runner (`namespace dante.auth`).
+namespace dante.auth
+
+/// Discord Remote Auth Gateway v2 WebSocket endpoint.
+pub const REMOTE_AUTH_WS_URL: str = "wss://remote-auth-gateway.discord.gg/?v=2"
+
+/// Required `Origin` header for Discord Remote Auth v2 WebSocket and REST requests.
+pub const REMOTE_AUTH_ORIGIN: str = "https://discord.com"
+
+/// Discord Remote Auth v2 REST ticket-to-encrypted-token exchange endpoint.
+pub const REMOTE_AUTH_LOGIN_URL: str = "https://discord.com/api/v9/users/@me/remote-auth/login"
+
+/// QR code URL prefix scanned by the official Discord mobile app.
+pub const REMOTE_AUTH_QR_PREFIX: str = "https://discord.com/ra/"
+
+priv const RA_POLL_TIMEOUT_MS: u64 = 50u64
+priv const RA_WRITE_TIMEOUT_MS: u64 = 5_000u64
+priv const RA_CLOSE_TIMEOUT_MS: u64 = 1_500u64
+priv const RA_DEFAULT_TIMEOUT_MS: u64 = 120_000u64
+
+// ---------------------------------------------------------------------------
+// Pure protocol helpers
+// ---------------------------------------------------------------------------
+
+/// Encodes `data` as unpadded RFC 4648 base64url (`+` -> `-`, `/` -> `_`, no trailing `=`).
+pub fn base64url_nopad(data: [u8]) -> str {
+    std.enc.base64_str(data, .UrlNoPad)
+}
+
+/// Computes the Discord Remote Auth v2 `nonce_proof`: `base64url_nopad(sha256(decrypted_nonce))`.
+pub fn compute_nonce_proof(decrypted_nonce: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(decrypted_nonce)
+    base64url_nopad(digest)
+}
+
+/// Parses Discord's decrypted Remote Auth user payload `"user_id:discriminator:avatar_hash:username"`
+/// into `(user_id, username, avatar_hash)`.
+pub fn parse_remote_auth_user_payload(raw: str) -> (str, str, str) {
+    let bs: [u8] = raw
+    let c1: Option<u64> = .None
+    let c2: Option<u64> = .None
+    let c3: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == ':' {
+            if c1 is .None {
+                c1 = .Some(i)
+            } else if c2 is .None {
+                c2 = .Some(i)
+            } else if c3 is .None {
+                c3 = .Some(i)
+                break
+            }
+        }
+        i = i + 1u64
+    }
+    match (c1, c2, c3) {
+        (.Some(i1), .Some(i2), .Some(i3)) => {
+            let user_id: str = raw[0u64..i1].clone()
+            let avatar_hash: str = raw[(i2 + 1u64)..i3].clone()
+            let username: str = raw[(i3 + 1u64)..raw.len()].clone()
+            (user_id, username, avatar_hash)
+        }
+        (.Some(i1), .Some(i2), .None) => {
+            let user_id: str = raw[0u64..i1].clone()
+            let avatar_hash: str = raw[(i2 + 1u64)..raw.len()].clone()
+            (user_id, "", avatar_hash)
+        }
+        (.Some(i1), .None, .None) => {
+            let user_id: str = raw[0u64..i1].clone()
+            (user_id, "", "")
+        }
+        _ => (raw.clone(), "", "")
+    }
+}
+
+/// Encodes outbound `{"op":"init","encoded_public_key":"..."}`.
+pub fn encode_ra_init(encoded_public_key: str) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(480u64)
+    w.begin_object()
+    w.field_str("op", "init")
+    w.field_str("encoded_public_key", encoded_public_key)
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes outbound `{"op":"nonce_proof","proof":"..."}`.
+pub fn encode_ra_nonce_proof(proof: str) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(96u64)
+    w.begin_object()
+    w.field_str("op", "nonce_proof")
+    w.field_str("proof", proof)
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes outbound `{"op":"heartbeat"}`.
+pub fn encode_ra_heartbeat() -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(24u64)
+    w.begin_object()
+    w.field_str("op", "heartbeat")
+    w.end_object()
+    w.finish()
+}
+
+/// Decoded inbound Discord Remote Auth Gateway v2 message.
+@derive(Eq, Show)
+pub enum RemoteAuthMsg {
+    Hello { timeout_ms: u64, heartbeat_interval: u64 }
+    NonceProof { encrypted_nonce: str }
+    PendingRemoteInit { fingerprint: str }
+    PendingTicket { encrypted_user_payload: str }
+    PendingLogin { ticket: str }
+    Finish { encrypted_token: str }
+    Cancel
+    HeartbeatAck
+    Unknown
+}
+
+priv fn ra_json_err(context: str, err: std.json.Bad) -> dante.ports.NetError {
+    let at: u64 = err.at
+    let field_part: str = match err.field {
+        .Some(f) => " field '$f'"
+        .None => ""
+    }
+    dante.ports.NetError {
+        status: 0u16,
+        message: "$context: invalid JSON$field_part at byte $at (expected ${err.expected})",
+    }
+}
+
+/// Parses one JSON text frame from the Discord Remote Auth Gateway v2.
+pub fn parse_ra_message(raw: str) -> RemoteAuthMsg fails { dante.ports.NetError } {
+    let bytes: [u8] = raw
+    let c: std.json.Cursor = std.json.Cursor.new(bytes)
+    try {
+        let op: str = c.field("op")?.as_str()?
+        match op {
+            "hello" => RemoteAuthMsg.Hello {
+                timeout_ms: c.field("timeout_ms")?.as_u64()?,
+                heartbeat_interval: c.field("heartbeat_interval")?.as_u64()?,
+            }
+            "nonce_proof" => RemoteAuthMsg.NonceProof {
+                encrypted_nonce: c.field("encrypted_nonce")?.as_str()?,
+            }
+            "pending_remote_init" => RemoteAuthMsg.PendingRemoteInit {
+                fingerprint: c.field("fingerprint")?.as_str()?,
+            }
+            "pending_ticket" => RemoteAuthMsg.PendingTicket {
+                encrypted_user_payload: c.field("encrypted_user_payload")?.as_str()?,
+            }
+            "pending_login" => RemoteAuthMsg.PendingLogin {
+                ticket: c.field("ticket")?.as_str()?,
+            }
+            "finish" => RemoteAuthMsg.Finish {
+                encrypted_token: c.field("encrypted_token")?.as_str()?,
+            }
+            "cancel" => RemoteAuthMsg.Cancel
+            "heartbeat_ack" => RemoteAuthMsg.HeartbeatAck
+            _ => RemoteAuthMsg.Unknown
+        }
+    } catch {
+        err => fail ra_json_err("parse_ra_message", err)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// REST v9 ticket exchange
+// ---------------------------------------------------------------------------
+
+/// Exchanges a Remote Auth v2 `ticket` via `POST /api/v9/users/@me/remote-auth/login`
+/// and returns the base64 `encrypted_token` to be decrypted with `RsaKeyPair`.
+pub fn exchange_remote_auth_ticket(
+    ticket: str,
+) -> str needs { http.Client } fails { dante.ports.NetError } {
+    if ticket.is_empty() {
+        fail dante.ports.NetError { status: 0u16, message: "remote auth ticket cannot be empty" }
+    }
+    let w: std.json.Writer = std.json.Writer.with_capacity(ticket.len() + 24u64)
+    w.begin_object()
+    w.field_str("ticket", ticket)
+    w.end_object()
+    let body: str = w.finish()
+
+    let req: http.ClientRequest = try {
+        http.ClientRequest.post(REMOTE_AUTH_LOGIN_URL)
+            .with_header("Origin", REMOTE_AUTH_ORIGIN)?
+            .with_header("User-Agent", DANTE_USER_AGENT)?
+            .with_header("Accept", "application/json")?
+            .with_json_body(body)
+    } catch {
+        _ => fail dante.ports.NetError { status: 0u16, message: "failed to construct remote-auth login request" }
+    }
+
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        err => {
+            let status: u16 = err.status() ?? 0u16
+            fail dante.ports.NetError { status, message: err.describe() }
+        }
+    }
+
+    if !resp.is_ok() {
+        let status: u16 = resp.status
+        let reason: str = http.reason(status)
+        let msg: str = if !reason.is_empty() {
+            "remote-auth ticket exchange failed: HTTP $status $reason"
+        } else {
+            "remote-auth ticket exchange failed: HTTP $status"
+        }
+        fail dante.ports.NetError { status, message: msg }
+    }
+
+    let resp_text: str = try {
+        resp.text()?
+    } catch {
+        err => fail dante.ports.NetError { status: resp.status, message: err.describe() }
+    }
+
+    let resp_bytes: [u8] = resp_text
+    let c: std.json.Cursor = std.json.Cursor.new(resp_bytes)
+    try {
+        c.field("encrypted_token")?.as_str()?
+    } catch {
+        err => fail ra_json_err("exchange_remote_auth_ticket", err)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Remote Auth v2 WebSocket session runner
+// ---------------------------------------------------------------------------
+
+priv fn ra_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn ra_deadline_after_ms(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms, 1_000_000u64))
+}
+
+priv fn ra_is_cancelled(cancel_flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    cancel_flag.with { a => a.load(.Acquire) }
+}
+
+priv fn ra_emit(
+    events: std.sync.Sink<dante.model.GatewayEvent>,
+    wake_cb: () -> (),
+    move ev: dante.model.GatewayEvent,
+) -> bool {
+    let ok: bool = events.send(move ev) is .Ok(_)
+    wake_cb()
+    ok
+}
+
+priv fn decode_b64_standard(s: str, label: str) -> Vec<u8> fails { dante.ports.NetError } {
+    let bytes: [u8] = s
+    try {
+        std.enc.base64_decode_vec(bytes, .Standard)?
+    } catch {
+        std.Malformed { .. } => fail dante.ports.NetError {
+            status: 0u16,
+            message: "invalid base64 in $label",
+        }
+    }
+}
+
+priv fn decrypt_ra_token(
+    kp: RsaKeyPair,
+    encrypted_token_b64: str,
+) -> str needs { SecRsaSys, std.Unsafe } fails { dante.ports.NetError } {
+    let ct: Vec<u8> = decode_b64_standard(encrypted_token_b64, "encrypted_token")?
+    let plain: Vec<u8> = kp.decrypt_oaep_sha256(ct.view_of())?
+    defer std.crypto.Wipe.wipe_in_place(mut plain)
+    try {
+        std.text.from_utf8_slice(plain.view_of())?
+    } catch {
+        std.Malformed { .. } => fail dante.ports.NetError {
+            status: 0u16,
+            message: "decrypted Discord token is not valid UTF-8",
+        }
+    }
+}
+
+/// Runs a complete live Discord Remote Auth v2 QR login session until success, cancellation,
+/// timeout, or error, emitting `dante.model.GatewayEvent` updates and invoking `wake_cb` after
+/// every event.
+pub fn run_remote_auth_session(
+    cancel_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    events: std.sync.Sink<dante.model.GatewayEvent>,
+    wake_cb: () -> (),
+) needs {
+    SecRsaSys,
+    std.Unsafe,
+    http.Client,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+} {
+    if ra_is_cancelled(cancel_flag) {
+        let _ = ra_emit(events, wake_cb, dante.model.GatewayEvent.RemoteAuthUpdated(.Cancelled))
+        return
+    }
+    if !ra_emit(events, wake_cb, dante.model.GatewayEvent.RemoteAuthUpdated(.Connecting)) {
+        return
+    }
+
+    let kp_res: Result<RsaKeyPair, dante.ports.NetError> = try {
+        .Ok(RsaKeyPair.generate()?)
+    } catch {
+        err => .Err(err)
+    }
+    let kp: RsaKeyPair = match move kp_res {
+        .Ok(k) => move k
+        .Err(err) => {
+            let _ = ra_emit(
+                events,
+                wake_cb,
+                dante.model.GatewayEvent.RemoteAuthUpdated(.Failed { message: err.message }),
+            )
+            return
+        }
+    }
+    defer RsaKeyPair.close(move kp)
+
+    let spki_b64: str = match try { kp.spki_der_base64()? } {
+        .Ok(s) => s
+        .Err(err) => {
+            let _ = ra_emit(
+                events,
+                wake_cb,
+                dante.model.GatewayEvent.RemoteAuthUpdated(.Failed { message: err.message }),
+            )
+            return
+        }
+    }
+
+    let ws_res: Result<http.WsConn, http.WsConnError> = try {
+        .Ok(http.WsConn.connect(
+            REMOTE_AUTH_WS_URL,
+            [("Origin", REMOTE_AUTH_ORIGIN)],
+            .None,
+            http.WsDialConfig {},
+        )?)
+    } catch {
+        err => .Err(err)
+    }
+    let ws: http.WsConn = match move ws_res {
+        .Ok(conn) => move conn
+        .Err(err) => {
+            let _ = ra_emit(
+                events,
+                wake_cb,
+                dante.model.GatewayEvent.RemoteAuthUpdated(.Failed { message: "remote auth connect failed: $err" }),
+            )
+            return
+        }
+    }
+
+    let timeout_ms: u64 = RA_DEFAULT_TIMEOUT_MS
+    let session_deadline_ms: u64 = 0u64
+    let heartbeat_interval_ms: u64 = 0u64
+    let next_heartbeat_ms: u64 = 0u64
+    let graceful_close: bool = true
+
+    loop {
+        if ra_is_cancelled(cancel_flag) {
+            let _ = ra_emit(events, wake_cb, dante.model.GatewayEvent.RemoteAuthUpdated(.Cancelled))
+            break
+        }
+
+        let now_ms: u64 = ra_now_ms()
+        if session_deadline_ms > 0u64 && now_ms >= session_deadline_ms {
+            let _ = ra_emit(
+                events,
+                wake_cb,
+                dante.model.GatewayEvent.RemoteAuthUpdated(.Failed { message: "QR code expired" }),
+            )
+            break
+        }
+
+        if heartbeat_interval_ms > 0u64 && now_ms >= next_heartbeat_ms {
+            let hb_res: Result<(), http.WsConnError> = try {
+                ws.send_text(encode_ra_heartbeat(), ra_deadline_after_ms(RA_WRITE_TIMEOUT_MS))?
+                .Ok(())
+            } catch {
+                err => .Err(err)
+            }
+            if hb_res is .Err(err) {
+                graceful_close = false
+                let _ = ra_emit(
+                    events,
+                    wake_cb,
+                    dante.model.GatewayEvent.RemoteAuthUpdated(.Failed { message: "remote auth heartbeat failed: $err" }),
+                )
+                break
+            }
+            next_heartbeat_ms = std.u64.saturating_add(now_ms, heartbeat_interval_ms)
+        }
+
+        let poll_res: Result<Option<http.WsEvent>, http.WsConnError> = try {
+            .Ok(ws.next_event(ra_deadline_after_ms(RA_POLL_TIMEOUT_MS))?)
+        } catch {
+            err => .Err(err)
+        }
+
+        match move poll_res {
+            .Err(.Transport(.Timeout {})) => continue
+            .Err(err) => {
+                graceful_close = false
+                let _ = ra_emit(
+                    events,
+                    wake_cb,
+                    dante.model.GatewayEvent.RemoteAuthUpdated(.Failed { message: "remote auth socket error: $err" }),
+                )
+                break
+            }
+            .Ok(.None) => {
+                graceful_close = false
+                let _ = ra_emit(
+                    events,
+                    wake_cb,
+                    dante.model.GatewayEvent.RemoteAuthUpdated(.Failed { message: "remote auth connection closed" }),
+                )
+                break
+            }
+            .Ok(.Some(.Closed(closed))) => {
+                graceful_close = false
+                let reason: str = match move closed {
+                    .Clean(.Status { code, reason }) => "remote auth closed ($code): $reason"
+                    .Clean(.NoStatus) => "remote auth closed without status"
+                    .Abnormal => "remote auth closed abnormally"
+                }
+                let _ = ra_emit(
+                    events,
+                    wake_cb,
+                    dante.model.GatewayEvent.RemoteAuthUpdated(.Failed { message: reason }),
+                )
+                break
+            }
+            .Ok(.Some(.Ping(_))) | .Ok(.Some(.Pong(_))) | .Ok(.Some(.Opened { .. })) | .Ok(.Some(.Message(.Binary(_)))) => continue
+            .Ok(.Some(.Message(.Text(txt)))) => {
+                let msg_res: Result<RemoteAuthMsg, dante.ports.NetError> = try {
+                    .Ok(parse_ra_message(txt)?)
+                } catch {
+                    err => .Err(err)
+                }
+                let msg: RemoteAuthMsg = match move msg_res {
+                    .Ok(m) => move m
+                    .Err(err) => {
+                        let _ = ra_emit(
+                            events,
+                            wake_cb,
+                            dante.model.GatewayEvent.RemoteAuthUpdated(.Failed { message: err.message }),
+                        )
+                        break
+                    }
+                }
+                match move msg {
+                    .Hello { timeout_ms: t_ms, heartbeat_interval } => {
+                        let cur_ms: u64 = ra_now_ms()
+                        timeout_ms = if t_ms > 0u64 { t_ms } else { RA_DEFAULT_TIMEOUT_MS }
+                        session_deadline_ms = std.u64.saturating_add(cur_ms, timeout_ms)
+                        heartbeat_interval_ms = heartbeat_interval
+                        next_heartbeat_ms = std.u64.saturating_add(cur_ms, heartbeat_interval)
+
+                        let send_res: Result<(), http.WsConnError> = try {
+                            ws.send_text(encode_ra_init(spki_b64), ra_deadline_after_ms(RA_WRITE_TIMEOUT_MS))?
+                            .Ok(())
+                        } catch {
+                            err => .Err(err)
+                        }
+                        if send_res is .Err(err) {
+                            graceful_close = false
+                            let _ = ra_emit(
+                                events,
+                                wake_cb,
+                                dante.model.GatewayEvent.RemoteAuthUpdated(.Failed { message: "failed to send init: $err" }),
+                            )
+                            break
+                        }
+                    }
+                    .NonceProof { encrypted_nonce } => {
+                        let proof_res: Result<str, dante.ports.NetError> = try {
+                            let ct: Vec<u8> = decode_b64_standard(encrypted_nonce, "encrypted_nonce")?
+                            let plain: Vec<u8> = kp.decrypt_oaep_sha256(ct.view_of())?
+                            .Ok(compute_nonce_proof(plain.view_of()))
+                        } catch {
+                            err => .Err(err)
+                        }
+                        match move proof_res {
+                            .Ok(proof) => {
+                                let send_res: Result<(), http.WsConnError> = try {
+                                    ws.send_text(encode_ra_nonce_proof(proof), ra_deadline_after_ms(RA_WRITE_TIMEOUT_MS))?
+                                    .Ok(())
+                                } catch {
+                                    err => .Err(err)
+                                }
+                                if send_res is .Err(err) {
+                                    graceful_close = false
+                                    let _ = ra_emit(
+                                        events,
+                                        wake_cb,
+                                        dante.model.GatewayEvent.RemoteAuthUpdated(.Failed { message: "failed to send nonce_proof: $err" }),
+                                    )
+                                    break
+                                }
+                            }
+                            .Err(err) => {
+                                let _ = ra_emit(
+                                    events,
+                                    wake_cb,
+                                    dante.model.GatewayEvent.RemoteAuthUpdated(.Failed { message: err.message }),
+                                )
+                                break
+                            }
+                        }
+                    }
+                    .PendingRemoteInit { fingerprint } => {
+                        let qr_url: str = "${REMOTE_AUTH_QR_PREFIX}${fingerprint}"
+                        let expires_at_ms: u64 = if session_deadline_ms > 0u64 {
+                            session_deadline_ms
+                        } else {
+                            std.u64.saturating_add(ra_now_ms(), timeout_ms)
+                        }
+                        if !ra_emit(
+                            events,
+                            wake_cb,
+                            dante.model.GatewayEvent.RemoteAuthUpdated(.QrReady {
+                                qr_url,
+                                fingerprint,
+                                expires_at_ms,
+                            }),
+                        ) {
+                            break
+                        }
+                    }
+                    .PendingTicket { encrypted_user_payload } => {
+                        let user_res: Result<(str, str, str), dante.ports.NetError> = try {
+                            let ct: Vec<u8> = decode_b64_standard(encrypted_user_payload, "encrypted_user_payload")?
+                            let plain: Vec<u8> = kp.decrypt_oaep_sha256(ct.view_of())?
+                            let raw_user: str = try {
+                                std.text.from_utf8_slice(plain.view_of())?
+                            } catch {
+                                std.Malformed { .. } => fail dante.ports.NetError {
+                                    status: 0u16,
+                                    message: "decrypted user payload is not valid UTF-8",
+                                }
+                            }
+                            .Ok(parse_remote_auth_user_payload(raw_user))
+                        } catch {
+                            err => .Err(err)
+                        }
+                        match move user_res {
+                            .Ok((user_id, username, avatar_hash)) => {
+                                if !ra_emit(
+                                    events,
+                                    wake_cb,
+                                    dante.model.GatewayEvent.RemoteAuthUpdated(.ScannedPendingConfirm {
+                                        user_id,
+                                        username,
+                                        avatar_hash,
+                                    }),
+                                ) {
+                                    break
+                                }
+                            }
+                            .Err(err) => {
+                                let _ = ra_emit(
+                                    events,
+                                    wake_cb,
+                                    dante.model.GatewayEvent.RemoteAuthUpdated(.Failed { message: err.message }),
+                                )
+                                break
+                            }
+                        }
+                    }
+                    .PendingLogin { ticket } => {
+                        if !ra_emit(events, wake_cb, dante.model.GatewayEvent.RemoteAuthUpdated(.ExchangingTicket)) {
+                            break
+                        }
+                        let tok_res: Result<str, dante.ports.NetError> = try {
+                            let enc_tok: str = exchange_remote_auth_ticket(ticket)?
+                            .Ok(decrypt_ra_token(kp, enc_tok)?)
+                        } catch {
+                            err => .Err(err)
+                        }
+                        match move tok_res {
+                            .Ok(token) => {
+                                let _ = ra_emit(events, wake_cb, dante.model.GatewayEvent.RemoteAuthSucceeded { token })
+                            }
+                            .Err(err) => {
+                                let _ = ra_emit(
+                                    events,
+                                    wake_cb,
+                                    dante.model.GatewayEvent.RemoteAuthUpdated(.Failed { message: err.message }),
+                                )
+                            }
+                        }
+                        break
+                    }
+                    .Finish { encrypted_token } => {
+                        let tok_res: Result<str, dante.ports.NetError> = try {
+                            .Ok(decrypt_ra_token(kp, encrypted_token)?)
+                        } catch {
+                            err => .Err(err)
+                        }
+                        match move tok_res {
+                            .Ok(token) => {
+                                let _ = ra_emit(events, wake_cb, dante.model.GatewayEvent.RemoteAuthSucceeded { token })
+                            }
+                            .Err(err) => {
+                                let _ = ra_emit(
+                                    events,
+                                    wake_cb,
+                                    dante.model.GatewayEvent.RemoteAuthUpdated(.Failed { message: err.message }),
+                                )
+                            }
+                        }
+                        break
+                    }
+                    .Cancel => {
+                        let _ = ra_emit(events, wake_cb, dante.model.GatewayEvent.RemoteAuthUpdated(.Cancelled))
+                        break
+                    }
+                    .HeartbeatAck | .Unknown => continue
+                }
+            }
+        }
+    }
+
+    if graceful_close {
+        ws.close(http.WsClose.normal(), RA_CLOSE_TIMEOUT_MS)
+    } else {
+        ws.abort()
+    }
+}

@@ -1,0 +1,391 @@
+namespace dante.audio
+
+/// Generate a stereo 48 kHz sine-wave test frame (`SAMPLES_PER_PACKET` samples).
+priv fn make_sine_frame(freq_hz: f32, amp: f32, start_frame: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(SAMPLES_PER_PACKET, 0.0f32)
+    let phase_step = audio.TAU_F32 * freq_hz / 48000.0f32
+    for f in 0u64..FRAMES_PER_PACKET {
+        let phase = (start_frame + f).to_f32() * phase_step
+        let s = std.f32.sin(phase) * amp
+        out[f * 2u64] = s
+        out[f * 2u64 + 1u64] = s * 0.9f32
+    }
+    out
+}
+
+test "opus_version is non-empty and 48kHz stereo encode/decode roundtrip + PLC work" {
+    provide { OpusSys } {
+        let ver = opus_version()
+        assert ver.len() > 0u64
+
+        let enc = OpusEncoder.new()?
+        defer OpusEncoder.close(move enc)
+        let dec = OpusDecoder.new()?
+        defer OpusDecoder.close(move dec)
+
+        // Verify variadic opus_encoder_ctl works cleanly on Apple Silicon arm64.
+        enc.set_bitrate(96000i32)?
+        enc.set_inband_fec(true)?
+        enc.set_packet_loss_perc(10i32)?
+        let bad_bitrate_rejected = try {
+            enc.set_bitrate(-500i32)?
+            false
+        } catch {
+            dante.ports.MediaError { .. } => true
+        }
+        assert bad_bitrate_rejected
+
+        // Warm up and roundtrip 3 frames of a 440 Hz stereo sine wave.
+        let last_decoded: Vec<f32> = []
+        for idx in 0u64..3u64 {
+            let pcm = make_sine_frame(440.0f32, 0.5f32, idx * FRAMES_PER_PACKET)
+            let pkt = enc.encode(pcm.view_of())?
+            assert pkt.len() > 0u64
+            let decoded = dec.decode(pkt.view_of())?
+            assert decoded.len() == SAMPLES_PER_PACKET
+            last_decoded = move decoded
+        }
+
+        // Decoded signal should have non-trivial energy and finite samples.
+        let m = audio.measure_chunk(last_decoded.view_of())
+        assert m.rms > 0.05f32
+        assert std.f32.is_finite(m.peak)
+
+        // Packet Loss Concealment (PLC) produces a full 960-frame stereo buffer.
+        let plc = dec.decode_plc()?
+        assert plc.len() == SAMPLES_PER_PACKET
+        let plc_m = audio.measure_chunk(plc.view_of())
+        assert std.f32.is_finite(plc_m.rms)
+
+        // Silence packet constant verification.
+        assert OPUS_SILENCE_PACKET[0] == 0xF8u8
+        assert OPUS_SILENCE_PACKET[1] == 0xFFu8
+        assert OPUS_SILENCE_PACKET[2] == 0xFEu8
+        assert SILENCE_TAIL_FRAMES == 5u32
+    }
+}
+
+test "NativePcmRing push, pop, wraparound, overrun, and underrun accounting" {
+    provide { std.Unsafe } {
+        provide { RingSys } {
+            // Minimum power-of-two capacity is 16 samples.
+            let ring = NativePcmRing.new(12u64)?
+            defer NativePcmRing.close(move ring)
+            assert ring.capacity() == 16u64
+            assert ring.available_read() == 0u64
+            assert ring.available_write() == 16u64
+
+            // Push 10 samples and pop 6 to move indices into the middle.
+            let a: Vec<f32> = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
+            let w1 = ring.push(a.view_of())
+            assert w1 == 10u64
+            assert ring.available_read() == 10u64
+            assert ring.overrun_count() == 0u64
+
+            let out6: Vec<f32> = Vec.filled(6u64, -1.0f32)
+            let r1 = ring.pop(mut out6)
+            assert r1 == 6u64
+            assert out6[0] == 1.0f32 && out6[5] == 6.0f32
+            assert ring.available_read() == 4u64
+            assert ring.underrun_count() == 0u64
+
+            // Push 12 samples across the ring wraparound boundary (4 + 12 == 16 full).
+            let b: Vec<f32> = [11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0]
+            let w2 = ring.push(b.view_of())
+            assert w2 == 12u64
+            assert ring.available_read() == 16u64
+            assert ring.available_write() == 0u64
+            assert ring.overrun_count() == 0u64
+
+            // Pushing while full triggers overrun accounting.
+            let extra: Vec<f32> = [99.0, 100.0]
+            let w3 = ring.push(extra.view_of())
+            assert w3 == 0u64
+            assert ring.overrun_count() == 1u64
+
+            // Pop all 16 samples across wraparound and verify exact FIFO order.
+            let out16: Vec<f32> = Vec.filled(16u64, 0.0f32)
+            let r2 = ring.pop(mut out16)
+            assert r2 == 16u64
+            assert out16[0] == 7.0f32
+            assert out16[3] == 10.0f32
+            assert out16[4] == 11.0f32
+            assert out16[15] == 22.0f32
+            assert ring.available_read() == 0u64
+
+            // Popping from empty triggers underrun and zero-fills output buffer.
+            let out4: Vec<f32> = [5.0, 5.0, 5.0, 5.0]
+            let r3 = ring.pop(mut out4)
+            assert r3 == 0u64
+            assert ring.underrun_count() == 1u64
+            assert out4[0] == 0.0f32 && out4[3] == 0.0f32
+        }
+    }
+}
+
+test "AudioMixer per-user gain (0%, 100%, 200%), local mute, and soft limiter" {
+    let bank = ChimeBank.new()
+    let mixer = AudioMixer.new()
+    mixer.upsert_participant("alice", 1001u32)
+    mixer.upsert_participant("bob", 1002u32)
+
+    let sig_a: Vec<f32> = Vec.filled(SAMPLES_PER_PACKET, 0.2f32)
+    let sig_b: Vec<f32> = Vec.filled(SAMPLES_PER_PACKET, 0.3f32)
+
+    // 100% gain on Alice alone -> exact 0.2 (below 0.75 knee).
+    mixer.set_participant_audio("alice", 1.0f32, false)
+    mixer.push_participant_pcm(1001u32, sig_a.view_of())
+    let mix1 = mixer.mix_frame(bank, FRAMES_PER_PACKET)
+    assert std.f32.abs(mix1[0] - 0.2f32) < 1.0e-5f32
+
+    // 200% gain on Alice -> exact 0.4.
+    mixer.set_participant_audio("alice", 2.0f32, false)
+    mixer.push_participant_pcm(1001u32, sig_a.view_of())
+    let mix2 = mixer.mix_frame(bank, FRAMES_PER_PACKET)
+    assert std.f32.abs(mix2[0] - 0.4f32) < 1.0e-5f32
+
+    // 0% gain on Alice -> silence.
+    mixer.set_participant_audio("alice", 0.0f32, false)
+    mixer.push_participant_pcm(1001u32, sig_a.view_of())
+    let mix0 = mixer.mix_frame(bank, FRAMES_PER_PACKET)
+    assert mix0[0] == 0.0f32
+
+    // Local mute suppresses Alice while Bob still comes through.
+    mixer.set_participant_audio("alice", 1.0f32, true)
+    mixer.set_participant_audio("bob", 1.0f32, false)
+    mixer.push_participant_pcm(1001u32, sig_a.view_of())
+    mixer.push_participant_pcm(1002u32, sig_b.view_of())
+    let mix_mute = mixer.mix_frame(bank, FRAMES_PER_PACKET)
+    assert std.f32.abs(mix_mute[0] - 0.3f32) < 1.0e-5f32
+
+    // Soft-clipping cubic limiter bounds simultaneous loud speakers inside [-1.0, 1.0].
+    let loud: Vec<f32> = Vec.filled(SAMPLES_PER_PACKET, 0.9f32)
+    mixer.set_participant_audio("alice", 2.0f32, false)
+    mixer.set_participant_audio("bob", 2.0f32, false)
+    mixer.push_participant_pcm(1001u32, loud.view_of())
+    mixer.push_participant_pcm(1002u32, loud.view_of())
+    let mix_loud = mixer.mix_frame(bank, FRAMES_PER_PACKET)
+    assert mix_loud[0] <= 1.0f32 && mix_loud[0] > 0.95f32
+    assert soft_limit_sample(-3.0f32) == -1.0f32
+    assert soft_limit_sample(1.1f32) < 1.0f32 && soft_limit_sample(1.1f32) > 0.9f32
+}
+
+test "MicProcessor VU level, VAD threshold, and 12-frame hangover" {
+    let mic = MicProcessor.new()
+    assert mic.hangover_frames == 12u32
+
+    let silence: Vec<f32> = Vec.filled(SAMPLES_PER_PACKET, 0.0f32)
+    let r_silent = mic.process(silence.view_of())
+    assert !r_silent.speaking
+    assert r_silent.level == 0.0f32
+    assert r_silent.level_db <= -60.0f32
+
+    // Loud speech frame triggers VAD and raises VU meter.
+    let speech = make_sine_frame(300.0f32, 0.35f32, 0u64)
+    let r_loud = mic.process(speech.view_of())
+    assert r_loud.speaking
+    assert r_loud.level > 0.5f32 && r_loud.level <= 1.0f32
+    assert r_loud.level_db > mic.threshold_db
+
+    // Next 12 silent frames remain speaking due to hangover.
+    for _ in 0u32..12u32 {
+        let r_hold = mic.process(silence.view_of())
+        assert r_hold.speaking
+    }
+
+    // 13th silent frame releases speaking state.
+    let r_end = mic.process(silence.view_of())
+    assert !r_end.speaking
+}
+
+test "ChimeBank holds non-empty stereo buffers for all 7 ChimeKinds and ChimePlayer mixes" {
+    let bank = ChimeBank.new()
+    let kinds: Vec<dante.model.ChimeKind> = [
+        .Join,
+        .Leave,
+        .Mute,
+        .Unmute,
+        .Deafen,
+        .Undeafen,
+        .Ring,
+    ]
+    for k in kinds {
+        let s = bank.samples_for(k)
+        assert s.len() > 0u64
+        assert s.len() % 2u64 == 0u64
+        let m = audio.measure_chunk(s)
+        assert m.peak > 0.05f32
+        assert std.f32.is_finite(m.rms)
+    }
+
+    // Verify ChimePlayer advances smoothly across frames and finishes cleanly.
+    let player = ChimePlayer.new()
+    player.trigger(.Mute)
+    assert player.is_playing()
+    let total_energy: f32 = 0.0f32
+    let steps: u32 = 0u32
+    while player.is_playing() && steps < 100u32 {
+        let frame: Vec<f32> = Vec.filled(SAMPLES_PER_PACKET, 0.0f32)
+        player.mix_into(bank, mut frame)
+        total_energy = total_energy + audio.measure_chunk(frame.view_of()).peak
+        steps += 1u32
+    }
+    assert !player.is_playing()
+    assert total_energy > 0.1f32
+}
+
+test "enumerate_audio_devices smoke test on macOS via CoreAudio and AudioControlLive" {
+    provide { CoreAudioSys, CoreFoundationSys, AudioControlLive } {
+        let (inputs, outputs) = enumerate_audio_devices()
+        for d in inputs {
+            assert d.is_input
+            assert d.name.len() > 0u64
+        }
+        for d in outputs {
+            assert !d.is_input
+            assert d.name.len() > 0u64
+        }
+        let (l_in, l_out) = dante.ports.AudioControl.list_devices()?
+        assert l_in.len() == inputs.len()
+        assert l_out.len() == outputs.len()
+        dante.ports.AudioControl.play_chime(.Join)?
+    }
+}
+
+test "VoiceAudioUnit opens/closes cleanly and realtime render callback drains NativePcmRing" {
+    provide { std.Unsafe } {
+        provide { RingSys, AudioUnitSys } {
+            // Verify VoiceAudioUnit opens (live VoiceProcessingIO or graceful headless fallback)
+            // and handles AEC bypass toggle + clean teardown without leaking or crashing.
+            let unit = VoiceAudioUnit.open(8192u64, 0u32, 0u32)?
+            let _ = unit.set_aec_bypass(true)
+            let _ = unit.set_aec_bypass(false)
+            assert !unit.running
+            assert unit.input_ring.capacity() == 8192u64
+            assert unit.output_ring.capacity() == 8192u64
+            VoiceAudioUnit.close(move unit)
+
+            // Verify @c_fn("dante_audio_render_cb") pops samples lock-free and zero-fills underrun.
+            let ring = NativePcmRing.new(64u64)?
+            defer NativePcmRing.close(move ring)
+            let src: Vec<f32> = [0.25, -0.25, 0.5, -0.5]
+            assert ring.push(src.view_of()) == 4u64
+
+            let ctx_mem = RingSys.calloc(std.ffi.CSize.from_u64(1u64), std.ffi.CSize.from_u64(64u64))
+            let abl_mem = RingSys.calloc(std.ffi.CSize.from_u64(1u64), std.ffi.CSize.from_u64(32u64))
+            let pcm_mem = RingSys.calloc(std.ffi.CSize.from_u64(8u64), std.ffi.CSize.from_u64(4u64))
+            let .Some(ctx_u8) = ctx_mem else { assert false; return }
+            defer RingSys.free(ctx_u8)
+            let .Some(abl_u8) = abl_mem else { assert false; return }
+            defer RingSys.free(abl_u8)
+            let .Some(pcm_u8) = pcm_mem else { assert false; return }
+            defer RingSys.free(pcm_u8)
+
+            // Pre-fill pcm_mem with non-zero sentinel to verify underrun zero-fill.
+            let pcm_f32 = std.ffi.MutPtr.from_raw<f32>(pcm_u8.raw())
+            for i in 0u64..8u64 {
+                pcm_f32.write_at(i, 9.0f32)
+            }
+
+            let ctx = VoiceIoContext {
+                unit_raw: 0u64
+                input_ring_raw: 0u64
+                output_ring_raw: ring.raw_addr()
+                input_channels: 2u32
+                output_channels: 2u32
+                scratch_addr: 0u64
+                scratch_bytes: 0u32
+                _pad: 0u32
+            }
+            std.ffi.MutPtr.from_raw<VoiceIoContext>(ctx_u8.raw()).write(ctx)
+
+            let abl = AudioBufferList1 {
+                num_buffers: 1u32
+                buf0: AudioBufferRaw {
+                    num_channels: 2u32
+                    data_byte_size: 32u32
+                    data: pcm_u8.raw()
+                }
+            }
+            std.ffi.MutPtr.from_raw<AudioBufferList1>(abl_u8.raw()).write(abl)
+
+            // Request 4 stereo frames (8 samples): 4 from ring + 4 zero-filled underrun.
+            let flags_mem = RingSys.calloc(std.ffi.CSize.from_u64(1u64), std.ffi.CSize.from_u64(4u64))
+            let .Some(flags_u8) = flags_mem else { assert false; return }
+            defer RingSys.free(flags_u8)
+            let rc = dante_audio_render_cb(
+                .Some(ctx_u8),
+                std.ffi.MutPtr.from_raw<u32>(flags_u8.raw()),
+                std.ffi.Ptr.from_raw<u8>(flags_u8.raw()),
+                0u32,
+                4u32,
+                .Some(abl_u8),
+            )
+            assert rc == 0i32
+            assert pcm_f32.read_at(0u64) == 0.25f32
+            assert pcm_f32.read_at(1u64) == -0.25f32
+            assert pcm_f32.read_at(2u64) == 0.5f32
+            assert pcm_f32.read_at(3u64) == -0.5f32
+            assert pcm_f32.read_at(4u64) == 0.0f32
+            assert pcm_f32.read_at(7u64) == 0.0f32
+            assert ring.underrun_count() == 1u64
+
+            // Verify @c_symbol addresses resolve to non-null C function pointers.
+            assert !AudioUnitSys.input_cb_sym().is_null()
+            assert !AudioUnitSys.render_cb_sym().is_null()
+        }
+    }
+}
+
+test "every call sound starts softly, ends in silence and stays short" {
+    let bank = ChimeBank.new()
+    for kind in [dante.model.ChimeKind.Join, .Leave, .Mute, .Unmute, .Deafen, .Undeafen, .Ring] {
+        let s = bank.samples_for(kind)
+        let longest: u64 = if kind is .Ring { 96_000u64 } else { 52_000u64 }
+        assert s.len() > 9_600u64 && s.len() < longest
+        assert s[0].abs() < 0.01 && s[s.len() - 1].abs() < 0.01
+        // The recordings are mono: both ears get the same thing.
+        for i in 0u64..s.len() / 2u64 { assert s[i * 2u64] == s[i * 2u64 + 1u64] }
+        let peak = audio.measure_chunk(s).peak
+        assert peak > 0.1 && peak < 0.5
+    }
+}
+
+test "deafening silences people but not Dante's own sounds" {
+    let bank = ChimeBank.new()
+    let mixer = AudioMixer.new()
+    mixer.upsert_participant("alice", 1001u32)
+    mixer.deafened = true
+    let voice: Vec<f32> = Vec.filled(SAMPLES_PER_PACKET, 0.3f32)
+    mixer.push_participant_pcm(1001u32, voice)
+    assert audio.measure_chunk(mixer.mix_frame(bank, FRAMES_PER_PACKET)).peak == 0.0
+    mixer.trigger_chime(.Deafen)
+    mixer.push_participant_pcm(1001u32, voice)
+    let peak = audio.measure_chunk(mixer.mix_frame(bank, FRAMES_PER_PACKET)).peak
+    assert peak > 0.05 && peak < 0.3
+}
+
+priv fn play_packets(mut p: ChimePlayer, bank: ChimeBank, count: u32, mut into: Vec<f32>) {
+    for _ in 0u32..count {
+        let frame: Vec<f32> = Vec.filled(SAMPLES_PER_PACKET, 0.0f32)
+        p.mix_into(bank, mut frame)
+        for x in frame { into.push(x) }
+    }
+}
+
+test "a sound that interrupts another does not click" {
+    let bank = ChimeBank.new()
+    let player = ChimePlayer.new()
+    // Interrupt after four packets, while the first sound is well under way.
+    let out: Vec<f32> = []
+    player.trigger(.Mute)
+    play_packets(mut player, bank, 4u32, mut out)
+    player.trigger(.Join)
+    play_packets(mut player, bank, 2u32, mut out)
+    let cut = SAMPLES_PER_PACKET * 4u64
+    assert out[cut - 2].abs() > 0.02
+    // The seam is no rougher than the sounds themselves.
+    let smooth: f32 = 0.0
+    for i in 2u64..cut { smooth = std.num.max<f32>(smooth, (out[i] - out[i - 2]).abs()) }
+    for i in cut..cut + 1_000u64 { assert (out[i] - out[i - 2]).abs() <= smooth * 1.2 }
+}

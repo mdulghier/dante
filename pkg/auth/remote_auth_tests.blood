@@ -1,0 +1,386 @@
+/// Unit and native macOS tests for ISO/IEC 18004 QR encoding, `Security.framework`
+/// RSA-2048 OAEP-SHA256, and Discord Remote Auth Gateway v2 (`namespace dante.auth_tests`).
+namespace dante.auth_tests
+
+priv fn assert_finder_at(qr: dante.auth.QrMatrix, ox: u32, oy: u32) {
+    let dy: u32 = 0u32
+    while dy < 7u32 {
+        let dx: u32 = 0u32
+        while dx < 7u32 {
+            let expected: bool = dx == 0u32
+                || dx == 6u32
+                || dy == 0u32
+                || dy == 6u32
+                || (dx >= 2u32 && dx <= 4u32 && dy >= 2u32 && dy <= 4u32)
+            assert qr.get(ox + dx, oy + dy) == expected
+            dx = dx + 1u32
+        }
+        dy = dy + 1u32
+    }
+}
+
+test "encode_qr Version 1 short string produces valid 21x21 symbol" {
+    let qr: dante.auth.QrMatrix = dante.auth.encode_qr("HELLO WORLD")?
+    assert qr.size == 21u32
+    assert qr.modules.len() == 441u64
+
+    // Finder patterns at top-left, top-right, bottom-left
+    assert_finder_at(qr, 0u32, 0u32)
+    assert_finder_at(qr, 14u32, 0u32)
+    assert_finder_at(qr, 0u32, 14u32)
+
+    // White separator around top-left finder
+    assert !qr.get(7u32, 0u32)
+    assert !qr.get(7u32, 7u32)
+    assert !qr.get(0u32, 7u32)
+
+    // Timing patterns on row 6 and col 6
+    let t: u32 = 8u32
+    while t < 13u32 {
+        let expect_dark: bool = (t % 2u32) == 0u32
+        assert qr.get(t, 6u32) == expect_dark
+        assert qr.get(6u32, t) == expect_dark
+        t = t + 1u32
+    }
+
+    // Dark module at (x = 8, y = 4*1 + 9 = 13)
+    assert qr.get(8u32, 13u32)
+}
+
+test "encode_qr Version 5 Discord Remote Auth URL produces 37x37 symbol and crisp BGRA render" {
+    // 67-byte Discord Remote Auth QR URL ("https://discord.com/ra/" + 44-char fingerprint)
+    let url: str = "https://discord.com/ra/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcdef"
+    assert url.len() == 67u64
+
+    let qr: dante.auth.QrMatrix = dante.auth.encode_qr(url)?
+    assert qr.size == 37u32
+    assert qr.modules.len() == 1369u64
+
+    // All three 7x7 finder patterns
+    assert_finder_at(qr, 0u32, 0u32)
+    assert_finder_at(qr, 30u32, 0u32)
+    assert_finder_at(qr, 0u32, 30u32)
+
+    // Alignment pattern for V5 centered at (30, 30)
+    assert qr.get(30u32, 30u32)
+    assert !qr.get(29u32, 30u32)
+    assert qr.get(28u32, 28u32)
+    assert qr.get(32u32, 32u32)
+
+    // Timing patterns along row 6 and col 6
+    let t: u32 = 8u32
+    while t < 29u32 {
+        let expect_dark: bool = (t % 2u32) == 0u32
+        assert qr.get(t, 6u32) == expect_dark
+        assert qr.get(6u32, t) == expect_dark
+        t = t + 1u32
+    }
+
+    // Dark module at (x = 8, y = 4*5 + 9 = 29)
+    assert qr.get(8u32, 29u32)
+
+    // Render to 256x256 BGRA with 4-module quiet zone
+    let bgra: Vec<u8> = dante.auth.render_qr_bgra(qr, 256u32, 256u32, 4u32)
+    assert bgra.len() == 256u64 * 256u64 * 4u64
+
+    // Top-left corner pixel (0, 0) must be crisp white quiet zone (0xFF, 0xFF, 0xFF, 0xFF)
+    assert bgra[0] == 0xFFu8
+    assert bgra[1] == 0xFFu8
+    assert bgra[2] == 0xFFu8
+    assert bgra[3] == 0xFFu8
+
+    // Confirm dark modules (0x11, 0x11, 0x11, 0xFF) are present
+    let dark_px: u64 = 0u64
+    let p: u64 = 0u64
+    while p < bgra.len() {
+        if bgra[p] == 0x11u8 && bgra[p + 1u64] == 0x11u8 && bgra[p + 2u64] == 0x11u8 && bgra[p + 3u64] == 0xFFu8 {
+            dark_px = dark_px + 1u64
+        }
+        p = p + 4u64
+    }
+    assert dark_px > 1000u64
+
+    // Reject payloads exceeding Version 6-M capacity (106 bytes)
+    let too_long: str = "01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456"
+    assert too_long.len() == 107u64
+    assert (try dante.auth.encode_qr(too_long)) is .Err(_)
+}
+
+priv fn test_gf_mul(a_in: u8, b_in: u8) -> u8 {
+    let a: u32 = a_in.to_u32()
+    let b: u32 = b_in.to_u32()
+    let p: u32 = 0u32
+    let i: u32 = 0u32
+    while i < 8u32 {
+        if (b & 1u32) != 0u32 { p = p ^ a }
+        let hi: bool = (a & 0x80u32) != 0u32
+        a = (a << 1u32) & 0xFFu32
+        if hi { a = a ^ 0x1Du32 }
+        b = b >> 1u32
+        i = i + 1u32
+    }
+    p.to_u8()
+}
+
+priv fn test_mask_bit(mask_id: u32, x: u32, y: u32) -> bool {
+    match mask_id {
+        0u32 => ((y + x) % 2u32) == 0u32
+        1u32 => (y % 2u32) == 0u32
+        2u32 => (x % 3u32) == 0u32
+        3u32 => ((y + x) % 3u32) == 0u32
+        4u32 => (((y / 2u32) + (x / 3u32)) % 2u32) == 0u32
+        5u32 => (((y * x) % 2u32) + ((y * x) % 3u32)) == 0u32
+        6u32 => ((((y * x) % 2u32) + ((y * x) % 3u32)) % 2u32) == 0u32
+        _ => ((((y + x) % 2u32) + ((y * x) % 3u32)) % 2u32) == 0u32
+    }
+}
+
+test "encode_qr V5 format bits, multi-block interleaving, RS syndromes, and Byte-mode roundtrip" {
+    let url: str = "https://discord.com/ra/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcdef"
+    let qr: dante.auth.QrMatrix = dante.auth.encode_qr(url)?
+    let size: u32 = qr.size
+    assert size == 37u32
+
+    // Read Copy 1 format info (bits 14..0)
+    let fmt1: u32 = 0u32
+    let fi: u32 = 0u32
+    while fi < 6u32 {
+        fmt1 = (fmt1 << 1u32) | (if qr.get(fi, 8u32) { 1u32 } else { 0u32 })
+        fi = fi + 1u32
+    }
+    fmt1 = (fmt1 << 1u32) | (if qr.get(7u32, 8u32) { 1u32 } else { 0u32 })
+    fmt1 = (fmt1 << 1u32) | (if qr.get(8u32, 8u32) { 1u32 } else { 0u32 })
+    fmt1 = (fmt1 << 1u32) | (if qr.get(8u32, 7u32) { 1u32 } else { 0u32 })
+    let fy: i32 = 5i32
+    while fy >= 0i32 {
+        fmt1 = (fmt1 << 1u32) | (if qr.get(8u32, fy.to_u32()) { 1u32 } else { 0u32 })
+        fy = fy - 1i32
+    }
+
+    // Read Copy 2 format info (bits 14..0) and assert identical to Copy 1
+    let fmt2: u32 = 0u32
+    let bi: u32 = 0u32
+    while bi < 7u32 {
+        fmt2 = (fmt2 << 1u32) | (if qr.get(8u32, size - 1u32 - bi) { 1u32 } else { 0u32 })
+        bi = bi + 1u32
+    }
+    let ti: u32 = 0u32
+    while ti < 8u32 {
+        fmt2 = (fmt2 << 1u32) | (if qr.get(size - 8u32 + ti, 8u32) { 1u32 } else { 0u32 })
+        ti = ti + 1u32
+    }
+    assert fmt1 == fmt2
+
+    // Unmask format word, verify EC Level M (00) and BCH(15, 5) remainder == 0
+    let unmasked_fmt: u32 = fmt1 ^ 0x5412u32
+    let ec_bits: u32 = (unmasked_fmt >> 13u32) & 3u32
+    let mask_id: u32 = (unmasked_fmt >> 10u32) & 7u32
+    assert ec_bits == 0u32
+    let bch_rem: u32 = unmasked_fmt
+    let bpos: i32 = 14i32
+    while bpos >= 10i32 {
+        if ((bch_rem >> bpos.to_u32()) & 1u32) != 0u32 {
+            bch_rem = bch_rem ^ (0x537u32 << (bpos - 10i32).to_u32())
+        }
+        bpos = bpos - 1i32
+    }
+    assert bch_rem == 0u32
+
+    // Read unmasked zig-zag bitstream skipping function modules for V5 (size 37, align (30,30))
+    let raw_bits: Vec<bool> = []
+    let up: bool = true
+    let col: i32 = size.to_i32() - 1i32
+    while col > 0i32 {
+        if col == 6i32 { col = 5i32 }
+        let step: i32 = 0i32
+        while step < size.to_i32() {
+            let y: u32 = if up { (size.to_i32() - 1i32 - step).to_u32() } else { step.to_u32() }
+            let c_off: i32 = 0i32
+            while c_off < 2i32 {
+                let x: u32 = (col - c_off).to_u32()
+                let is_tl: bool = x <= 8u32 && y <= 8u32
+                let is_tr: bool = x >= size - 8u32 && y <= 8u32
+                let is_bl: bool = x <= 8u32 && y >= size - 8u32
+                let is_timing: bool = x == 6u32 || y == 6u32
+                let is_align: bool = x >= 28u32 && x <= 32u32 && y >= 28u32 && y <= 32u32
+                if !is_tl && !is_tr && !is_bl && !is_timing && !is_align {
+                    let v: bool = qr.get(x, y)
+                    let unmasked: bool = if test_mask_bit(mask_id, x, y) { !v } else { v }
+                    raw_bits.push(unmasked)
+                }
+                c_off = c_off + 1i32
+            }
+            step = step + 1i32
+        }
+        up = !up
+        col = col - 2i32
+    }
+    // V5-M has 134 codewords * 8 + 7 remainder bits = 1079 bits
+    assert raw_bits.len() == 1079u64
+
+    let cws: Vec<u8> = []
+    let ci: u64 = 0u64
+    while ci < 134u64 {
+        let bv: u32 = 0u32
+        let k: u64 = 0u64
+        while k < 8u64 {
+            bv = (bv << 1u32) | (if raw_bits[ci * 8u64 + k] { 1u32 } else { 0u32 })
+            k = k + 1u64
+        }
+        cws.push(bv.to_u8())
+        ci = ci + 1u64
+    }
+
+    // De-interleave V5-M's 2 blocks (each 43 data + 24 EC = 67 codewords) and verify all 24 RS syndromes == 0
+    let blk: u64 = 0u64
+    while blk < 2u64 {
+        let poly: Vec<u8> = []
+        let di: u64 = 0u64
+        while di < 43u64 {
+            poly.push(cws[di * 2u64 + blk])
+            di = di + 1u64
+        }
+        let ei: u64 = 0u64
+        while ei < 24u64 {
+            poly.push(cws[86u64 + ei * 2u64 + blk])
+            ei = ei + 1u64
+        }
+        // Evaluate poly(alpha^r) for r = 0..23 using Horner's method; every syndrome MUST be 0
+        let root: u8 = 1u8
+        let r: u64 = 0u64
+        while r < 24u64 {
+            let acc: u8 = 0u8
+            let pi: u64 = 0u64
+            while pi < poly.len() {
+                acc = test_gf_mul(acc, root) ^ poly[pi]
+                pi = pi + 1u64
+            }
+            assert acc == 0u8
+            root = test_gf_mul(root, 2u8)
+            r = r + 1u64
+        }
+        blk = blk + 1u64
+    }
+
+    // Reconstruct sequential data stream (Block 0 data || Block 1 data) and decode Byte mode payload
+    let data_bytes: Vec<u8> = []
+    let b0: u64 = 0u64
+    while b0 < 43u64 {
+        data_bytes.push(cws[b0 * 2u64])
+        b0 = b0 + 1u64
+    }
+    let b1: u64 = 0u64
+    while b1 < 43u64 {
+        data_bytes.push(cws[b1 * 2u64 + 1u64])
+        b1 = b1 + 1u64
+    }
+    // Mode nibble = 0x4 (Byte mode)
+    assert ((data_bytes[0] >> 4u8) & 0x0Fu8) == 4u8
+    // 8-bit length spans lower nibble of byte 0 and upper nibble of byte 1
+    let decoded_len: u64 = (((data_bytes[0] & 0x0Fu8) << 4u8) | ((data_bytes[1] >> 4u8) & 0x0Fu8)).to_u64()
+    assert decoded_len == url.len()
+    let decoded: Vec<u8> = []
+    let ui: u64 = 0u64
+    while ui < decoded_len {
+        let ch: u8 = ((data_bytes[1u64 + ui] & 0x0Fu8) << 4u8) | ((data_bytes[2u64 + ui] >> 4u8) & 0x0Fu8)
+        decoded.push(ch)
+        ui = ui + 1u64
+    }
+    let decoded_str: str = std.text.from_utf8_slice(decoded.view_of())?
+    assert decoded_str == url
+}
+
+test "encode_qr covers all Versions 1 through 6 exact dimensions" {
+    assert dante.auth.encode_qr("a")?.size == 21u32
+    assert dante.auth.encode_qr("01234567890123456789")?.size == 25u32
+    assert dante.auth.encode_qr("012345678901234567890123456789")?.size == 29u32
+    assert dante.auth.encode_qr("01234567890123456789012345678901234567890123456789")?.size == 33u32
+    assert dante.auth.encode_qr("https://discord.com/ra/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcdef")?.size == 37u32
+    assert dante.auth.encode_qr("012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789")?.size == 41u32
+}
+
+test "Security.framework RSA-2048 generates standard SPKI and roundtrips OAEP-SHA256" {
+    provide { dante.auth.SecRsaSys, std.Unsafe } {
+        let kp: dante.auth.RsaKeyPair = dante.auth.RsaKeyPair.generate()?
+        defer dante.auth.RsaKeyPair.close(move kp)
+
+        let spki_b64: str = kp.spki_der_base64()?
+        assert spki_b64.starts_with("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A")
+        assert spki_b64.len() == 392u64
+
+        let msg: [u8] = "dante-remote-auth-nonce-32-bytes"
+        let ct: Vec<u8> = kp.encrypt_oaep_sha256(msg)?
+        assert ct.len() == 256u64
+
+        let pt: Vec<u8> = kp.decrypt_oaep_sha256(ct.view_of())?
+        assert pt.len() == msg.len
+        let i: u64 = 0u64
+        while i < msg.len {
+            assert pt[i] == msg[i]
+            i = i + 1u64
+        }
+    }
+}
+
+test "Remote Auth v2 codec helpers compute nonce proof and parse user payload" {
+    // SHA-256("") = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+    // base64url no-pad = "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
+    let empty_bytes: [u8] = ""
+    let proof_empty: str = dante.auth.compute_nonce_proof(empty_bytes)
+    assert proof_empty == "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
+    assert !proof_empty.contains("=")
+    assert !proof_empty.contains("+")
+    assert !proof_empty.contains("/")
+
+    let (uid, uname, avatar): (str, str, str) = dante.auth.parse_remote_auth_user_payload(
+        "80351110224678912:0:8342729096ea3675442027381ff50dfe:dante_alighieri",
+    )
+    assert uid == "80351110224678912"
+    assert uname == "dante_alighieri"
+    assert avatar == "8342729096ea3675442027381ff50dfe"
+
+    assert dante.auth.encode_ra_init("PUBKEY") == r#"{"op":"init","encoded_public_key":"PUBKEY"}"#
+    assert dante.auth.encode_ra_nonce_proof("PROOF") == r#"{"op":"nonce_proof","proof":"PROOF"}"#
+    assert dante.auth.encode_ra_heartbeat() == r#"{"op":"heartbeat"}"#
+}
+
+test "parse_ra_message decodes all Discord Remote Auth v2 opcodes" {
+    assert dante.auth.parse_ra_message(r#"{"op":"hello","timeout_ms":120000,"heartbeat_interval":41250}"#)?
+        == dante.auth.RemoteAuthMsg.Hello { timeout_ms: 120000u64, heartbeat_interval: 41250u64 }
+
+    assert dante.auth.parse_ra_message(r#"{"op":"nonce_proof","encrypted_nonce":"AAAA"}"#)?
+        == dante.auth.RemoteAuthMsg.NonceProof { encrypted_nonce: "AAAA" }
+
+    assert dante.auth.parse_ra_message(r#"{"op":"pending_remote_init","fingerprint":"FP_123"}"#)?
+        == dante.auth.RemoteAuthMsg.PendingRemoteInit { fingerprint: "FP_123" }
+
+    assert dante.auth.parse_ra_message(r#"{"op":"pending_ticket","encrypted_user_payload":"BBBB"}"#)?
+        == dante.auth.RemoteAuthMsg.PendingTicket { encrypted_user_payload: "BBBB" }
+
+    assert dante.auth.parse_ra_message(r#"{"op":"pending_login","ticket":"TICKET_99"}"#)?
+        == dante.auth.RemoteAuthMsg.PendingLogin { ticket: "TICKET_99" }
+
+    assert dante.auth.parse_ra_message(r#"{"op":"finish","encrypted_token":"CCCC"}"#)?
+        == dante.auth.RemoteAuthMsg.Finish { encrypted_token: "CCCC" }
+
+    assert dante.auth.parse_ra_message(r#"{"op":"cancel"}"#)? == dante.auth.RemoteAuthMsg.Cancel
+    assert dante.auth.parse_ra_message(r#"{"op":"heartbeat_ack"}"#)? == dante.auth.RemoteAuthMsg.HeartbeatAck
+    assert dante.auth.parse_ra_message(r#"{"op":"something_else"}"#)? == dante.auth.RemoteAuthMsg.Unknown
+    assert (try dante.auth.parse_ra_message("not-json")) is .Err(_)
+}
+
+test "exchange_remote_auth_ticket posts ticket with Origin header and extracts encrypted_token" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/api/v9/users/@me/remote-auth/login",
+            200u16,
+            r#"{"encrypted_token":"ENC_TOK_XYZ"}"#,
+        )
+        let enc_tok: str = dante.auth.exchange_remote_auth_ticket("ticket-abc")?
+        assert enc_tok == "ENC_TOK_XYZ"
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].headers.get("Origin") == .Some(dante.auth.REMOTE_AUTH_ORIGIN)
+    }
+}

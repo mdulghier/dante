@@ -1,0 +1,849 @@
+namespace dante.video
+
+/// H.264 / AVC FourCC ('avc1').
+pub const CODEC_TYPE_H264: u32 = 0x61766331u32
+
+priv const CM_TIME_VALID_FLAG: u32 = 1u32
+priv const ENCODED_QUEUE_CAP: u64 = 32u64
+
+// Native EncodedFrameQueue layout:
+// Header (64 bytes):
+//   +0:  lock (u32 os_unfair_lock + 4 bytes pad)
+//   +8:  head (u64)
+//   +16: tail (u64)
+//   +24: count (u64)
+//   +32: capacity (u64 = 32)
+//   +40: closed (u64, atomic)
+//   +48: dropped_frames (u64)
+//   +56: encoded_frames (u64)
+// Entries (32 * 64 bytes = 2048 bytes, starting at +64):
+//   +0:  data_ptr (u64)
+//   +8:  data_len (u64)
+//   +16: sps_ptr (u64)
+//   +24: sps_len (u64)
+//   +32: pps_ptr (u64)
+//   +40: pps_len (u64)
+//   +48: pts_ms (i64)
+//   +56: is_keyframe (u64)
+priv const EQ_HEADER_BYTES: u64 = 64u64
+priv const EQ_ENTRY_BYTES: u64 = 64u64
+priv const EQ_TOTAL_BYTES: u64 = 64u64 + 32u64 * 64u64
+
+priv const EQ_OFF_LOCK: u64 = 0u64
+priv const EQ_OFF_HEAD: u64 = 8u64
+priv const EQ_OFF_TAIL: u64 = 16u64
+priv const EQ_OFF_COUNT: u64 = 24u64
+priv const EQ_OFF_CAP: u64 = 32u64
+priv const EQ_OFF_CLOSED: u64 = 40u64
+priv const EQ_OFF_DROPPED: u64 = 48u64
+priv const EQ_OFF_ENCODED: u64 = 56u64
+
+priv const EQ_ENT_DATA_PTR: u64 = 0u64
+priv const EQ_ENT_DATA_LEN: u64 = 8u64
+priv const EQ_ENT_SPS_PTR: u64 = 16u64
+priv const EQ_ENT_SPS_LEN: u64 = 24u64
+priv const EQ_ENT_PPS_PTR: u64 = 32u64
+priv const EQ_ENT_PPS_LEN: u64 = 40u64
+priv const EQ_ENT_PTS_MS: u64 = 48u64
+priv const EQ_ENT_KEYFRAME: u64 = 56u64
+
+// Native VtDecodeCtx layout (32 bytes):
+//   +0:  table_ptr (u64)
+//   +8:  slot (u64)
+//   +16: session_gen (u64)
+//   +24: decoded_frames (u64, atomic)
+priv const DEC_CTX_BYTES: u64 = 32u64
+priv const DEC_CTX_TABLE: u64 = 0u64
+priv const DEC_CTX_SLOT: u64 = 8u64
+priv const DEC_CTX_GEN: u64 = 16u64
+priv const DEC_CTX_COUNT: u64 = 24u64
+
+/// CoreMedia `CMTime` C-ABI layout (24 bytes).
+@repr(C)
+@derive(Copy)
+pub struct CmTime {
+    pub value: i64
+    pub timescale: i32
+    pub flags: u32
+    pub epoch: i64
+}
+
+pub fn cm_time_make(value: i64, timescale: i32) -> CmTime {
+    CmTime { value, timescale, flags: CM_TIME_VALID_FLAG, epoch: 0i64 }
+}
+
+pub fn cm_time_ms(ms: i64) -> CmTime {
+    cm_time_make(ms, 1000i32)
+}
+
+pub fn cm_time_invalid() -> CmTime {
+    CmTime { value: 0i64, timescale: 0i32, flags: 0u32, epoch: 0i64 }
+}
+
+/// CoreMedia + VideoToolbox FFI bindings.
+pub extern service VtSys {
+    fn vt_is_hw_decode_supported(codec_type: u32) -> u8 = "VTIsHardwareDecodeSupported"
+    fn vt_comp_create(
+        alloc: u64,
+        width: i32,
+        height: i32,
+        codec_type: u32,
+        enc_spec: u64,
+        src_attrs: u64,
+        data_alloc: u64,
+        cb: u64,
+        refcon: u64,
+        out_session: u64,
+    ) -> i32 = "VTCompressionSessionCreate"
+    fn vt_comp_prepare(session: u64) -> i32 = "VTCompressionSessionPrepareToEncodeFrames"
+    fn vt_comp_encode(
+        session: u64,
+        image_buffer: u64,
+        pts: CmTime,
+        duration: CmTime,
+        frame_props: u64,
+        source_refcon: u64,
+        out_info_flags: u64,
+    ) -> i32 = "VTCompressionSessionEncodeFrame"
+    fn vt_comp_complete(session: u64, until_pts: CmTime) -> i32 = "VTCompressionSessionCompleteFrames"
+    fn vt_comp_invalidate(session: u64) = "VTCompressionSessionInvalidate"
+    fn vt_session_set_prop(session: u64, key: u64, val: u64) -> i32 = "VTSessionSetProperty"
+
+    fn vt_decomp_create(
+        alloc: u64,
+        format_desc: u64,
+        decoder_spec: u64,
+        dst_attrs: u64,
+        callback_record_ptr: u64,
+        out_session: u64,
+    ) -> i32 = "VTDecompressionSessionCreate"
+    fn vt_decomp_decode(
+        session: u64,
+        sample_buf: u64,
+        decode_flags: u32,
+        source_refcon: u64,
+        out_info_flags: u64,
+    ) -> i32 = "VTDecompressionSessionDecodeFrame"
+    fn vt_decomp_wait(session: u64) -> i32 = "VTDecompressionSessionWaitForAsynchronousFrames"
+    fn vt_decomp_invalidate(session: u64) = "VTDecompressionSessionInvalidate"
+
+    fn cm_sample_get_image_buf(sbuf: u64) -> u64 = "CMSampleBufferGetImageBuffer"
+    fn cm_sample_get_format_desc(sbuf: u64) -> u64 = "CMSampleBufferGetFormatDescription"
+    fn cm_sample_get_data_buf(sbuf: u64) -> u64 = "CMSampleBufferGetDataBuffer"
+    fn cm_sample_get_attachments(sbuf: u64, create: u8) -> u64 = "CMSampleBufferGetSampleAttachmentsArray"
+    fn cm_block_get_len(bbuf: u64) -> u64 = "CMBlockBufferGetDataLength"
+    fn cm_block_copy_bytes(bbuf: u64, offset: u64, len: u64, dst: u64) -> i32 = "CMBlockBufferCopyDataBytes"
+    fn cm_fmt_create_h264(
+        alloc: u64,
+        ps_count: u64,
+        ps_ptrs: u64,
+        ps_sizes: u64,
+        nal_header_len: i32,
+        out_fmt: u64,
+    ) -> i32 = "CMVideoFormatDescriptionCreateFromH264ParameterSets"
+    fn cm_fmt_get_h264_ps(
+        fmt: u64,
+        idx: u64,
+        out_ptr: u64,
+        out_size: u64,
+        out_count: u64,
+        out_nal_len: u64,
+    ) -> i32 = "CMVideoFormatDescriptionGetH264ParameterSetAtIndex"
+    fn cm_block_create_mem(
+        struct_alloc: u64,
+        mem_block: u64,
+        block_len: u64,
+        block_alloc: u64,
+        custom_src: u64,
+        offset: u64,
+        data_len: u64,
+        flags: u32,
+        out_bbuf: u64,
+    ) -> i32 = "CMBlockBufferCreateWithMemoryBlock"
+    fn cm_sample_create_ready(
+        alloc: u64,
+        data_buf: u64,
+        fmt_desc: u64,
+        num_samples: i64,
+        num_timing: i64,
+        timing_ptr: u64,
+        num_sizes: i64,
+        sizes_ptr: u64,
+        out_sbuf: u64,
+    ) -> i32 = "CMSampleBufferCreateReady"
+
+    fn cf_array_get_count(arr: u64) -> i64 = "CFArrayGetCount"
+    fn cf_array_get_val(arr: u64, idx: i64) -> u64 = "CFArrayGetValueAtIndex"
+    fn cf_dict_contains_key(dict: u64, key: u64) -> u8 = "CFDictionaryContainsKey"
+    fn cf_dict_get_val(dict: u64, key: u64) -> u64 = "CFDictionaryGetValue"
+
+    @c_symbol("kVTCompressionPropertyKey_RealTime")
+    fn vt_key_realtime_sym() -> std.ffi.Ptr<u64>
+    @c_symbol("kVTCompressionPropertyKey_AllowFrameReordering")
+    fn vt_key_reordering_sym() -> std.ffi.Ptr<u64>
+    @c_symbol("kVTCompressionPropertyKey_MaxKeyFrameInterval")
+    fn vt_key_max_kf_sym() -> std.ffi.Ptr<u64>
+    @c_symbol("kVTCompressionPropertyKey_AverageBitRate")
+    fn vt_key_bitrate_sym() -> std.ffi.Ptr<u64>
+    @c_symbol("kVTCompressionPropertyKey_ProfileLevel")
+    fn vt_key_profile_sym() -> std.ffi.Ptr<u64>
+    @c_symbol("kVTProfileLevel_H264_Baseline_AutoLevel")
+    fn vt_profile_baseline_sym() -> std.ffi.Ptr<u64>
+    @c_symbol("kVTEncodeFrameOptionKey_ForceKeyFrame")
+    fn vt_opt_force_kf_sym() -> std.ffi.Ptr<u64>
+    @c_symbol("kCMSampleAttachmentKey_NotSync")
+    fn cm_key_not_sync_sym() -> std.ffi.Ptr<u64>
+
+    @c_symbol("dante_vt_encode_cb")
+    fn encode_cb_fn() -> std.ffi.CFn<fn(u64, u64, i32, u32, u64) -> ()>
+    @c_symbol("dante_vt_decode_cb")
+    fn decode_cb_fn() -> std.ffi.CFn<fn(u64, u64, i32, u32, u64, CmTime, CmTime) -> ()>
+}
+
+/// Returns `true` when Apple hardware-accelerated H.264 decoding is available.
+pub fn is_h264_hw_decode_supported() -> bool needs { VtSys } {
+    VtSys.vt_is_hw_decode_supported(CODEC_TYPE_H264) != 0u8
+}
+
+/// A compressed H.264 frame in AVCC (4-byte length-prefixed NALUs) format, together with
+/// SPS/PPS parameter sets extracted from the `CMVideoFormatDescription`.
+pub struct EncodedH264Frame {
+    pub avcc_data: Vec<u8>
+    pub sps: Vec<u8>
+    pub pps: Vec<u8>
+    pub pts_ms: i64
+    pub is_keyframe: bool
+}
+
+/// Thread-safe bounded native queue carrying encoded H.264 frames from VideoToolbox's
+/// callback thread to Blood callers.
+@derive(Copy, Eq, Show)
+pub struct EncodedFrameQueue {
+    pub raw: u64
+}
+
+priv fn eq_entry_addr(q_ptr: u64, idx: u64) -> u64 {
+    q_ptr + EQ_HEADER_BYTES + idx * EQ_ENTRY_BYTES
+}
+
+pub fn EncodedFrameQueue.create() -> EncodedFrameQueue needs { CvSys, std.Unsafe } {
+    let ptr = CvSys.calloc(1u64, EQ_TOTAL_BYTES)
+    if ptr != 0u64 {
+        mem_write_u64(ptr + EQ_OFF_CAP, ENCODED_QUEUE_CAP)
+        CvSys.atomic_store_8(ptr + EQ_OFF_CLOSED, 0u64, 3i32)
+    }
+    EncodedFrameQueue { raw: ptr }
+}
+
+pub fn EncodedFrameQueue.encoded_count(q: EncodedFrameQueue) -> u64 needs { CvSys } {
+    if q.raw == 0u64 { return 0u64 }
+    CvSys.atomic_load_8(q.raw + EQ_OFF_ENCODED, 2i32)
+}
+
+pub fn EncodedFrameQueue.dropped_count(q: EncodedFrameQueue) -> u64 needs { CvSys } {
+    if q.raw == 0u64 { return 0u64 }
+    CvSys.atomic_load_8(q.raw + EQ_OFF_DROPPED, 2i32)
+}
+
+pub fn EncodedFrameQueue.pop(q: EncodedFrameQueue) -> Option<EncodedH264Frame> needs { CvSys, std.Unsafe } {
+    if q.raw == 0u64 {
+        return .None
+    }
+    CvSys.lock_acquire(q.raw + EQ_OFF_LOCK)
+    let count = mem_read_u64(q.raw + EQ_OFF_COUNT)
+    if count == 0u64 {
+        CvSys.lock_release(q.raw + EQ_OFF_LOCK)
+        return .None
+    }
+    let head = mem_read_u64(q.raw + EQ_OFF_HEAD)
+    let cap = mem_read_u64(q.raw + EQ_OFF_CAP)
+    let ea = eq_entry_addr(q.raw, head)
+    let data_ptr = mem_read_u64(ea + EQ_ENT_DATA_PTR)
+    let data_len = mem_read_u64(ea + EQ_ENT_DATA_LEN)
+    let sps_ptr = mem_read_u64(ea + EQ_ENT_SPS_PTR)
+    let sps_len = mem_read_u64(ea + EQ_ENT_SPS_LEN)
+    let pps_ptr = mem_read_u64(ea + EQ_ENT_PPS_PTR)
+    let pps_len = mem_read_u64(ea + EQ_ENT_PPS_LEN)
+    let pts_ms = mem_read_i64(ea + EQ_ENT_PTS_MS)
+    let kf_flag = mem_read_u64(ea + EQ_ENT_KEYFRAME)
+
+    mem_write_u64(ea + EQ_ENT_DATA_PTR, 0u64)
+    mem_write_u64(ea + EQ_ENT_DATA_LEN, 0u64)
+    mem_write_u64(ea + EQ_ENT_SPS_PTR, 0u64)
+    mem_write_u64(ea + EQ_ENT_SPS_LEN, 0u64)
+    mem_write_u64(ea + EQ_ENT_PPS_PTR, 0u64)
+    mem_write_u64(ea + EQ_ENT_PPS_LEN, 0u64)
+    mem_write_u64(q.raw + EQ_OFF_HEAD, (head + 1u64) % cap)
+    mem_write_u64(q.raw + EQ_OFF_COUNT, count - 1u64)
+    CvSys.lock_release(q.raw + EQ_OFF_LOCK)
+
+    let avcc_data = copy_native_to_vec(data_ptr, data_len)
+    let sps = copy_native_to_vec(sps_ptr, sps_len)
+    let pps = copy_native_to_vec(pps_ptr, pps_len)
+    if data_ptr != 0u64 { CvSys.free(data_ptr) }
+    if sps_ptr != 0u64 { CvSys.free(sps_ptr) }
+    if pps_ptr != 0u64 { CvSys.free(pps_ptr) }
+
+    .Some(EncodedH264Frame {
+        avcc_data,
+        sps,
+        pps,
+        pts_ms,
+        is_keyframe: kf_flag != 0u64,
+    })
+}
+
+pub fn EncodedFrameQueue.destroy(q: EncodedFrameQueue) needs { CvSys, std.Unsafe } {
+    if q.raw == 0u64 {
+        return ()
+    }
+    CvSys.lock_acquire(q.raw + EQ_OFF_LOCK)
+    CvSys.atomic_store_8(q.raw + EQ_OFF_CLOSED, 1u64, 3i32)
+    CvSys.lock_release(q.raw + EQ_OFF_LOCK)
+
+    // Drain any remaining native allocations safely
+    let idx = 0u64
+    while idx < ENCODED_QUEUE_CAP {
+        let ea = eq_entry_addr(q.raw, idx)
+        let dp = mem_read_u64(ea + EQ_ENT_DATA_PTR)
+        let sp = mem_read_u64(ea + EQ_ENT_SPS_PTR)
+        let pp = mem_read_u64(ea + EQ_ENT_PPS_PTR)
+        if dp != 0u64 { CvSys.free(dp) }
+        if sp != 0u64 { CvSys.free(sp) }
+        if pp != 0u64 { CvSys.free(pp) }
+        idx = idx + 1u64
+    }
+    CvSys.free(q.raw)
+}
+
+/// VideoToolbox compression output callback (`VTCompressionOutputCallback`).
+/// Extracts AVCC NALUs and H.264 SPS/PPS into the native `EncodedFrameQueue`.
+@c_fn("dante_vt_encode_cb")
+pub fn dante_vt_encode_cb(
+    output_refcon: u64,
+    source_refcon: u64,
+    status: i32,
+    _info_flags: u32,
+    sample_buffer: u64,
+) {
+    if output_refcon == 0u64 || status != 0i32 || sample_buffer == 0u64 {
+        return ()
+    }
+    provide { CvSys, VtSys, std.Unsafe } {
+        if CvSys.atomic_load_8(output_refcon + EQ_OFF_CLOSED, 2i32) != 0u64 {
+            return ()
+        }
+        // Detect keyframe via absence (or false value) of kCMSampleAttachmentKey_NotSync
+        let is_kf = 1u64
+        let attachments = VtSys.cm_sample_get_attachments(sample_buffer, 0u8)
+        if attachments != 0u64 && VtSys.cf_array_get_count(attachments) > 0i64 {
+            let dict = VtSys.cf_array_get_val(attachments, 0i64)
+            if dict != 0u64 {
+                let not_sync_key = VtSys.cm_key_not_sync_sym().read()
+                if VtSys.cf_dict_contains_key(dict, not_sync_key) != 0u8 {
+                    let v = VtSys.cf_dict_get_val(dict, not_sync_key)
+                    if v == cf_bool_true() {
+                        is_kf = 0u64
+                    }
+                }
+            }
+        }
+
+        // Extract AVCC bitstream bytes from CMBlockBuffer
+        let block_buf = VtSys.cm_sample_get_data_buf(sample_buffer)
+        if block_buf == 0u64 {
+            return ()
+        }
+        let data_len = VtSys.cm_block_get_len(block_buf)
+        if data_len == 0u64 {
+            return ()
+        }
+        let data_ptr = CvSys.calloc(1u64, data_len)
+        if data_ptr == 0u64 {
+            return ()
+        }
+        let copy_rc = VtSys.cm_block_copy_bytes(block_buf, 0u64, data_len, data_ptr)
+        if copy_rc != 0i32 {
+            CvSys.free(data_ptr)
+            return ()
+        }
+
+        // Extract SPS (index 0) and PPS (index 1) from CMVideoFormatDescription
+        let sps_ptr = 0u64
+        let sps_len = 0u64
+        let pps_ptr = 0u64
+        let pps_len = 0u64
+        let fmt_desc = VtSys.cm_sample_get_format_desc(sample_buffer)
+        if fmt_desc != 0u64 {
+            let scratch = CvSys.calloc(4u64, 8u64)
+            if scratch != 0u64 {
+                let ptr_slot = scratch
+                let len_slot = scratch + 8u64
+                let rc0 = VtSys.cm_fmt_get_h264_ps(fmt_desc, 0u64, ptr_slot, len_slot, 0u64, 0u64)
+                if rc0 == 0i32 {
+                    let raw_sps = mem_read_u64(ptr_slot)
+                    let raw_sps_len = mem_read_u64(len_slot)
+                    if raw_sps != 0u64 && raw_sps_len > 0u64 {
+                        let copied = CvSys.calloc(1u64, raw_sps_len)
+                        if copied != 0u64 {
+                            let _ = CvSys.memcpy(copied, raw_sps, raw_sps_len)
+                            sps_ptr = copied
+                            sps_len = raw_sps_len
+                        }
+                    }
+                }
+                mem_write_u64(ptr_slot, 0u64)
+                mem_write_u64(len_slot, 0u64)
+                let rc1 = VtSys.cm_fmt_get_h264_ps(fmt_desc, 1u64, ptr_slot, len_slot, 0u64, 0u64)
+                if rc1 == 0i32 {
+                    let raw_pps = mem_read_u64(ptr_slot)
+                    let raw_pps_len = mem_read_u64(len_slot)
+                    if raw_pps != 0u64 && raw_pps_len > 0u64 {
+                        let copied = CvSys.calloc(1u64, raw_pps_len)
+                        if copied != 0u64 {
+                            let _ = CvSys.memcpy(copied, raw_pps, raw_pps_len)
+                            pps_ptr = copied
+                            pps_len = raw_pps_len
+                        }
+                    }
+                }
+                CvSys.free(scratch)
+            }
+        }
+
+        // Enqueue into native ring buffer
+        let evict_data = 0u64
+        let evict_sps = 0u64
+        let evict_pps = 0u64
+        let accepted = false
+
+        CvSys.lock_acquire(output_refcon + EQ_OFF_LOCK)
+        if CvSys.atomic_load_8(output_refcon + EQ_OFF_CLOSED, 2i32) == 0u64 {
+            let cap = mem_read_u64(output_refcon + EQ_OFF_CAP)
+            let count = mem_read_u64(output_refcon + EQ_OFF_COUNT)
+            let head = mem_read_u64(output_refcon + EQ_OFF_HEAD)
+            let tail = mem_read_u64(output_refcon + EQ_OFF_TAIL)
+            if count >= cap {
+                let old_ea = eq_entry_addr(output_refcon, head)
+                evict_data = mem_read_u64(old_ea + EQ_ENT_DATA_PTR)
+                evict_sps = mem_read_u64(old_ea + EQ_ENT_SPS_PTR)
+                evict_pps = mem_read_u64(old_ea + EQ_ENT_PPS_PTR)
+                mem_write_u64(output_refcon + EQ_OFF_HEAD, (head + 1u64) % cap)
+                count = count - 1u64
+                let prev_drop = CvSys.atomic_load_8(output_refcon + EQ_OFF_DROPPED, 0i32)
+                CvSys.atomic_store_8(output_refcon + EQ_OFF_DROPPED, prev_drop + 1u64, 3i32)
+            }
+            let ea = eq_entry_addr(output_refcon, tail)
+            mem_write_u64(ea + EQ_ENT_DATA_PTR, data_ptr)
+            mem_write_u64(ea + EQ_ENT_DATA_LEN, data_len)
+            mem_write_u64(ea + EQ_ENT_SPS_PTR, sps_ptr)
+            mem_write_u64(ea + EQ_ENT_SPS_LEN, sps_len)
+            mem_write_u64(ea + EQ_ENT_PPS_PTR, pps_ptr)
+            mem_write_u64(ea + EQ_ENT_PPS_LEN, pps_len)
+            mem_write_i64(ea + EQ_ENT_PTS_MS, source_refcon.to_i64())
+            mem_write_u64(ea + EQ_ENT_KEYFRAME, is_kf)
+            mem_write_u64(output_refcon + EQ_OFF_TAIL, (tail + 1u64) % cap)
+            mem_write_u64(output_refcon + EQ_OFF_COUNT, count + 1u64)
+            let prev_enc = CvSys.atomic_load_8(output_refcon + EQ_OFF_ENCODED, 0i32)
+            CvSys.atomic_store_8(output_refcon + EQ_OFF_ENCODED, prev_enc + 1u64, 3i32)
+            accepted = true
+        }
+        CvSys.lock_release(output_refcon + EQ_OFF_LOCK)
+
+        if !accepted {
+            CvSys.free(data_ptr)
+            if sps_ptr != 0u64 { CvSys.free(sps_ptr) }
+            if pps_ptr != 0u64 { CvSys.free(pps_ptr) }
+        }
+        if evict_data != 0u64 { CvSys.free(evict_data) }
+        if evict_sps != 0u64 { CvSys.free(evict_sps) }
+        if evict_pps != 0u64 { CvSys.free(evict_pps) }
+    }
+}
+
+/// VideoToolbox decompression output callback (`VTDecompressionOutputCallback`).
+/// Publishes decoded IOSurface `32BGRA` `CVPixelBuffer`s directly into the target `FrameMailbox` slot.
+@c_fn("dante_vt_decode_cb")
+pub fn dante_vt_decode_cb(
+    decompression_refcon: u64,
+    source_refcon: u64,
+    status: i32,
+    _info_flags: u32,
+    image_buffer: u64,
+    _pts: CmTime,
+    _duration: CmTime,
+) {
+    if decompression_refcon == 0u64 || status != 0i32 || image_buffer == 0u64 {
+        return ()
+    }
+    provide { CvSys, std.Unsafe } {
+        let table_ptr = mem_read_u64(decompression_refcon + DEC_CTX_TABLE)
+        let slot = mem_read_u64(decompression_refcon + DEC_CTX_SLOT).to_u32()
+        let gen = mem_read_u64(decompression_refcon + DEC_CTX_GEN)
+        let ok = mailbox_publish_raw(table_ptr, slot, gen, image_buffer, source_refcon)
+        if ok {
+            let prev = CvSys.atomic_load_8(decompression_refcon + DEC_CTX_COUNT, 0i32)
+            CvSys.atomic_store_8(decompression_refcon + DEC_CTX_COUNT, prev + 1u64, 3i32)
+        }
+    }
+}
+
+/// Real-time low-latency Apple VideoToolbox H.264 encoder.
+pub struct VtH264Encoder {
+    pub session: u64
+    pub queue: EncodedFrameQueue
+    pub width: i32
+    pub height: i32
+    pub fps: i32
+    pub bitrate_bps: i32
+}
+
+/// Create and prepare a real-time low-latency H.264 `VTCompressionSession`.
+pub fn VtH264Encoder.create(width: i32, height: i32, fps: i32, bitrate_bps: i32) -> Option<VtH264Encoder> needs { CvSys, VtSys, std.Unsafe } {
+    if width <= 0i32 || height <= 0i32 || fps <= 0i32 || bitrate_bps <= 0i32 {
+        return .None
+    }
+    let queue = EncodedFrameQueue.create()
+    if queue.raw == 0u64 {
+        return .None
+    }
+    let out_session_box = CvSys.calloc(1u64, 8u64)
+    if out_session_box == 0u64 {
+        queue.destroy()
+        return .None
+    }
+    let cb_ptr = VtSys.encode_cb_fn().raw()
+    let rc = VtSys.vt_comp_create(
+        0u64,
+        width,
+        height,
+        CODEC_TYPE_H264,
+        0u64,
+        0u64,
+        0u64,
+        cb_ptr,
+        queue.raw,
+        out_session_box,
+    )
+    let session = mem_read_u64(out_session_box)
+    CvSys.free(out_session_box)
+    if rc != 0i32 || session == 0u64 {
+        queue.destroy()
+        return .None
+    }
+
+    // Configure real-time low-latency calling properties
+    let _ = VtSys.vt_session_set_prop(session, VtSys.vt_key_realtime_sym().read(), cf_bool_true())
+    let _ = VtSys.vt_session_set_prop(session, VtSys.vt_key_reordering_sym().read(), cf_bool_false())
+    let _ = VtSys.vt_session_set_prop(session, VtSys.vt_key_profile_sym().read(), VtSys.vt_profile_baseline_sym().read())
+
+    let br_num = cf_number_i32(bitrate_bps)
+    if br_num != 0u64 {
+        let _ = VtSys.vt_session_set_prop(session, VtSys.vt_key_bitrate_sym().read(), br_num)
+        CvSys.cf_release(br_num)
+    }
+
+    let kf_interval = fps * 2i32
+    let kf_num = cf_number_i32(kf_interval)
+    if kf_num != 0u64 {
+        let _ = VtSys.vt_session_set_prop(session, VtSys.vt_key_max_kf_sym().read(), kf_num)
+        CvSys.cf_release(kf_num)
+    }
+
+    let prep_rc = VtSys.vt_comp_prepare(session)
+    if prep_rc != 0i32 {
+        VtSys.vt_comp_invalidate(session)
+        CvSys.cf_release(session)
+        queue.destroy()
+        return .None
+    }
+
+    .Some(VtH264Encoder {
+        session,
+        queue,
+        width,
+        height,
+        fps,
+        bitrate_bps,
+    })
+}
+
+/// Create a `VtH264Encoder` sized and rate-controlled for a `dante.model.StreamQuality` preset.
+pub fn VtH264Encoder.create_for_quality(q: dante.model.StreamQuality) -> Option<VtH264Encoder> needs { CvSys, VtSys, std.Unsafe } {
+    VtH264Encoder.create(
+        q.width().to_i32(),
+        q.height().to_i32(),
+        q.fps().to_i32(),
+        q.bitrate_bps().to_i32(),
+    )
+}
+
+/// Submit a `CVPixelBuffer` for hardware H.264 encoding.
+pub fn encode_pixel_buffer(mut enc: VtH264Encoder, pb: u64, pts_ms: i64, force_keyframe: bool) -> bool needs { CvSys, VtSys, std.Unsafe } {
+    if enc.session == 0u64 || pb == 0u64 {
+        return false
+    }
+    let frame_props = 0u64
+    if force_keyframe {
+        frame_props = cf_dict_new(1i64)
+        if frame_props != 0u64 {
+            let kf_key = VtSys.vt_opt_force_kf_sym().read()
+            CvSys.cf_dict_set_value(frame_props, kf_key, cf_bool_true())
+        }
+    }
+    let rc = VtSys.vt_comp_encode(
+        enc.session,
+        pb,
+        cm_time_ms(pts_ms),
+        cm_time_invalid(),
+        frame_props,
+        pts_ms.to_u64(),
+        0u64,
+    )
+    if frame_props != 0u64 {
+        CvSys.cf_release(frame_props)
+    }
+    rc == 0i32
+}
+
+/// Flush all in-flight frames from the encoder so they are delivered to the encoded queue.
+pub fn flush_encoder(mut enc: VtH264Encoder) -> bool needs { VtSys } {
+    if enc.session == 0u64 {
+        return false
+    }
+    VtSys.vt_comp_complete(enc.session, cm_time_invalid()) == 0i32
+}
+
+/// Pop the next encoded H.264 AVCC frame from the encoder's thread-safe queue.
+pub fn pop_encoded_frame(mut enc: VtH264Encoder) -> Option<EncodedH264Frame> needs { CvSys, std.Unsafe } {
+    enc.queue.pop()
+}
+
+/// Flush, invalidate, and release the `VTCompressionSession` and its native frame queue.
+pub fn VtH264Encoder.invalidate_and_close(move enc: VtH264Encoder) needs { CvSys, VtSys, std.Unsafe } {
+    if enc.session != 0u64 {
+        let _ = VtSys.vt_comp_complete(enc.session, cm_time_invalid())
+        VtSys.vt_comp_invalidate(enc.session)
+        CvSys.cf_release(enc.session)
+    }
+    enc.queue.destroy()
+}
+
+/// Hardware Apple VideoToolbox H.264 decoder publishing IOSurface-backed `32BGRA` frames
+/// directly into a `FrameMailbox` slot.
+pub struct VtH264Decoder {
+    pub session: u64
+    pub format_desc: u64
+    pub ctx_ptr: u64
+    pub slot: u32
+    pub session_gen: u64
+}
+
+/// Create a `VTDecompressionSession` from H.264 SPS + PPS parameter sets targeting
+/// IOSurface-backed `kCVPixelFormatType_32BGRA` output into `mailbox` at `slot`.
+pub fn VtH264Decoder.create(
+    sps: [u8],
+    pps: [u8],
+    mailbox: FrameMailbox,
+    slot: u32,
+    session_gen: u64,
+) -> Option<VtH264Decoder> needs { CvSys, VtSys, std.Unsafe } {
+    if sps.len() == 0u64 || pps.len() == 0u64 || mailbox.raw_table() == 0u64 || slot >= MAILBOX_MAX_SLOTS {
+        return .None
+    }
+
+    let sps_buf = alloc_native_bytes(sps)
+    let pps_buf = alloc_native_bytes(pps)
+    if sps_buf == 0u64 || pps_buf == 0u64 {
+        if sps_buf != 0u64 { CvSys.free(sps_buf) }
+        if pps_buf != 0u64 { CvSys.free(pps_buf) }
+        return .None
+    }
+
+    // Scratch layout: [sps_ptr, pps_ptr, sps_len, pps_len, out_fmt_desc]
+    let scratch = CvSys.calloc(5u64, 8u64)
+    if scratch == 0u64 {
+        CvSys.free(sps_buf)
+        CvSys.free(pps_buf)
+        return .None
+    }
+    mem_write_u64(scratch, sps_buf)
+    mem_write_u64(scratch + 8u64, pps_buf)
+    mem_write_u64(scratch + 16u64, sps.len())
+    mem_write_u64(scratch + 24u64, pps.len())
+    let fmt_out_slot = scratch + 32u64
+
+    let fmt_rc = VtSys.cm_fmt_create_h264(
+        0u64,
+        2u64,
+        scratch,
+        scratch + 16u64,
+        4i32,
+        fmt_out_slot,
+    )
+    let fmt_desc = mem_read_u64(fmt_out_slot)
+    CvSys.free(scratch)
+    CvSys.free(sps_buf)
+    CvSys.free(pps_buf)
+
+    if fmt_rc != 0i32 || fmt_desc == 0u64 {
+        return .None
+    }
+
+    let dst_attrs = cf_make_iosurface_bgra_attrs(0u64, 0u64)
+    let ctx_ptr = CvSys.calloc(1u64, DEC_CTX_BYTES)
+    if ctx_ptr == 0u64 {
+        if dst_attrs != 0u64 { CvSys.cf_release(dst_attrs) }
+        CvSys.cf_release(fmt_desc)
+        return .None
+    }
+    mem_write_u64(ctx_ptr + DEC_CTX_TABLE, mailbox.raw_table())
+    mem_write_u64(ctx_ptr + DEC_CTX_SLOT, slot.to_u64())
+    mem_write_u64(ctx_ptr + DEC_CTX_GEN, session_gen)
+    CvSys.atomic_store_8(ctx_ptr + DEC_CTX_COUNT, 0u64, 3i32)
+
+    let cb_rec = CvSys.calloc(2u64, 8u64)
+    let out_sess_box = CvSys.calloc(1u64, 8u64)
+    if cb_rec == 0u64 || out_sess_box == 0u64 {
+        if cb_rec != 0u64 { CvSys.free(cb_rec) }
+        if out_sess_box != 0u64 { CvSys.free(out_sess_box) }
+        CvSys.free(ctx_ptr)
+        if dst_attrs != 0u64 { CvSys.cf_release(dst_attrs) }
+        CvSys.cf_release(fmt_desc)
+        return .None
+    }
+    mem_write_u64(cb_rec, VtSys.decode_cb_fn().raw())
+    mem_write_u64(cb_rec + 8u64, ctx_ptr)
+
+    let dec_rc = VtSys.vt_decomp_create(
+        0u64,
+        fmt_desc,
+        0u64,
+        dst_attrs,
+        cb_rec,
+        out_sess_box,
+    )
+    let session = mem_read_u64(out_sess_box)
+    CvSys.free(cb_rec)
+    CvSys.free(out_sess_box)
+    if dst_attrs != 0u64 {
+        CvSys.cf_release(dst_attrs)
+    }
+
+    if dec_rc != 0i32 || session == 0u64 {
+        CvSys.free(ctx_ptr)
+        CvSys.cf_release(fmt_desc)
+        return .None
+    }
+
+    .Some(VtH264Decoder {
+        session,
+        format_desc: fmt_desc,
+        ctx_ptr,
+        slot,
+        session_gen,
+    })
+}
+
+/// Number of frames successfully decoded and accepted by the `FrameMailbox`.
+pub fn VtH264Decoder.decoded_frames(dec: VtH264Decoder) -> u64 needs { CvSys } {
+    if dec.ctx_ptr == 0u64 { return 0u64 }
+    CvSys.atomic_load_8(dec.ctx_ptr + DEC_CTX_COUNT, 2i32)
+}
+
+/// Decode a single AVCC-framed H.264 access unit synchronously into the decoder's
+/// `FrameMailbox` slot.
+pub fn decode_avcc_frame(mut dec: VtH264Decoder, avcc_bytes: [u8], pts_ms: i64) -> bool needs { CvSys, VtSys, std.Unsafe } {
+    let n = avcc_bytes.len()
+    if dec.session == 0u64 || dec.format_desc == 0u64 || n == 0u64 {
+        return false
+    }
+    let raw_buf = alloc_native_bytes(avcc_bytes)
+    if raw_buf == 0u64 {
+        return false
+    }
+
+    let out_block_box = CvSys.calloc(1u64, 8u64)
+    if out_block_box == 0u64 {
+        CvSys.free(raw_buf)
+        return false
+    }
+    let bb_rc = VtSys.cm_block_create_mem(
+        0u64,
+        raw_buf,
+        n,
+        cf_allocator_null(),
+        0u64,
+        0u64,
+        n,
+        0u32,
+        out_block_box,
+    )
+    let block_buf = mem_read_u64(out_block_box)
+    CvSys.free(out_block_box)
+    if bb_rc != 0i32 || block_buf == 0u64 {
+        CvSys.free(raw_buf)
+        return false
+    }
+
+    // Build CMSampleTimingInfo (3 * 24 = 72 bytes) + size entry (8 bytes) + out sample box (8 bytes)
+    let timing_buf = CvSys.calloc(1u64, 88u64)
+    if timing_buf == 0u64 {
+        CvSys.cf_release(block_buf)
+        CvSys.free(raw_buf)
+        return false
+    }
+    // timing[0].duration = invalid (already zeroed)
+    // timing[0].presentationTimeStamp at +24: value=pts_ms, timescale=1000, flags=1, epoch=0
+    mem_write_i64(timing_buf + 24u64, pts_ms)
+    mem_write_i32(timing_buf + 32u64, 1000i32)
+    mem_write_u32(timing_buf + 36u64, CM_TIME_VALID_FLAG)
+    mem_write_i64(timing_buf + 40u64, 0i64)
+    // timing[0].decodeTimeStamp at +48 = invalid (already zeroed)
+    let size_slot = timing_buf + 72u64
+    let sample_out_slot = timing_buf + 80u64
+    mem_write_u64(size_slot, n)
+
+    let sb_rc = VtSys.cm_sample_create_ready(
+        0u64,
+        block_buf,
+        dec.format_desc,
+        1i64,
+        1i64,
+        timing_buf,
+        1i64,
+        size_slot,
+        sample_out_slot,
+    )
+    let sample_buf = mem_read_u64(sample_out_slot)
+    CvSys.free(timing_buf)
+
+    if sb_rc != 0i32 || sample_buf == 0u64 {
+        CvSys.cf_release(block_buf)
+        CvSys.free(raw_buf)
+        return false
+    }
+
+    // decodeFlags = 0 ensures synchronous emission before return so raw_buf stays valid
+    let dec_rc = VtSys.vt_decomp_decode(dec.session, sample_buf, 0u32, pts_ms.to_u64(), 0u64)
+    let _ = VtSys.vt_decomp_wait(dec.session)
+    CvSys.cf_release(sample_buf)
+    CvSys.cf_release(block_buf)
+    CvSys.free(raw_buf)
+    dec_rc == 0i32
+}
+
+/// Wait for asynchronous frames, invalidate, and release the `VTDecompressionSession`.
+pub fn VtH264Decoder.invalidate_and_close(move dec: VtH264Decoder) needs { CvSys, VtSys } {
+    if dec.session != 0u64 {
+        let _ = VtSys.vt_decomp_wait(dec.session)
+        VtSys.vt_decomp_invalidate(dec.session)
+        CvSys.cf_release(dec.session)
+    }
+    if dec.format_desc != 0u64 {
+        CvSys.cf_release(dec.format_desc)
+    }
+    if dec.ctx_ptr != 0u64 {
+        CvSys.free(dec.ctx_ptr)
+    }
+}

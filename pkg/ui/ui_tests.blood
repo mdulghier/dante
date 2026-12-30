@@ -1,0 +1,564 @@
+/// What the panel shows, how large that makes it, and what every control does.
+namespace dante.ui
+
+struct Harness {
+    snap: dante.model.AppSnapshot
+    emitted: Vec<dante.model.UserIntent> = []
+}
+
+priv fn harness_draw(h: Harness, mut v: ui.View<dante.model.UserIntent>) { draw_dante(h.snap, mut v) }
+
+priv fn harness_on(
+    mut h: Harness, move msg: dante.model.UserIntent, move cmds: ui.Cmds<dante.model.UserIntent>,
+) -> ui.Cmds<dante.model.UserIntent> {
+    h.emitted.push(move msg)
+    move cmds
+}
+
+priv fn person(id: str, name: str, slot: u32) -> dante.model.VoiceParticipant {
+    dante.model.VoiceParticipant { user_id: id.clone(), display_name: name.clone(), video_slot: slot, has_live_video: slot > 0u32, self_video: slot > 0u32, is_self: id == "me" }
+}
+
+priv fn channel(id: str, guild: str, server: str, name: str, people: u32) -> dante.model.VoiceChannelInfo {
+    dante.model.VoiceChannelInfo { id: id.clone(), guild_id: .Some(guild.clone()), guild_name: server.clone(), name: name.clone(), active_user_count: people }
+}
+
+priv fn idle() -> dante.model.AppSnapshot {
+    dante.model.AppSnapshot {
+        auth: .SignedIn { user_id: "me", username: "markus", display_name: "Markus", avatar_hash: "", token_kind: .User }
+        drawer: .Expanded
+        held_open: true
+        notch_h: 30.0
+        guilds: [
+            dante.model.GuildInfo { id: "g1", name: "Core Team", icon_hash: "" }
+            dante.model.GuildInfo { id: "g2", name: "Audio Lab", icon_hash: "" }
+        ]
+        selected_guild_id: .Some("g2")
+        channels: [
+            channel("c1", "g1", "Core Team", "Design Lounge", 3u32), channel("c2", "g1", "Core Team", "Quiet room", 0u32)
+            channel("c3", "g2", "Audio Lab", "Town Hall", 12u32), channel("c4", "g2", "Audio Lab", "Mixing desk", 0u32)
+        ]
+        audio_inputs: [
+            dante.model.AudioDeviceInfo { id: 10u32, uid: "a", name: "MacBook Pro Microphone", is_input: true, is_default: true }
+            dante.model.AudioDeviceInfo { id: 11u32, uid: "b", name: "Shure MV7", is_input: true, is_default: false }
+        ]
+        audio_outputs: [dante.model.AudioDeviceInfo { id: 20u32, uid: "c", name: "AirPods Max", is_input: false, is_default: true }]
+        cameras: [dante.model.CameraDeviceInfo { uid: "cam", name: "FaceTime HD Camera", is_default: true }]
+        capture_sources: [
+            dante.model.CaptureSourceInfo { id: 101u32, kind: .Display, title: "Built-in Display", width: 3024u32, height: 1964u32 }
+            dante.model.CaptureSourceInfo { id: 202u32, kind: .Window, title: "Xcode", width: 1920u32, height: 1080u32 }
+        ]
+    }
+}
+
+/// You and Alice on camera, Bob on voice only.
+priv fn in_call() -> dante.model.AppSnapshot {
+    let s = idle()
+    s.call = dante.model.CallState {
+        generation: 1u64, phase: .Connected, guild_id: .Some("g1"), channel_id: .Some("c1"), channel_name: "Design Lounge"
+        self_video: true, local_mic_level: 0.6, local_speaking: true, elapsed_secs: 754u64
+        participants: [person("me", "Markus", 1u32), person("alice", "Alice Lin", 3u32), person("bob", "Bob Chen", 0u32)]
+        telemetry: dante.model.CallTelemetry { ping_ms: 18u32, jitter_ms: 2.4, dave_status: .Active, dave_epoch: 4u64, rtc_state: "Connected" }
+    }
+    s
+}
+
+priv fn notched(move s: dante.model.AppSnapshot) -> dante.model.AppSnapshot {
+    s.has_hardware_notch = true
+    s.notch_w = 200.0
+    s.notch_h = 38.0
+    move s
+}
+
+priv fn open_at(h: Harness, size: ui.Size) -> ui.Scene<dante.model.UserIntent> {
+    let scene = ui.Scene.open<dante.model.UserIntent>(1024, size.w, size.h)
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(h, mut sh, ui.OutlineText {}, harness_draw)
+    assert sh.presented == 1u64
+    scene
+}
+
+priv fn open(h: Harness) -> ui.Scene<dante.model.UserIntent> { open_at(h, panel_size(h.snap)) }
+
+priv fn press_at(mut scene: ui.Scene<dante.model.UserIntent>, mut h: Harness, id: ui.Id, fx: f32) {
+    let .Some(r) = scene.rect_of(id) else { assert false; return }
+    assert r.w > 0.0 && r.h > 0.0
+    let x = r.x + r.w * fx
+    let y = r.y + r.h * 0.5
+    scene.input_with(mut h, .Move { x, y }, harness_draw, harness_on)
+    // A pointer arrives before it presses, and some controls only exist under it.
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(h, mut sh, ui.OutlineText {}, harness_draw)
+    scene.input_with(mut h, .Down { x, y }, harness_draw, harness_on)
+    scene.input_with(mut h, .Up { x, y }, harness_draw, harness_on)
+}
+
+priv fn click(mut scene: ui.Scene<dante.model.UserIntent>, mut h: Harness, id: ui.Id) { press_at(mut scene, mut h, id, 0.5) }
+
+priv fn on(surface: str) -> ui.Id { content_id().child(surface) }
+
+test "formatting helpers" {
+    assert initials_of("Alice Lin") == "AL" && initials_of("markus") == "M" && initials_of("") == "?"
+    assert format_db(-42.0) == "-42 dB" && format_vol_pct(1.5) == "150%" && format_f32_1(2.4) == "2.4"
+    assert clamp_f32(3.0, 0.0, 2.0) == 2.0 && clamp_f32(-99.0, -80.0, -5.0) == -80.0
+}
+
+test "the state decides the surface" {
+    let s = idle()
+    assert surface_of(s) is .Launcher
+    s.auth = .SignedOut
+    assert surface_of(s) is .SignIn
+    s = in_call()
+    assert surface_of(s) is .Stage
+    s.active_sheet = .Launcher
+    assert surface_of(s) is .Launcher
+    s.active_sheet = .Diagnostics
+    assert surface_of(s) is .Settings
+    s.active_sheet = .None
+    for p in mut s.call.participants { p.has_live_video = false }
+    assert surface_of(s) is .Room
+    s.drawer = .Compact
+    assert surface_of(s) is .Peek
+    s.drawer = .PopOut
+    assert surface_of(s) is .Floating
+    s.drawer = .Collapsed
+    assert surface_of(s) is .Pill
+}
+
+test "the panel is as large as its content and no larger" {
+    let s = in_call()
+    let video = panel_size(s)
+    // Someone joining by voice adds a chip to the existing row, never a tile.
+    s.call.participants.push(person("dan", "Dan", 0u32))
+    assert panel_size(s) == video
+    for p in mut s.call.participants { p.has_live_video = false }
+    let voices = panel_size(s)
+    assert voices.h < video.h && voices.w < video.w
+    // Pictures keep a true 16:9.
+    let plan = stage_plan(in_call())
+    assert (plan.tile.w / plan.tile.h - 16.0 / 9.0).abs() < 0.02 && plan.seats.len() == 2u64 && plan.voices.len() == 1u64
+    // The pill is exactly as tall as the camera housing it extends.
+    let pill = notched(idle())
+    pill.drawer = .Collapsed
+    assert panel_size(pill).h == pill.notch_h
+}
+
+test "search ranks a name above a server above hidden words" {
+    assert match_rank("Design Lounge", "des") > match_rank("Design Lounge", "lou")
+    assert match_rank("Design Lounge", "lou") > match_rank("Design Lounge", "sign")
+    assert match_rank("Design Lounge", "sign") > match_rank("Design Lounge", "dlg")
+    assert match_rank("Design Lounge", "dlg") > 0u32 && match_rank("Design Lounge", "xyz") == 0u32
+    assert match_rank("Café Größe", "größe") == 80u32
+
+    let s = idle()
+    s.query = "  AUDIO "
+    let found = launcher_items(s).items
+    assert found[0].title == "Audio settings"
+    assert found[1].title == "Town Hall" && found[1].detail == "Audio Lab"
+    s.query = "audio desk"
+    let both = launcher_items(s).items
+    assert both.len() == 1u64 && both[0].title == "Mixing desk" && both[0].detail == "Audio Lab"
+    s.query = "hang up"
+    assert launcher_items(s).items.len() == 0u64
+    let call = in_call()
+    call.query = "hang up"
+    assert launcher_items(call).items[0].intent is .LeaveCall
+}
+
+test "busy channels lead, then the last used server, then the rest" {
+    let titles = [item.title.clone() for item in launcher_items(idle()).items]
+    assert titles[0] == "Town Hall" && titles[1] == "Design Lounge" && titles[2] == "Mixing desk" && titles[3] == "Quiet room"
+    let call = launcher_items(in_call()).items
+    assert call[0].intent is .ToggleMute
+    for item in call { if item.title == "Design Lounge" { assert item.verb == "Return" && (item.intent is .OpenSheet(.None)) && item.people == 3u32 } }
+}
+
+test "a long server list says what it leaves out and still offers every command" {
+    let s = idle()
+    for i in 0..200u64 { s.channels.push(channel("x${i}", "g1", "Core Team", "Room ${i}", 0u32)) }
+    let list = launcher_items(s)
+    assert list.items.len() == LAUNCHER_ROWS && list.hidden == 147u64
+    assert list.items[list.items.len() - 1].intent is .QuitApp
+    let size = panel_size(s)
+    assert size.h <= 44.0 + SEARCH_H + LIST_MAX_H
+    s.query = "room 199"
+    assert launcher_items(s).items[0].title == "Room 199"
+    // The highlighted row is brought to the middle, and the ends never overscroll.
+    s.query = ""
+    assert launcher_scroll_target(s) == 0.0
+    s.cursor = 30u32
+    let middle = launcher_scroll_target(s)
+    s.cursor = 9999u32
+    assert middle > 0.0 && launcher_scroll_target(s) > middle
+    assert launcher_scroll_target(s) <= list_content_h(launcher_items(s)) + 2.0 * GAP - LIST_MAX_H
+}
+
+/// The app's own handling of the launcher, small enough to run without a window.
+priv fn live_on(
+    mut h: Harness, move msg: dante.model.UserIntent, move cmds: ui.Cmds<dante.model.UserIntent>,
+) -> ui.Cmds<dante.model.UserIntent> {
+    let intent = resolve_intent(h.snap, move msg)
+    match intent {
+        .ToggleDrawer => { h.snap.drawer = .Expanded; cmds.focus(launcher_field_id()) }
+        .SetQuery(text) => { h.snap.query = text.clone(); h.snap.cursor = 0u32 }
+        .SetCursor(row) => h.snap.cursor = row
+        _ => ()
+    }
+    h.emitted.push(move intent)
+    move cmds
+}
+
+test "opening the launcher puts the caret in it, and the keyboard does the rest" {
+    let h = Harness { snap: idle() }
+    h.snap.drawer = .Collapsed
+    let scene = open_at(h, panel_size(idle()))
+    let .Some(pill) = scene.rect_of(on("pill").child("notch_pill")) else { assert false; return }
+    let (x, y) = (pill.x + pill.w * 0.5, pill.y + pill.h * 0.5)
+    scene.input_with(mut h, .Down { x, y }, harness_draw, live_on)
+    scene.input_with(mut h, .Up { x, y }, harness_draw, live_on)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(h, mut sh, ui.OutlineText {}, harness_draw)
+    assert scene.rect_of(launcher_field_id()) is .Some(_)
+    assert scene.focused() == launcher_field_id()
+
+    for ch in [111u32, 111u32, 109u32] { scene.input_with(mut h, .Key { key: .Char { ch } }, harness_draw, live_on) }
+    assert h.snap.query == "oom"
+    // No frame is drawn between these keys, as when typing quickly.
+    scene.input_with(mut h, .Key { key: .Enter }, harness_draw, live_on)
+    let .JoinChannel { channel_name, .. } = h.emitted[h.emitted.len() - 1] else { assert false; return }
+    assert channel_name == "Quiet room"
+}
+
+test "arrows wrap at both ends" {
+    let h = Harness { snap: idle() }
+    let scene = open(h)
+    scene.input_with(mut h, .Key { key: .Up }, harness_draw, live_on)
+    assert h.snap.cursor.to_u64() == launcher_items(h.snap).items.len() - 1
+    scene.input_with(mut h, .Key { key: .Down }, harness_draw, live_on)
+    assert h.snap.cursor == 0u32
+}
+
+test "clicking a channel joins it and clicking a server brings it to the top" {
+    let h = Harness { snap: idle() }
+    let scene = open(h)
+    let items = launcher_scroll_id().child("rows").child("items")
+    click(mut scene, mut h, items.child("row_0"))
+    click(mut scene, mut h, items.child("section_g1"))
+    assert h.emitted[0] is .JoinChannel { .. }
+    assert h.emitted[1] is .SelectGuild(.Some(_))
+}
+
+test "the pill opens the panel and shows who is live" {
+    for s in [idle(), in_call(), notched(idle()), notched(in_call())] {
+        let h = Harness { snap: s.clone() }
+        h.snap.drawer = .Collapsed
+        let scene = open(h)
+        click(mut scene, mut h, on("pill").child("notch_pill"))
+        assert h.emitted.len() == 1u64 && (h.emitted[0] is .ToggleDrawer)
+    }
+}
+
+test "the dock controls the call" {
+    let h = Harness { snap: in_call() }
+    let scene = open(h)
+    let dock = on("stage").child("dock")
+    for key in ["mic", "camera", "screen", "deafen"] { click(mut scene, mut h, dock.child("media").child(key)) }
+    for key in ["command", "settings", "float", "layout"] { click(mut scene, mut h, dock.child("tools").child(key)) }
+    click(mut scene, mut h, dock.child("exit").child("leave"))
+    let e = h.emitted
+    assert e.len() == 9u64
+    assert (e[0] is .ToggleMute) && (e[1] is .ToggleCamera) && (e[2] is .OpenSheet(.ScreenPicker)) && (e[3] is .ToggleDeafen)
+    assert (e[4] is .OpenSheet(.Launcher)) && (e[5] is .OpenSheet(.General)) && (e[6] is .SetDrawerState(.PopOut))
+    assert (e[7] is .SetStageLayout(.Spotlight)) && (e[8] is .LeaveCall)
+}
+
+test "a peek has the controls that matter and opens the call" {
+    let h = Harness { snap: in_call() }
+    h.snap.drawer = .Compact
+    let scene = open(h)
+    let row = on("peek").child("peek_row")
+    for key in ["mic", "camera", "leave", "people"] { click(mut scene, mut h, row.child(key)) }
+    assert (h.emitted[0] is .ToggleMute) && (h.emitted[1] is .ToggleCamera) && (h.emitted[2] is .LeaveCall) && (h.emitted[3] is .SetDrawerState(.Expanded))
+}
+
+test "clicking a picture focuses it, clicking again returns to everyone" {
+    let h = Harness { snap: in_call() }
+    let scene = open(h)
+    let people = on("stage").child("people")
+    click(mut scene, mut h, people.child("tiles_0").child("tile_1"))
+    assert h.emitted[0] is .PinParticipant(.Some(_))
+    h.snap.call.pinned_user_id = .Some("alice")
+    h.snap.prefs.layout = .Spotlight
+    let focused = open(h)
+    click(mut focused, mut h, people.child("hero"))
+    assert h.emitted[1] is .PinParticipant(.None)
+}
+
+test "volume is a slider that catches at the original level" {
+    assert volume_from_fraction(0.0) == 0.0 && volume_from_fraction(1.0) == 2.0 && volume_from_fraction(0.51) == 1.0
+    let h = Harness { snap: in_call() }
+    let scene = open(h)
+    let chip = on("stage").child("people").child("tiles_0").child("tile_1").child("labels").child("top").child("volume_chip")
+    press_at(mut scene, mut h, chip.child("volume"), 0.75)
+    assert h.emitted[0] is .SetParticipantVolume { volume, .. } && (volume - 1.5).abs() < 0.05
+    h.emitted = []
+    click(mut scene, mut h, chip.child("silence"))
+    let seen = ""
+    for intent in h.emitted { seen.push("${intent} ") }
+    assert seen == "${dante.model.UserIntent.ToggleParticipantLocalMute("alice")} "
+}
+
+test "pointing at a voice trades its name for a volume slider" {
+    let h = Harness { snap: in_call() }
+    for p in mut h.snap.call.participants { p.has_live_video = false }
+    let scene = open(h)
+    let seat = on("room").child("seats").child("seat_row_0").child("seat_1")
+    let .Some(r) = scene.rect_of(seat) else { assert false; return }
+    assert scene.rect_of(seat.child("name_row")) is .Some(_)
+    scene.input_with(mut h, .Move { x: r.x + r.w * 0.5, y: r.y + 30.0 }, harness_draw, harness_on)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(h, mut sh, ui.OutlineText {}, harness_draw)
+    assert (scene.rect_of(seat.child("volume")) is .Some(_)) && (scene.rect_of(seat.child("name_row")) is .None)
+}
+
+test "the sensitivity marker is set by dragging along the meter" {
+    assert threshold_fraction(-60.0) == 0.0 && threshold_from_fraction(0.5) == -30.0 && threshold_from_fraction(1.0) == -5.0
+    let h = Harness { snap: in_call() }
+    h.snap.active_sheet = .AudioSettings
+    let scene = open(h)
+    let page = on("settings").child("settings_body").child("page").child("page_${h.snap.active_sheet}")
+    press_at(mut scene, mut h, page.child("level").child("meter"), 0.5)
+    assert h.emitted[0] is .SetVadThresholdDb(db) && (db + 30.0).abs() < 1.5
+    h.emitted = []
+    click(mut scene, mut h, page.child("mode").child("items").child("seg_1"))
+    click(mut scene, mut h, page.child("inputs").child("item_1"))
+    click(mut scene, mut h, page.child("processing").child("toggle_aec"))
+    assert (h.emitted[0] is .SetInputMode(.PushToTalk)) && (h.emitted[1] is .SelectAudioInput(11u32)) && (h.emitted[2] is .ToggleAec)
+}
+
+test "sharing starts from the row and quality is chosen beside it" {
+    let h = Harness { snap: in_call() }
+    h.snap.active_sheet = .ScreenPicker
+    let scene = open(h)
+    click(mut scene, mut h, on("share").child("sources").child("src_0"))
+    click(mut scene, mut h, on("share").child("share_quality").child("quality").child("items").child("seg_4"))
+    assert (h.emitted[0] is .StartScreenShare(101u32)) && (h.emitted[1] is .SetStreamQuality(.SourceFps60))
+    h.snap.call.self_stream = true
+    let live = open(h)
+    click(mut live, mut h, on("share").child("live_wrap").child("live").child("stop"))
+    assert h.emitted[2] is .StopScreenShare
+}
+
+test "sign-in shows the code only once it can be scanned" {
+    let h = Harness { snap: dante.model.AppSnapshot { drawer: .Expanded, remote_auth: .Connecting } }
+    let columns = on("sign_in").child("sign_in_columns")
+    let image = columns.child("paper").child("qr_img")
+    assert open(h).rect_of(image) is .None
+    h.snap.remote_auth = .QrReady { qr_url: "test", fingerprint: "test", expires_at_ms: 1u64 }
+    assert open(h).rect_of(image) is .None
+    h.snap.qr_slot_ready = true
+    let ready = open(h)
+    let .Some(paper) = ready.rect_of(columns.child("paper")) else { assert false; return }
+    let .Some(code) = ready.rect_of(image) else { assert false; return }
+    // Scanners need the white margin on every side.
+    assert code.x - paper.x >= 12.0 && code.y - paper.y >= 12.0 && paper.x + paper.w - code.x - code.w >= 12.0
+    click(mut ready, mut h, columns.child("aside").child("actions").child("use_token"))
+    assert h.emitted[0] is .ToggleTokenForm
+
+    h.snap.token_form = true
+    let form = open(h)
+    click(mut form, mut h, columns.child("aside").child("kind").child("items").child("seg_1"))
+    click(mut form, mut h, columns.child("aside").child("actions").child("submit"))
+    assert (h.emitted[1] is .SetTokenKindDraft(.Bot)) && (h.emitted[2] is .SubmitSignIn)
+
+    h.snap.token_form = false
+    h.snap.remote_auth = .ScannedPendingConfirm { user_id: "u", username: "markus", avatar_hash: "" }
+    let pending = open(h)
+    click(mut pending, mut h, columns.child("aside").child("actions").child("cancel"))
+    assert h.emitted[3] is .CancelQrSignIn
+    h.snap.remote_auth = .Failed { message: "The code expired" }
+    let failed = open(h)
+    click(mut failed, mut h, columns.child("card").child("generate"))
+    assert h.emitted[4] is .StartQrSignIn
+}
+
+test "a failed call explains itself and offers another try" {
+    let h = Harness { snap: in_call() }
+    h.snap.call.phase = .Failed
+    h.snap.call.error_message = .Some("the voice server timed out")
+    let scene = open(h)
+    click(mut scene, mut h, on("launcher").child("notice").child("retry"))
+    assert h.emitted[0] is .JoinChannel { channel_id, .. } && channel_id == "c1"
+}
+
+test "shortcuts work from every surface" {
+    let h = Harness { snap: in_call() }
+    let scene = open(h)
+    let both = ui.Mods { cmd: true, shift: true }
+    let cmd = ui.Mods { cmd: true }
+    for ch in [109u32, 101u32, 118u32] { scene.input_with(mut h, .Key { key: .Char { ch }, mods: both }, harness_draw, harness_on) }
+    for ch in [107u32, 44u32, 113u32] { scene.input_with(mut h, .Key { key: .Char { ch }, mods: cmd }, harness_draw, harness_on) }
+    scene.input_with(mut h, .Key { key: .Escape }, harness_draw, harness_on)
+    let e = h.emitted
+    assert (e[0] is .ToggleMute) && (e[1] is .ToggleDeafen) && (e[2] is .ToggleCamera)
+    assert (e[3] is .OpenSheet(.Launcher)) && (e[4] is .OpenSheet(.General)) && (e[5] is .QuitApp) && (e[6] is .Dismiss)
+}
+
+test "signal strength only changes when a call would sound different" {
+    assert signal_strength(dante.model.CallTelemetry { ping_ms: 40u32, jitter_ms: 4.0 }) == 3u32
+    assert signal_strength(dante.model.CallTelemetry { ping_ms: 180u32 }) == 2u32
+    assert signal_strength(dante.model.CallTelemetry { packet_loss_pct: 6.0 }) == 1u32
+}
+
+/// Every surface, with names and crowds that do not fit.
+priv fn stress_cases() -> Vec<dante.model.AppSnapshot> {
+    let out: Vec<dante.model.AppSnapshot> = []
+    let long = in_call()
+    long.call.channel_name = "A very long channel title for the entire design review team"
+    long.call.participants[0].display_name = "María 👩🏽‍💻 from the design review team"
+    long.call.participants[1].display_name = "Alice with an unusually long display name"
+    long.call.participants[1].speaking = true
+    long.call.participants[2].muted = true
+    long.call.elapsed_secs = 86401u64
+    long.auth = .SignedIn { user_id: "me", username: "markus", display_name: "Markus with an unusually long name", avatar_hash: "", token_kind: .User }
+    long.channels[0].name = "An exceptionally long channel name that never seems to end at all"
+    long.channels[0].guild_name = "A server whose name is every bit as long as its channel"
+    for drawer in [dante.model.DrawerState.Collapsed, dante.model.DrawerState.Compact, dante.model.DrawerState.Expanded, dante.model.DrawerState.PopOut] {
+        let s = long.clone()
+        s.drawer = drawer
+        out.push(move s)
+    }
+    for sheet in [dante.model.ActiveSheet.Launcher, dante.model.ActiveSheet.General, dante.model.ActiveSheet.AudioSettings, dante.model.ActiveSheet.VideoSettings,
+        dante.model.ActiveSheet.ScreenPicker, dante.model.ActiveSheet.Diagnostics, dante.model.ActiveSheet.SignIn] {
+        let s = long.clone()
+        s.active_sheet = sheet
+        s.call.self_stream = true
+        out.push(move s)
+    }
+    let spotlight = long.clone()
+    spotlight.prefs.layout = .Spotlight
+    out.push(move spotlight)
+    let crowd = long.clone()
+    for i in 0..9u64 { crowd.call.participants.push(person("guest${i}", "Guest number ${i}", if i % 2 == 0 { 4u32 } else { 0u32 })) }
+    out.push(crowd.clone())
+    crowd.prefs.layout = .Spotlight
+    out.push(crowd.clone())
+    for p in mut crowd.call.participants { p.has_live_video = false }
+    out.push(crowd.clone())
+    crowd.drawer = .PopOut
+    out.push(move crowd)
+    let home = long.clone()
+    home.call = dante.model.CallState {}
+    out.push(home.clone())
+    home.query = "an exceptionally"
+    out.push(home.clone())
+    home.auth = .AuthError { message: "Discord rejected this token because it is no longer valid for this account" }
+    out.push(home.clone())
+    home.token_form = true
+    out.push(move home)
+    out
+}
+
+test "nothing overflows, overlaps or is cut off on any surface" {
+    let problems = ""
+    for with_housing in [false, true] {
+        for s in stress_cases() {
+            let snap = if with_housing { notched(s.clone()) } else { s.clone() }
+            let scene = open(Harness { snap: snap.clone() })
+            for finding in ui.lint_layout(scene, ui.LayoutLintConfig {}) {
+                if finding.rule is .ContentOverflow | .ClipSlice | .SiblingOverlap | .ZeroSizeInteractive | .CanvasOverflow {
+                    problems.push("${surface_of(snap)} ${snap.active_sheet} housing=${with_housing} ${finding.rule}: ${finding.detail} (${finding.measured} vs ${finding.limit})\n")
+                }
+            }
+        }
+    }
+    assert problems == ""
+}
+
+/// Camera housings from the smallest to the largest a MacBook reports across its display scalings.
+priv const HOUSINGS: [ui.Size; 4] = [
+    ui.Size { w: 150.0, h: 26.0 }, ui.Size { w: 185.0, h: 32.0 }, ui.Size { w: 200.0, h: 38.0 }, ui.Size { w: 240.0, h: 44.0 },
+]
+
+/// Everything above, plus busy servers and calls that have run for hours.
+priv fn housing_cases() -> Vec<dante.model.AppSnapshot> {
+    let out = stress_cases()
+    for people in [7u32, 48u32, 640u32, 12_345u32] {
+        let s = idle()
+        s.drawer = .Collapsed
+        s.channels[0].active_user_count = people
+        out.push(move s)
+    }
+    for secs in [59u64, 3_599u64, 4_442u64, 36_842u64] {
+        for drawer in [dante.model.DrawerState.Collapsed, dante.model.DrawerState.Compact, dante.model.DrawerState.Expanded] {
+            let s = in_call()
+            s.drawer = drawer
+            s.call.elapsed_secs = secs
+            out.push(s.clone())
+            for p in mut s.call.participants { p.has_live_video = false }
+            out.push(move s)
+        }
+    }
+    out
+}
+
+test "the camera housing never covers anything" {
+    let covered = ""
+    for housing in HOUSINGS {
+        for s in housing_cases() {
+            let snap = notched(s.clone())
+            snap.notch_w = housing.w
+            snap.notch_h = housing.h
+            if snap.drawer is .PopOut { continue }
+            let scene = open(Harness { snap: snap.clone() })
+            let width = panel_size(snap).w
+            let (from, to) = ((width - snap.notch_w) * 0.5, (width + snap.notch_w) * 0.5)
+            let band = content_id().child(surface_key(surface_of(snap))).child("band")
+            let (left, right) = (band.child("left"), band.child("right"))
+            let pill = on("pill").child("notch_pill")
+            let (identity, details) = (pill.child("identity"), pill.child("details"))
+            for id in [left.child("title"), left.child("back"), left.child("me"), left.child("guild_logo"), left.child("studio"),
+                right.child("time"), right.child("phase"), right.child("spin"), right.child("signal"), right.child("settings"), right.child("close"),
+                identity.child("guild_logo"), identity.child("speaker"), identity.child("timer"),
+                details.child("sharing"), details.child("muted"), details.child("wave"), details.child("live"), details.child("people")] {
+                if scene.rect_of(id) is .Some(r) {
+                    // Not just clear of it: close enough to touch already reads as covered.
+                    if r.x + r.w > from - 6.0 && r.x < to + 6.0 { covered.push("${housing.w}x${housing.h} ${surface_of(snap)}: ${r.x} to ${r.x + r.w} is under ${from} to ${to}\n") }
+                }
+            }
+        }
+    }
+    assert covered == ""
+}
+
+test "content holds still while the panel springs open around it" {
+    let h = Harness { snap: idle() }
+    let full = panel_size(h.snap)
+    let row = launcher_scroll_id().child("rows").child("items").child("row_0")
+    let .Some(settled) = open(h).rect_of(row) else { assert false; return }
+    let .Some(moving) = open_at(h, ui.Size { w: full.w * 0.6, h: full.h * 0.5 }).rect_of(row) else { assert false; return }
+    assert (moving.w - settled.w).abs() < 0.5 && (moving.y - settled.y).abs() < 0.5
+    assert ((moving.x + moving.w * 0.5) - full.w * 0.3).abs() < 1.0
+}
+
+test "fit_video_size preserves aspect ratio without squeezing cameras or clipping screen shares" {
+    // 16:9 camera in a tall 337x380 tile (Local Studio 2-up): cover widens to ~675.56x380.
+    let cam = fit_video_size(ui.Size { w: 337.0, h: 380.0 }, 1920u32, 1080u32, true)
+    assert (cam.h - 380.0).abs() < 0.01
+    assert (cam.w / cam.h - 16.0 / 9.0).abs() < 0.001
+    assert cam.w >= 337.0
+
+    // 4:3 camera in a wide 684x180 tile: cover increases height to 513 so aspect stays 4:3.
+    let cam43 = fit_video_size(ui.Size { w: 684.0, h: 180.0 }, 640u32, 480u32, true)
+    assert (cam43.w - 684.0).abs() < 0.01
+    assert (cam43.w / cam43.h - 4.0 / 3.0).abs() < 0.001
+    assert cam43.h >= 180.0
+
+    // 16:9 screen share in a square 300x300 tile: contain fits inside 300x168.75.
+    let scr = fit_video_size(ui.Size { w: 300.0, h: 300.0 }, 1920u32, 1080u32, false)
+    assert (scr.w - 300.0).abs() < 0.01
+    assert (scr.w / scr.h - 16.0 / 9.0).abs() < 0.001
+    assert scr.h <= 300.0
+}
+

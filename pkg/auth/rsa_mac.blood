@@ -1,0 +1,252 @@
+/// macOS `Security.framework` RSA-2048 OAEP-SHA256 bindings and X.509 SPKI DER wrapping
+/// (`namespace dante.auth`).
+namespace dante.auth
+
+priv const CF_NUMBER_SINT32_TYPE: i64 = 3i64
+priv const RSA_KEY_BITS: i32 = 2048i32
+
+/// Direct CoreFoundation & Security.framework FFI bindings for ephemeral RSA-2048 OAEP-SHA256.
+pub shareable extern service SecRsaSys {
+    fn cf_release(cf: u64) = "CFRelease"
+    fn cf_data_create(alloc: u64, @ptr bytes: [u8], length: i64) -> u64 = "CFDataCreate"
+    fn cf_data_get_length(data: u64) -> i64 = "CFDataGetLength"
+    fn cf_data_get_byte_ptr(data: u64) -> u64 = "CFDataGetBytePtr"
+    fn cf_dict_create_mutable(alloc: u64, capacity: i64, key_cb: u64, val_cb: u64) -> u64 = "CFDictionaryCreateMutable"
+    fn cf_dict_set_value(dict: u64, key: u64, val: u64) = "CFDictionarySetValue"
+    fn cf_number_create_i32(alloc: u64, num_type: i64, mut val: i32) -> u64 = "CFNumberCreate"
+
+    @c_symbol("kCFTypeDictionaryKeyCallBacks")
+    fn cf_key_callbacks() -> std.ffi.Ptr<u8>
+    @c_symbol("kCFTypeDictionaryValueCallBacks")
+    fn cf_val_callbacks() -> std.ffi.Ptr<u8>
+    @c_symbol("kSecAttrKeyType")
+    fn sec_attr_key_type_sym() -> std.ffi.Ptr<u64>
+    @c_symbol("kSecAttrKeyTypeRSA")
+    fn sec_attr_key_type_rsa_sym() -> std.ffi.Ptr<u64>
+    @c_symbol("kSecAttrKeySizeInBits")
+    fn sec_attr_key_size_bits_sym() -> std.ffi.Ptr<u64>
+    @c_symbol("kSecKeyAlgorithmRSAEncryptionOAEPSHA256")
+    fn sec_alg_oaep_sha256_sym() -> std.ffi.Ptr<u64>
+
+    fn sec_key_create_random_key(params: u64, mut err_out: u64) -> u64 = "SecKeyCreateRandomKey"
+    fn sec_key_copy_public_key(key: u64) -> u64 = "SecKeyCopyPublicKey"
+    fn sec_key_copy_external_representation(key: u64, mut err_out: u64) -> u64 = "SecKeyCopyExternalRepresentation"
+    fn sec_key_create_encrypted_data(key: u64, alg: u64, plaintext: u64, mut err_out: u64) -> u64 = "SecKeyCreateEncryptedData"
+    fn sec_key_create_decrypted_data(key: u64, alg: u64, ciphertext: u64, mut err_out: u64) -> u64 = "SecKeyCreateDecryptedData"
+}
+
+priv fn push_der_length(mut out: Vec<u8>, len: u64) {
+    if len < 0x80u64 {
+        out.push(len.to_u8())
+    } else if len <= 0xFFu64 {
+        out.push(0x81u8)
+        out.push(len.to_u8())
+    } else if len <= 0xFFFFu64 {
+        out.push(0x82u8)
+        out.push(((len >> 8u64) & 0xFFu64).to_u8())
+        out.push((len & 0xFFu64).to_u8())
+    } else if len <= 0xFFFFFFu64 {
+        out.push(0x83u8)
+        out.push(((len >> 16u64) & 0xFFu64).to_u8())
+        out.push(((len >> 8u64) & 0xFFu64).to_u8())
+        out.push((len & 0xFFu64).to_u8())
+    } else {
+        out.push(0x84u8)
+        out.push(((len >> 24u64) & 0xFFu64).to_u8())
+        out.push(((len >> 16u64) & 0xFFu64).to_u8())
+        out.push(((len >> 8u64) & 0xFFu64).to_u8())
+        out.push((len & 0xFFu64).to_u8())
+    }
+}
+
+/// Wraps a PKCS#1 `RSAPublicKey` DER byte slice into a standard ASN.1 X.509
+/// `SubjectPublicKeyInfo` DER structure (`OID 1.2.840.113549.1.1.1` + `NULL` + `BIT STRING`).
+pub fn wrap_pkcs1_rsa_pub_to_spki(pkcs1: [u8]) -> Vec<u8> {
+    // AlgorithmIdentifier: SEQUENCE { OID rsaEncryption (1.2.840.113549.1.1.1), NULL }
+    let alg_id: [u8; 15] = [
+        0x30u8, 0x0Du8,
+        0x06u8, 0x09u8, 0x2Au8, 0x86u8, 0x48u8, 0x86u8, 0xF7u8, 0x0Du8, 0x01u8, 0x01u8, 0x01u8,
+        0x05u8, 0x00u8,
+    ]
+
+    // BIT STRING: tag 0x03, length (1 + pkcs1.len), unused-bits 0x00, pkcs1 bytes
+    let bit_string: Vec<u8> = []
+    bit_string.push(0x03u8)
+    push_der_length(mut bit_string, 1u64 + pkcs1.len)
+    bit_string.push(0x00u8)
+    let i: u64 = 0u64
+    while i < pkcs1.len {
+        bit_string.push(pkcs1[i])
+        i = i + 1u64
+    }
+
+    // Outer SubjectPublicKeyInfo SEQUENCE
+    let out: Vec<u8> = []
+    out.push(0x30u8)
+    push_der_length(mut out, 15u64 + bit_string.len())
+    let a: u64 = 0u64
+    while a < 15u64 {
+        out.push(alg_id[a])
+        a = a + 1u64
+    }
+    let b: u64 = 0u64
+    while b < bit_string.len() {
+        out.push(bit_string[b])
+        b = b + 1u64
+    }
+    out
+}
+
+priv fn cf_data_from_slice(bytes: [u8]) -> u64 needs { SecRsaSys } {
+    if bytes.len == 0u64 {
+        let dummy: [u8; 1] = [0u8]
+        return SecRsaSys.cf_data_create(0u64, dummy, 0i64)
+    }
+    SecRsaSys.cf_data_create(0u64, bytes, bytes.len.to_i64())
+}
+
+priv fn cf_data_to_vec(cf_data: u64) -> Vec<u8> needs { SecRsaSys, std.Unsafe } {
+    let out: Vec<u8> = []
+    if cf_data == 0u64 {
+        return out
+    }
+    let len_i64: i64 = SecRsaSys.cf_data_get_length(cf_data)
+    if len_i64 <= 0i64 {
+        return out
+    }
+    let ptr: u64 = SecRsaSys.cf_data_get_byte_ptr(cf_data)
+    if ptr == 0u64 {
+        return out
+    }
+    let len: u64 = len_i64.to_u64()
+    let i: u64 = 0u64
+    while i < len {
+        let b: u8 = std.ffi.Ptr.from_raw<u8>(ptr + i).read()
+        out.push(b)
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn release_if_nonzero(cf: u64) needs { SecRsaSys } {
+    if cf != 0u64 {
+        SecRsaSys.cf_release(cf)
+    }
+}
+
+/// Owned ephemeral macOS `SecKeyRef` RSA-2048 keypair for Discord Remote Auth v2.
+pub linear struct RsaKeyPair {
+    priv priv_key: u64
+    priv pub_key: u64
+}
+
+/// Generates a fresh ephemeral 2048-bit RSA keypair via macOS `SecKeyCreateRandomKey`.
+pub fn RsaKeyPair.generate() -> RsaKeyPair needs { SecRsaSys, std.Unsafe } fails { dante.ports.NetError } {
+    let kcb: u64 = SecRsaSys.cf_key_callbacks().raw()
+    let vcb: u64 = SecRsaSys.cf_val_callbacks().raw()
+    let params: u64 = SecRsaSys.cf_dict_create_mutable(0u64, 2i64, kcb, vcb)
+    if params == 0u64 {
+        fail dante.ports.NetError { status: 0u16, message: "CFDictionaryCreateMutable failed" }
+    }
+    defer SecRsaSys.cf_release(params)
+
+    let key_type_k: u64 = SecRsaSys.sec_attr_key_type_sym().read()
+    let key_type_v: u64 = SecRsaSys.sec_attr_key_type_rsa_sym().read()
+    let key_bits_k: u64 = SecRsaSys.sec_attr_key_size_bits_sym().read()
+
+    let bits_val: i32 = RSA_KEY_BITS
+    let bits_num: u64 = SecRsaSys.cf_number_create_i32(0u64, CF_NUMBER_SINT32_TYPE, mut bits_val)
+    if bits_num == 0u64 {
+        fail dante.ports.NetError { status: 0u16, message: "CFNumberCreate failed for RSA key size" }
+    }
+    defer SecRsaSys.cf_release(bits_num)
+
+    SecRsaSys.cf_dict_set_value(params, key_type_k, key_type_v)
+    SecRsaSys.cf_dict_set_value(params, key_bits_k, bits_num)
+
+    let err_ref: u64 = 0u64
+    let priv_key: u64 = SecRsaSys.sec_key_create_random_key(params, mut err_ref)
+    release_if_nonzero(err_ref)
+    if priv_key == 0u64 {
+        fail dante.ports.NetError { status: 0u16, message: "SecKeyCreateRandomKey failed for RSA-2048" }
+    }
+
+    let pub_key: u64 = SecRsaSys.sec_key_copy_public_key(priv_key)
+    if pub_key == 0u64 {
+        SecRsaSys.cf_release(priv_key)
+        fail dante.ports.NetError { status: 0u16, message: "SecKeyCopyPublicKey failed" }
+    }
+
+    RsaKeyPair { priv_key, pub_key }
+}
+
+/// Exports the public key as standard base64-encoded X.509 `SubjectPublicKeyInfo` DER.
+pub fn RsaKeyPair.spki_der_base64(kp: RsaKeyPair) -> str needs { SecRsaSys, std.Unsafe } fails { dante.ports.NetError } {
+    let err_ref: u64 = 0u64
+    let ext_data: u64 = SecRsaSys.sec_key_copy_external_representation(kp.pub_key, mut err_ref)
+    release_if_nonzero(err_ref)
+    if ext_data == 0u64 {
+        fail dante.ports.NetError { status: 0u16, message: "SecKeyCopyExternalRepresentation failed" }
+    }
+    defer SecRsaSys.cf_release(ext_data)
+
+    let pkcs1: Vec<u8> = cf_data_to_vec(ext_data)
+    if pkcs1.is_empty() {
+        fail dante.ports.NetError { status: 0u16, message: "exported RSA public key is empty" }
+    }
+    let spki: Vec<u8> = wrap_pkcs1_rsa_pub_to_spki(pkcs1.view_of())
+    std.enc.base64_str(spki.view_of(), .Standard)
+}
+
+/// Encrypts `plaintext` with the public key using RSA-OAEP-SHA256.
+pub fn RsaKeyPair.encrypt_oaep_sha256(
+    kp: RsaKeyPair,
+    plaintext: [u8],
+) -> Vec<u8> needs { SecRsaSys, std.Unsafe } fails { dante.ports.NetError } {
+    let in_data: u64 = cf_data_from_slice(plaintext)
+    if in_data == 0u64 {
+        fail dante.ports.NetError { status: 0u16, message: "CFDataCreate failed for plaintext" }
+    }
+    defer SecRsaSys.cf_release(in_data)
+
+    let alg: u64 = SecRsaSys.sec_alg_oaep_sha256_sym().read()
+    let err_ref: u64 = 0u64
+    let out_data: u64 = SecRsaSys.sec_key_create_encrypted_data(kp.pub_key, alg, in_data, mut err_ref)
+    release_if_nonzero(err_ref)
+    if out_data == 0u64 {
+        fail dante.ports.NetError { status: 0u16, message: "SecKeyCreateEncryptedData (OAEP-SHA256) failed" }
+    }
+    defer SecRsaSys.cf_release(out_data)
+
+    cf_data_to_vec(out_data)
+}
+
+/// Decrypts `ciphertext` with the private key using RSA-OAEP-SHA256.
+pub fn RsaKeyPair.decrypt_oaep_sha256(
+    kp: RsaKeyPair,
+    ciphertext: [u8],
+) -> Vec<u8> needs { SecRsaSys, std.Unsafe } fails { dante.ports.NetError } {
+    let in_data: u64 = cf_data_from_slice(ciphertext)
+    if in_data == 0u64 {
+        fail dante.ports.NetError { status: 0u16, message: "CFDataCreate failed for ciphertext" }
+    }
+    defer SecRsaSys.cf_release(in_data)
+
+    let alg: u64 = SecRsaSys.sec_alg_oaep_sha256_sym().read()
+    let err_ref: u64 = 0u64
+    let out_data: u64 = SecRsaSys.sec_key_create_decrypted_data(kp.priv_key, alg, in_data, mut err_ref)
+    release_if_nonzero(err_ref)
+    if out_data == 0u64 {
+        fail dante.ports.NetError { status: 0u16, message: "SecKeyCreateDecryptedData (OAEP-SHA256) failed" }
+    }
+    defer SecRsaSys.cf_release(out_data)
+
+    cf_data_to_vec(out_data)
+}
+
+/// Releases both underlying `SecKeyRef` handles.
+pub fn RsaKeyPair.close(move kp: RsaKeyPair) needs { SecRsaSys } {
+    let RsaKeyPair { priv_key, pub_key } = move kp
+    release_if_nonzero(pub_key)
+    release_if_nonzero(priv_key)
+}

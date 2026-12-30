@@ -1,0 +1,7 @@
+Package {
+    name: "dante.ports"
+    caps: []
+    deps: [
+        Dep { name: "dante.model" }
+    ]
+}

@@ -1,0 +1,498 @@
+/// Discord authentication helpers, secure Keychain token storage, and REST v10 client
+/// for Dante (`namespace dante.auth`).
+namespace dante.auth
+
+/// Keychain service identifier used by `KeychainTokenStore`.
+pub const KEYCHAIN_SERVICE: str = "app.dante.discord"
+
+/// Keychain account identifier used by `KeychainTokenStore`.
+pub const KEYCHAIN_ACCOUNT: str = "default"
+
+/// Discord REST API v10 base URL.
+pub const DISCORD_API_BASE: str = "https://discord.com/api/v10"
+
+/// Discord CDN base URL for user avatars and guild icons.
+pub const DISCORD_CDN_BASE: str = "https://cdn.discordapp.com"
+
+/// User-Agent header sent on all Discord REST v10 requests.
+pub const DANTE_USER_AGENT: str = "Dante/0.1 (macOS; Blood)"
+
+priv const PREFIX_USER: str = "user:"
+priv const PREFIX_BOT: str = "bot:"
+
+/// Formats the HTTP `Authorization` header value for a Discord token.
+///
+/// Bot tokens are prefixed with `"Bot "`; user tokens are sent raw.
+pub fn auth_header_value(token: str, kind: dante.model.TokenKind) -> str {
+    match kind {
+        .Bot => "Bot $token"
+        .User => token.clone()
+    }
+}
+
+/// Computes the Discord CDN avatar URL for a user.
+///
+/// Uses `.gif` for animated hashes (`a_*`), `.png` for static hashes, and falls back to
+/// Discord's default embed avatar `(snowflake_u64 >> 22) % 6` when `avatar_hash` is empty.
+pub fn avatar_url(user_id: str, avatar_hash: str, size: u32) -> str {
+    if !avatar_hash.is_empty() {
+        let ext: str = if avatar_hash.starts_with("a_") { "gif" } else { "png" }
+        let sz: u32 = if size == 0u32 { 128u32 } else { size }
+        "$DISCORD_CDN_BASE/avatars/$user_id/$avatar_hash.$ext?size=$sz"
+    } else {
+        let uid: u64 = std.num.parse_u64(user_id) ?? 0u64
+        let idx: u64 = (uid >> 22u64) % 6u64
+        "$DISCORD_CDN_BASE/embed/avatars/$idx.png"
+    }
+}
+
+/// Computes the Discord CDN PNG icon URL for a guild (server), or `.None` if the server has no custom icon.
+pub fn guild_icon_url(guild_id: str, icon_hash: str, size: u32) -> Option<str> {
+    if guild_id.is_empty() || icon_hash.is_empty() {
+        return .None
+    }
+    let sz: u32 = if size == 0u32 { 64u32 } else { size }
+    .Some("$DISCORD_CDN_BASE/icons/$guild_id/$icon_hash.png?size=$sz")
+}
+
+priv fn cred_error_message(err: ui.desktop.CredentialError) -> str {
+    match err {
+        .NotFound => "credential not found"
+        .InvalidKey => "invalid keychain key"
+        .InvalidSecret => "invalid credential secret"
+        .AccessDenied => "keychain access denied"
+        .Unsupported => "keychain storage unsupported"
+        .Failed => "keychain operation failed"
+    }
+}
+
+priv fn encode_stored_secret(cred: dante.ports.StoredCredential) -> Vec<u8> fails { dante.ports.StoreError } {
+    let raw: str = cred.token.expose().to_owned()
+    defer std.text.zeroize(mut raw)
+    if raw.is_empty() {
+        fail dante.ports.StoreError { message: "token cannot be empty" }
+    }
+    let prefix: str = match cred.kind {
+        .User => PREFIX_USER
+        .Bot => PREFIX_BOT
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + raw.len())
+    buf.push_str(prefix)
+    buf.push_str(raw)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn decode_stored_secret(move raw_bytes: Vec<u8>) -> dante.ports.StoredCredential fails { dante.ports.StoreError } {
+    defer std.crypto.Wipe.wipe_in_place(mut raw_bytes)
+    let text: str = try {
+        std.text.from_utf8_slice(raw_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail dante.ports.StoreError { message: "stored credential is not valid UTF-8" }
+    }
+    defer std.text.zeroize(mut text)
+    if text.starts_with(PREFIX_USER) {
+        let tok: str = text[PREFIX_USER.len()..text.len()].clone()
+        if tok.is_empty() {
+            fail dante.ports.StoreError { message: "stored user token is empty" }
+        }
+        return dante.ports.StoredCredential {
+            token: std.Redacted.new<str>(move tok),
+            kind: .User,
+        }
+    }
+    if text.starts_with(PREFIX_BOT) {
+        let tok: str = text[PREFIX_BOT.len()..text.len()].clone()
+        if tok.is_empty() {
+            fail dante.ports.StoreError { message: "stored bot token is empty" }
+        }
+        return dante.ports.StoredCredential {
+            token: std.Redacted.new<str>(move tok),
+            kind: .Bot,
+        }
+    }
+    fail dante.ports.StoreError { message: "stored credential missing token kind prefix" }
+}
+
+/// Persistent macOS Keychain-backed `TokenStore` layered over `ui.desktop.CredentialHost`.
+///
+/// Stores a `"user:"` or `"bot:"` prefix followed by the raw token under
+/// `service = "app.dante.discord"`, `account = "default"`. Never logs raw tokens and
+/// zeroizes intermediate secret buffers on exit.
+pub layer KeychainTokenStore: dante.ports.TokenStore needs { ui.desktop.CredentialHost } {
+    fn save(cred: dante.ports.StoredCredential) fails { dante.ports.StoreError } {
+        let payload: Vec<u8> = encode_stored_secret(cred)?
+        defer std.crypto.Wipe.wipe_in_place(mut payload)
+        try {
+            ui.desktop.CredentialHost.set(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, payload.view_of())?
+        } catch {
+            err => fail dante.ports.StoreError { message: cred_error_message(err) }
+        }
+    }
+
+    fn load() -> Option<dante.ports.StoredCredential> fails { dante.ports.StoreError } {
+        let raw_opt: Option<Vec<u8>> = try {
+            .Some(ui.desktop.CredentialHost.get(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)?)
+        } catch {
+            ui.desktop.CredentialError.NotFound => .None
+            err => fail dante.ports.StoreError { message: cred_error_message(err) }
+        }
+        match move raw_opt {
+            .None => .None
+            .Some(raw_bytes) => .Some(decode_stored_secret(move raw_bytes)?)
+        }
+    }
+
+    fn clear() fails { dante.ports.StoreError } {
+        let _removed: bool = try {
+            ui.desktop.CredentialHost.delete(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)?
+            true
+        } catch {
+            ui.desktop.CredentialError.NotFound => false
+            err => fail dante.ports.StoreError { message: cred_error_message(err) }
+        }
+    }
+}
+
+priv struct MemoryTokenEntry {
+    priv raw: str
+    priv kind: dante.model.TokenKind
+}
+
+priv fn wipe_memory_token(mut opt: Option<MemoryTokenEntry>) {
+    if opt.take() is .Some(entry) {
+        let MemoryTokenEntry { raw, kind: _ } = move entry
+        std.text.zeroize(mut raw)
+    }
+}
+
+priv fn release_memory_token_state(move state: Shared<Mutex<Option<MemoryTokenEntry>>>) {
+    Shared.release_mutex_with(move state) { move opt =>
+        wipe_memory_token(mut opt)
+    }
+}
+
+/// Pure in-memory `TokenStore` layer for deterministic unit tests (zero ambient services).
+///
+/// Overwritten, cleared, and scope-exiting tokens are zeroized in place before drop.
+pub layer MemoryTokenStore: dante.ports.TokenStore {
+    let state: Shared<Mutex<Option<MemoryTokenEntry>>> = Shared.new_mutex(Option<MemoryTokenEntry>.None)
+    defer release_memory_token_state(move state)
+
+    fn save(cred: dante.ports.StoredCredential) fails { dante.ports.StoreError } {
+        let raw: str = cred.token.expose().to_owned()
+        if raw.is_empty() {
+            std.text.zeroize(mut raw)
+            fail dante.ports.StoreError { message: "token cannot be empty" }
+        }
+        let kind: dante.model.TokenKind = cred.kind
+        state.with_mutex { mut slot =>
+            wipe_memory_token(mut slot)
+            slot = .Some(MemoryTokenEntry { raw: move raw, kind })
+        }
+    }
+
+    fn load() -> Option<dante.ports.StoredCredential> fails { dante.ports.StoreError } {
+        state.with_mutex { mut slot =>
+            match slot {
+                .None => .None
+                .Some(entry) => .Some(dante.ports.StoredCredential {
+                    token: std.Redacted.new<str>(entry.raw.clone()),
+                    kind: entry.kind,
+                })
+            }
+        }
+    }
+
+    fn clear() fails { dante.ports.StoreError } {
+        state.with_mutex { mut slot =>
+            wipe_memory_token(mut slot)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure JSON parsers over `std.json.Cursor`
+// ---------------------------------------------------------------------------
+
+priv fn json_net_error(context: str, err: std.json.Bad) -> dante.ports.NetError {
+    let at: u64 = err.at
+    let field_part: str = match err.field {
+        .Some(f) => " field '$f'"
+        .None => ""
+    }
+    dante.ports.NetError {
+        status: 0u16,
+        message: "$context: invalid JSON$field_part at byte $at (expected ${err.expected})",
+    }
+}
+
+/// Parses a Discord `User` JSON object (`GET /users/@me`) into `dante.model.AccountUser`.
+pub fn parse_account_user(raw: str) -> dante.model.AccountUser fails { dante.ports.NetError } {
+    let bytes: [u8] = raw
+    let c: std.json.Cursor = std.json.Cursor.new(bytes)
+    try {
+        let id: str = c.field("id")?.as_str()?
+        let username: str = c.field("username")?.as_str()?
+        let global_name: Option<str> = c.opt_str("global_name")?
+        let display_name: str = match move global_name {
+            .Some(g) => if g.is_empty() { username.clone() } else { g }
+            .None => username.clone()
+        }
+        let avatar_hash: str = c.str_or("avatar", "")?
+        dante.model.AccountUser {
+            id,
+            username,
+            display_name,
+            avatar_hash,
+        }
+    } catch {
+        err => fail json_net_error("parse_account_user", err)
+    }
+}
+
+/// Parses a Discord `PartialGuild[]` JSON array (`GET /users/@me/guilds`) into `Vec<GuildInfo>`.
+pub fn parse_guilds(raw: str) -> Vec<dante.model.GuildInfo> fails { dante.ports.NetError } {
+    let bytes: [u8] = raw
+    let c: std.json.Cursor = std.json.Cursor.new(bytes)
+    let out: Vec<dante.model.GuildInfo> = []
+    try {
+        loop {
+            let .Some(elem) = c.next_elem()? else { break }
+            let id: str = elem.field("id")?.as_str()?
+            let name: str = elem.field("name")?.as_str()?
+            let icon_hash: str = elem.str_or("icon", "")?
+            out.push(dante.model.GuildInfo { id, name, icon_hash })
+        }
+    } catch {
+        err => fail json_net_error("parse_guilds", err)
+    }
+    out
+}
+
+/// Parses a Discord `Channel[]` JSON array (`GET /guilds/{id}/channels`) and filters for
+/// voice (`type == 2`) and stage voice (`type == 13`) channels.
+pub fn parse_guild_voice_channels(
+    raw: str,
+    guild_id: str,
+    guild_name: str,
+) -> Vec<dante.model.VoiceChannelInfo> fails { dante.ports.NetError } {
+    let bytes: [u8] = raw
+    let c: std.json.Cursor = std.json.Cursor.new(bytes)
+    let out: Vec<dante.model.VoiceChannelInfo> = []
+    try {
+        loop {
+            let .Some(elem) = c.next_elem()? else { break }
+            let kind_num: u64 = elem.u64_or("type", 0u64)?
+            let kind: dante.model.VoiceChannelKind = if kind_num == 2u64 {
+                .GuildVoice
+            } else if kind_num == 13u64 {
+                .StageVoice
+            } else {
+                continue
+            }
+            let id: str = elem.field("id")?.as_str()?
+            let name: str = elem.str_or("name", "Voice")?
+            out.push(dante.model.VoiceChannelInfo {
+                id,
+                guild_id: .Some(guild_id.clone()),
+                guild_name: guild_name.clone(),
+                name,
+                kind,
+                active_user_count: 0u32,
+                has_active_call: false,
+            })
+        }
+    } catch {
+        err => fail json_net_error("parse_guild_voice_channels", err)
+    }
+    out
+}
+
+priv fn parse_dm_recipients_label(mut recipients: std.json.Cursor) -> str fails { std.json.Bad } {
+    let names: Vec<str> = []
+    loop {
+        let .Some(u) = recipients.next_elem()? else { break }
+        let username: str = u.str_or("username", "")?
+        let global_name: Option<str> = u.opt_str("global_name")?
+        let label: str = match move global_name {
+            .Some(g) => if g.is_empty() { username } else { g }
+            .None => username
+        }
+        if !label.is_empty() {
+            names.push(move label)
+        }
+    }
+    std.text.join(names, ", ")
+}
+
+/// Parses a Discord `Channel[]` JSON array (`GET /users/@me/channels`) and filters for
+/// direct message (`type == 1`) and group DM (`type == 3`) channels.
+pub fn parse_dm_channels(raw: str) -> Vec<dante.model.VoiceChannelInfo> fails { dante.ports.NetError } {
+    let bytes: [u8] = raw
+    let c: std.json.Cursor = std.json.Cursor.new(bytes)
+    let out: Vec<dante.model.VoiceChannelInfo> = []
+    try {
+        loop {
+            let .Some(elem) = c.next_elem()? else { break }
+            let kind_num: u64 = elem.u64_or("type", 0u64)?
+            let kind: dante.model.VoiceChannelKind = if kind_num == 1u64 {
+                .Dm
+            } else if kind_num == 3u64 {
+                .GroupDm
+            } else {
+                continue
+            }
+            let id: str = elem.field("id")?.as_str()?
+            let explicit_name: str = elem.str_or("name", "")?
+            let name: str = if !explicit_name.is_empty() {
+                explicit_name
+            } else {
+                let from_recipients: str = match elem.opt_field("recipients")? {
+                    .Some(rc) => {
+                        let rc_mut: std.json.Cursor = rc
+                        parse_dm_recipients_label(mut rc_mut)?
+                    }
+                    .None => ""
+                }
+                if !from_recipients.is_empty() {
+                    from_recipients
+                } else {
+                    match kind {
+                        .Dm => "Direct Message"
+                        .GroupDm => "Group DM"
+                        _ => "Call"
+                    }
+                }
+            }
+            out.push(dante.model.VoiceChannelInfo {
+                id,
+                guild_id: .None,
+                guild_name: "",
+                name,
+                kind,
+                active_user_count: 0u32,
+                has_active_call: false,
+            })
+        }
+    } catch {
+        err => fail json_net_error("parse_dm_channels", err)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Live Discord REST v10 layer over `http.Client`
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_snowflake_segment(s: str) -> bool {
+    if s.is_empty() { return false }
+    let bs: [u8] = s
+    for i in 0..bs.len {
+        let ch: u8 = bs[i]
+        if ch == '/' || ch == '?' || ch == '#' || ch == ' ' || ch == '\r' || ch == '\n' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn extract_discord_error_message(body: [u8], status: u16) -> str {
+    if body.len > 0u64 {
+        let c: std.json.Cursor = std.json.Cursor.new(body)
+        let msg_opt: Option<str> = try { c.opt_str("message")? } catch { std.json.Bad { .. } => .None }
+        if msg_opt is .Some(msg) {
+            if !msg.is_empty() {
+                return "HTTP $status: $msg"
+            }
+        }
+    }
+    let reason: str = http.reason(status)
+    if !reason.is_empty() {
+        "HTTP $status $reason"
+    } else {
+        "HTTP $status"
+    }
+}
+
+priv fn discord_rest_get(
+    path: str,
+    token: str,
+    kind: dante.model.TokenKind,
+) -> str needs { http.Client } fails { dante.ports.NetError } {
+    if token.is_empty() {
+        fail dante.ports.NetError { status: 401u16, message: "missing Discord token" }
+    }
+    let url: str = "$DISCORD_API_BASE$path"
+    let auth_val: str = auth_header_value(token, kind)
+    defer std.text.zeroize(mut auth_val)
+
+    let req: http.ClientRequest = try {
+        http.ClientRequest.get(url)
+            .with_header("Authorization", auth_val)?
+            .with_header("User-Agent", DANTE_USER_AGENT)?
+            .with_header("Accept", "application/json")?
+    } catch {
+        _ => fail dante.ports.NetError {
+            status: 0u16,
+            message: "invalid Authorization or request header",
+        }
+    }
+
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        err => {
+            let status: u16 = err.status() ?? 0u16
+            fail dante.ports.NetError {
+                status,
+                message: err.describe(),
+            }
+        }
+    }
+
+    if !resp.is_ok() {
+        let status: u16 = resp.status
+        let msg: str = extract_discord_error_message(resp.bytes(), status)
+        fail dante.ports.NetError { status, message: msg }
+    }
+
+    try {
+        resp.text()?
+    } catch {
+        err => fail dante.ports.NetError {
+            status: resp.status,
+            message: err.describe(),
+        }
+    }
+}
+
+/// Live Discord REST v10 implementation of `dante.ports.DiscordRest` over `http.Client`.
+pub layer DiscordRestLive: dante.ports.DiscordRest needs { http.Client } {
+    fn fetch_me(token: str, kind: dante.model.TokenKind) -> dante.model.AccountUser fails { dante.ports.NetError } {
+        let body: str = discord_rest_get("/users/@me", token, kind)?
+        parse_account_user(body)?
+    }
+
+    fn fetch_guilds(token: str, kind: dante.model.TokenKind) -> Vec<dante.model.GuildInfo> fails { dante.ports.NetError } {
+        let body: str = discord_rest_get("/users/@me/guilds", token, kind)?
+        parse_guilds(body)?
+    }
+
+    fn fetch_guild_voice_channels(
+        token: str,
+        kind: dante.model.TokenKind,
+        guild_id: str,
+        guild_name: str,
+    ) -> Vec<dante.model.VoiceChannelInfo> fails { dante.ports.NetError } {
+        if !is_valid_snowflake_segment(guild_id) {
+            fail dante.ports.NetError { status: 0u16, message: "invalid guild_id" }
+        }
+        let body: str = discord_rest_get("/guilds/$guild_id/channels", token, kind)?
+        parse_guild_voice_channels(body, guild_id, guild_name)?
+    }
+
+    fn fetch_dm_channels(token: str, kind: dante.model.TokenKind) -> Vec<dante.model.VoiceChannelInfo> fails { dante.ports.NetError } {
+        let body: str = discord_rest_get("/users/@me/channels", token, kind)?
+        parse_dm_channels(body)?
+    }
+}

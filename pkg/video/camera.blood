@@ -1,0 +1,466 @@
+namespace dante.video
+
+/// Runtime state of an `AVFoundation` camera capture session.
+@derive(Copy, Eq, Show)
+pub enum CameraStatus {
+    Inactive
+    Running
+    PermissionDenied
+    NoCameraAvailable
+    Failed
+}
+
+// Native CaptureDelegateCtx layout (32 bytes), shared with ScreenCaptureKit delegate:
+//   +0:  table_ptr (u64)
+//   +8:  slot (u64)
+//   +16: session_gen (u64)
+//   +24: frame_count (u64, atomic)
+priv const CAP_CTX_BYTES: u64 = 32u64
+priv const CAP_CTX_TABLE: u64 = 0u64
+priv const CAP_CTX_SLOT: u64 = 8u64
+priv const CAP_CTX_GEN: u64 = 16u64
+priv const CAP_CTX_COUNT: u64 = 24u64
+
+priv const AV_AUTH_RESTRICTED: i64 = 1i64
+priv const AV_AUTH_DENIED: i64 = 2i64
+
+/// AVFoundation + Foundation + libdispatch FFI bindings.
+pub extern service AvSys {
+    fn cf_retain_id(obj: objc.Id<objc.AnyObj>) -> u64 = "CFRetain"
+    fn dispatch_queue_create(label: std.ffi.CStr, attr: u64) -> u64 = "dispatch_queue_create"
+    fn dispatch_release(obj: u64) = "dispatch_release"
+
+    @c_symbol("dante_av_sample_cb")
+    fn av_sample_cb_fn() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, u64, u64, u64) -> ()>
+
+    @objc_class("NSObject")
+    fn nsobject_cls() -> objc.ObjcClass
+    @objc_class("NSString")
+    fn nsstring_cls() -> objc.ObjcClass
+    @objc_class("NSNumber")
+    fn nsnumber_cls() -> objc.ObjcClass
+    @objc_class("NSDictionary")
+    fn nsdict_cls() -> objc.ObjcClass
+    @objc_class("AVCaptureDevice")
+    fn av_device_cls() -> objc.ObjcClass
+    @objc_class("AVCaptureDeviceInput")
+    fn av_input_cls() -> objc.ObjcClass
+    @objc_class("AVCaptureSession")
+    fn av_session_cls() -> objc.ObjcClass
+    @objc_class("AVCaptureVideoDataOutput")
+    fn av_output_cls() -> objc.ObjcClass
+
+    @objc("new")
+    fn objc_new(cls: objc.ObjcClass) -> objc.Retained<objc.AnyObj>
+    @objc("stringWithUTF8String:")
+    fn nsstring_utf8(cls: objc.ObjcClass, s: std.ffi.CStr) -> objc.Id<objc.NsString>
+    @objc("UTF8String")
+    fn nsstring_to_str(s: objc.Id<objc.AnyObj>) -> Option<str>
+    @objc("numberWithUnsignedInt:")
+    fn nsnumber_u32(cls: objc.ObjcClass, val: u32) -> objc.Id<objc.AnyObj>
+    @objc("dictionaryWithObject:forKey:")
+    fn nsdict_single(cls: objc.ObjcClass, val: objc.Id<objc.AnyObj>, key: u64) -> objc.Id<objc.AnyObj>
+    @objc("count")
+    fn nsarray_count(arr: objc.Id<objc.AnyObj>) -> u64
+    @objc("objectAtIndex:")
+    fn nsarray_at(arr: objc.Id<objc.AnyObj>, idx: u64) -> objc.Id<objc.AnyObj>
+
+    @objc("authorizationStatusForMediaType:")
+    fn av_auth_status(cls: objc.ObjcClass, media_type: objc.Id<objc.NsString>) -> i64
+    @objc("devicesWithMediaType:")
+    fn av_devices(cls: objc.ObjcClass, media_type: objc.Id<objc.NsString>) -> Option<objc.Id<objc.AnyObj>>
+    @objc("defaultDeviceWithMediaType:")
+    fn av_default_device(cls: objc.ObjcClass, media_type: objc.Id<objc.NsString>) -> Option<objc.Id<objc.AnyObj>>
+    @objc("localizedName")
+    fn av_localized_name(dev: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>
+    @objc("uniqueID")
+    fn av_unique_id(dev: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>
+
+    @objc("deviceInputWithDevice:error:")
+    fn av_input_from_dev(cls: objc.ObjcClass, dev: objc.Id<objc.AnyObj>, err_out: u64) -> Option<objc.Id<objc.AnyObj>>
+    @objc("canAddInput:")
+    fn av_can_add_input(sess: objc.Id<objc.AnyObj>, inp: objc.Id<objc.AnyObj>) -> u8
+    @objc("addInput:")
+    fn av_add_input(sess: objc.Id<objc.AnyObj>, inp: objc.Id<objc.AnyObj>)
+    @objc("canAddOutput:")
+    fn av_can_add_output(sess: objc.Id<objc.AnyObj>, out: objc.Id<objc.AnyObj>) -> u8
+    @objc("addOutput:")
+    fn av_add_output(sess: objc.Id<objc.AnyObj>, out: objc.Id<objc.AnyObj>)
+    @objc("setVideoSettings:")
+    fn av_set_video_settings(out: objc.Id<objc.AnyObj>, dict: objc.Id<objc.AnyObj>)
+    @objc("setAlwaysDiscardsLateVideoFrames:")
+    fn av_set_discards_late(out: objc.Id<objc.AnyObj>, flag: u8)
+    @objc("setSampleBufferDelegate:queue:")
+    fn av_set_delegate(out: objc.Id<objc.AnyObj>, delegate: objc.Id<objc.AnyObj>, queue: u64)
+    @objc("setSampleBufferDelegate:queue:")
+    fn av_clear_delegate(out: objc.Id<objc.AnyObj>, nil_delegate: u64, nil_queue: u64)
+    @objc("startRunning")
+    fn av_start_running(sess: objc.Id<objc.AnyObj>)
+    @objc("stopRunning")
+    fn av_stop_running(sess: objc.Id<objc.AnyObj>)
+    @objc("isRunning")
+    fn av_is_running(sess: objc.Id<objc.AnyObj>) -> u8
+}
+
+/// Convert an optional autoreleased `NSString` `Id` to a Blood `str` and end the autoreleased handle.
+pub fn consume_nsstring(move maybe_s: Option<objc.Id<objc.AnyObj>>) -> str needs { AvSys, objc.AutoreleasePool } {
+    match maybe_s {
+        .Some(s) => {
+            let out = AvSys.nsstring_to_str(s) ?? ""
+            objc.end_autoreleased(move s)
+            out
+        }
+        .None => ""
+    }
+}
+
+/// Objective-C IMP for `DanteAvSampleDelegate` (`captureOutput:didOutputSampleBuffer:fromConnection:`).
+/// Extracts the `CVPixelBuffer` from `sampleBuffer` and publishes directly into `FrameMailbox`.
+@c_fn("dante_av_sample_cb")
+pub fn dante_av_sample_cb(
+    this: std.ffi.Ptr<u8>,
+    _cmd: objc.ObjcSel,
+    _output: u64,
+    sample_buffer: u64,
+    _connection: u64,
+) {
+    if this.is_null() || sample_buffer == 0u64 {
+        return ()
+    }
+    provide { CvSys, VtSys, objc.ClassRuntime, std.Unsafe } {
+        let ctx_ptr = objc.with_receiver<u64>(this, |obj: objc.Id<objc.AnyObj>| -> u64 {
+            let .Some(cls) = objc.object_class<objc.AnyObj>(obj) else { return 0u64 }
+            let .Some(iv) = objc.class_ivar(cls, "_ctx") else { return 0u64 }
+            objc.ivar_get<u64, objc.AnyObj>(obj, iv)
+        })
+        if ctx_ptr == 0u64 {
+            return ()
+        }
+        let pb = VtSys.cm_sample_get_image_buf(sample_buffer)
+        if pb == 0u64 {
+            return ()
+        }
+        let table_ptr = CvSys.atomic_load_8(ctx_ptr + CAP_CTX_TABLE, 2i32)
+        if table_ptr == 0u64 {
+            return ()
+        }
+        let slot = mem_read_u64(ctx_ptr + CAP_CTX_SLOT).to_u32()
+        let gen = mem_read_u64(ctx_ptr + CAP_CTX_GEN)
+        let ok = mailbox_publish_raw(table_ptr, slot, gen, pb, 0u64)
+        if ok {
+            let prev = CvSys.atomic_load_8(ctx_ptr + CAP_CTX_COUNT, 0i32)
+            CvSys.atomic_store_8(ctx_ptr + CAP_CTX_COUNT, prev + 1u64, 3i32)
+        }
+    }
+}
+
+/// Ensure the pure-Blood Objective-C delegate class `DanteAvSampleDelegate` is registered.
+priv fn ensure_av_delegate_class() -> Option<objc.ObjcClass> needs { AvSys, objc.Runtime, objc.ClassRuntime, std.Unsafe } {
+    let cname = std.ffi.cstr_static("DanteAvSampleDelegate")
+    if objc.Runtime.get_class(cname) is .Some(existing) {
+        return .Some(existing)
+    }
+    let super_cls = AvSys.nsobject_cls()
+    match objc.allocate_class(super_cls, "DanteAvSampleDelegate") {
+        .Ok(b) => {
+            let _ = objc.add_ivar(mut b, "_ctx", 8u64, 8u64, objc.ENC_U64)
+            let sel = objc.Runtime.sel_register(std.ffi.cstr_static("captureOutput:didOutputSampleBuffer:fromConnection:"))
+            match objc.Imp.from_c_fn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, u64, u64, u64) -> ()>(AvSys.av_sample_cb_fn()) {
+                .Some(imp) => {
+                    let _ = objc.add_method(mut b, sel, imp, "v@:@^v@")
+                }
+                .None => ()
+            }
+            let registered = objc.register_class(move b)
+            .Some(registered)
+        }
+        .Err(_) => objc.Runtime.get_class(cname)
+    }
+}
+
+/// Enumerate available macOS video capture devices via `AVFoundation`.
+pub fn list_cameras() -> Vec<dante.model.CameraDeviceInfo> needs { AvSys, objc.AutoreleasePool } {
+    objc.with_autorelease_pool<Vec<dante.model.CameraDeviceInfo>>(|| -> Vec<dante.model.CameraDeviceInfo> {
+        let out: Vec<dante.model.CameraDeviceInfo> = []
+        let media_type = AvSys.nsstring_utf8(AvSys.nsstring_cls(), std.ffi.cstr_static("vide"))
+        defer objc.end_autoreleased(move media_type)
+
+        let dev_cls = AvSys.av_device_cls()
+        let default_uid = match AvSys.av_default_device(dev_cls, media_type) {
+            .Some(d) => {
+                let uid = consume_nsstring(move AvSys.av_unique_id(d))
+                objc.end_autoreleased(move d)
+                uid
+            }
+            .None => ""
+        }
+
+        match AvSys.av_devices(dev_cls, media_type) {
+            .Some(arr) => {
+                let n = AvSys.nsarray_count(arr)
+                let i = 0u64
+                while i < n {
+                    let dev = AvSys.nsarray_at(arr, i)
+                    let uid = consume_nsstring(move AvSys.av_unique_id(dev))
+                    let name = consume_nsstring(move AvSys.av_localized_name(dev))
+                    objc.end_autoreleased(move dev)
+                    if uid.len() > 0u64 || name.len() > 0u64 {
+                        let is_default = uid.len() > 0u64 && uid == default_uid
+                        out.push(dante.model.CameraDeviceInfo {
+                            uid,
+                            name,
+                            is_default,
+                        })
+                    }
+                    i = i + 1u64
+                }
+                objc.end_autoreleased(move arr)
+            }
+            .None => ()
+        }
+        out
+    })
+}
+
+/// Active AVFoundation camera capture session publishing `32BGRA` frames into `FrameMailbox`.
+pub struct CameraCapture {
+    pub status: CameraStatus
+    pub device_uid: str
+    pub slot: u32
+    pub session_gen: u64
+    priv session_raw: u64
+    priv output_raw: u64
+    priv delegate_raw: u64
+    priv queue_raw: u64
+    priv ctx_ptr: u64
+}
+
+pub fn CameraCapture.inactive(slot: u32, session_gen: u64, status: CameraStatus) -> CameraCapture {
+    CameraCapture {
+        status,
+        device_uid: "",
+        slot,
+        session_gen,
+        session_raw: 0u64,
+        output_raw: 0u64,
+        delegate_raw: 0u64,
+        queue_raw: 0u64,
+        ctx_ptr: 0u64,
+    }
+}
+
+/// Number of camera frames published into `FrameMailbox` so far.
+pub fn CameraCapture.captured_frames(cap: CameraCapture) -> u64 needs { CvSys } {
+    if cap.ctx_ptr == 0u64 { return 0u64 }
+    CvSys.atomic_load_8(cap.ctx_ptr + CAP_CTX_COUNT, 2i32)
+}
+
+/// Start capturing from `preferred_uid` (or the default camera if empty/not found),
+/// publishing `kCVPixelFormatType_32BGRA` frames into `mailbox` at `SLOT_LOCAL_CAMERA`.
+/// Reports `.PermissionDenied` or `.NoCameraAvailable` gracefully instead of failing hard.
+pub fn CameraCapture.start(
+    preferred_uid: str,
+    mailbox: FrameMailbox,
+    session_gen: u64,
+) -> CameraCapture needs { CvSys, AvSys, objc.Runtime, objc.ObjcArc, objc.AutoreleasePool, objc.ClassRuntime, std.Unsafe } {
+    let slot = SLOT_LOCAL_CAMERA
+    if mailbox.raw_table() == 0u64 {
+        return CameraCapture.inactive(slot, session_gen, .Failed)
+    }
+
+    objc.with_autorelease_pool<CameraCapture>(|| -> CameraCapture {
+        let media_type = AvSys.nsstring_utf8(AvSys.nsstring_cls(), std.ffi.cstr_static("vide"))
+        defer objc.end_autoreleased(move media_type)
+
+        let dev_cls = AvSys.av_device_cls()
+        let auth = AvSys.av_auth_status(dev_cls, media_type)
+        if auth == AV_AUTH_RESTRICTED || auth == AV_AUTH_DENIED {
+            return CameraCapture.inactive(slot, session_gen, .PermissionDenied)
+        }
+
+        // Resolve requested camera UID or fall back to default video device
+        let chosen_raw = 0u64
+        let chosen_uid = ""
+        if preferred_uid.len() > 0u64 {
+            match AvSys.av_devices(dev_cls, media_type) {
+                .Some(arr) => {
+                    let n = AvSys.nsarray_count(arr)
+                    let i = 0u64
+                    while i < n && chosen_raw == 0u64 {
+                        let dev = AvSys.nsarray_at(arr, i)
+                        let uid = consume_nsstring(move AvSys.av_unique_id(dev))
+                        if uid == preferred_uid {
+                            chosen_raw = AvSys.cf_retain_id(dev)
+                            chosen_uid = uid
+                        }
+                        objc.end_autoreleased(move dev)
+                        i = i + 1u64
+                    }
+                    objc.end_autoreleased(move arr)
+                }
+                .None => ()
+            }
+        }
+        if chosen_raw == 0u64 {
+            match AvSys.av_default_device(dev_cls, media_type) {
+                .Some(dev) => {
+                    chosen_uid = consume_nsstring(move AvSys.av_unique_id(dev))
+                    chosen_raw = AvSys.cf_retain_id(dev)
+                    objc.end_autoreleased(move dev)
+                }
+                .None => ()
+            }
+        }
+        if chosen_raw == 0u64 {
+            return CameraCapture.inactive(slot, session_gen, .NoCameraAvailable)
+        }
+
+        let .Some(del_cls) = ensure_av_delegate_class() else {
+            CvSys.cf_release(chosen_raw)
+            return CameraCapture.inactive(slot, session_gen, .Failed)
+        }
+
+        // Allocate native context for the delegate callback
+        let ctx_ptr = CvSys.calloc(1u64, CAP_CTX_BYTES)
+        if ctx_ptr == 0u64 {
+            CvSys.cf_release(chosen_raw)
+            return CameraCapture.inactive(slot, session_gen, .Failed)
+        }
+        mem_write_u64(ctx_ptr + CAP_CTX_TABLE, mailbox.raw_table())
+        mem_write_u64(ctx_ptr + CAP_CTX_SLOT, slot.to_u64())
+        mem_write_u64(ctx_ptr + CAP_CTX_GEN, session_gen)
+        CvSys.atomic_store_8(ctx_ptr + CAP_CTX_COUNT, 0u64, 3i32)
+
+        // Create AVCaptureDeviceInput
+        let err_box = CvSys.calloc(1u64, 8u64)
+        let input_raw = objc.with_receiver<u64>(std.ffi.Ptr.from_raw<u8>(chosen_raw), |dev_id: objc.Id<objc.AnyObj>| -> u64 {
+            match AvSys.av_input_from_dev(AvSys.av_input_cls(), dev_id, err_box) {
+                .Some(inp) => {
+                    let r = AvSys.cf_retain_id(inp)
+                    objc.end_autoreleased(move inp)
+                    r
+                }
+                .None => 0u64
+            }
+        })
+        CvSys.free(err_box)
+        CvSys.cf_release(chosen_raw)
+
+        if input_raw == 0u64 {
+            CvSys.free(ctx_ptr)
+            return CameraCapture.inactive(slot, session_gen, .PermissionDenied)
+        }
+
+        // Create AVCaptureSession, AVCaptureVideoDataOutput, delegate, and serial GCD queue
+        let sess_obj = AvSys.objc_new(AvSys.av_session_cls())
+        let session_raw = objc.with_id<objc.AnyObj, u64>(sess_obj, |id: objc.Id<objc.AnyObj>| -> u64 { AvSys.cf_retain_id(id) })
+        objc.release<objc.AnyObj>(move sess_obj)
+
+        let out_obj = AvSys.objc_new(AvSys.av_output_cls())
+        let output_raw = objc.with_id<objc.AnyObj, u64>(out_obj, |id: objc.Id<objc.AnyObj>| -> u64 { AvSys.cf_retain_id(id) })
+        objc.release<objc.AnyObj>(move out_obj)
+
+        let del_obj = AvSys.objc_new(del_cls)
+        let delegate_raw = objc.with_id<objc.AnyObj, u64>(del_obj, |id: objc.Id<objc.AnyObj>| -> u64 {
+            if objc.class_ivar(del_cls, "_ctx") is .Some(iv) {
+                objc.ivar_set<u64, objc.AnyObj>(id, iv, ctx_ptr)
+            }
+            AvSys.cf_retain_id(id)
+        })
+        objc.release<objc.AnyObj>(move del_obj)
+
+        let queue_raw = AvSys.dispatch_queue_create(std.ffi.cstr_static("com.dante.video.camera"), 0u64)
+
+        // Configure output for kCVPixelFormatType_32BGRA + discard late frames
+        let wired_ok = objc.with_receiver<bool>(std.ffi.Ptr.from_raw<u8>(session_raw), |sess_id: objc.Id<objc.AnyObj>| -> bool {
+            let added_in = objc.with_receiver<bool>(std.ffi.Ptr.from_raw<u8>(input_raw), |inp_id: objc.Id<objc.AnyObj>| -> bool {
+                if AvSys.av_can_add_input(sess_id, inp_id) != 0u8 {
+                    AvSys.av_add_input(sess_id, inp_id)
+                    true
+                } else {
+                    false
+                }
+            })
+            if !added_in {
+                return false
+            }
+            objc.with_receiver<bool>(std.ffi.Ptr.from_raw<u8>(output_raw), |out_id: objc.Id<objc.AnyObj>| -> bool {
+                let fmt_num = AvSys.nsnumber_u32(AvSys.nsnumber_cls(), PIXEL_FORMAT_BGRA32)
+                let fmt_key = CvSys.cv_pixel_format_key_sym().read()
+                let settings = AvSys.nsdict_single(AvSys.nsdict_cls(), fmt_num, fmt_key)
+                AvSys.av_set_video_settings(out_id, settings)
+                objc.end_autoreleased(move settings)
+                objc.end_autoreleased(move fmt_num)
+                AvSys.av_set_discards_late(out_id, 1u8)
+
+                objc.with_receiver<()>(std.ffi.Ptr.from_raw<u8>(delegate_raw), |del_id: objc.Id<objc.AnyObj>| {
+                    AvSys.av_set_delegate(out_id, del_id, queue_raw)
+                })
+
+                if AvSys.av_can_add_output(sess_id, out_id) != 0u8 {
+                    AvSys.av_add_output(sess_id, out_id)
+                    AvSys.av_start_running(sess_id)
+                    true
+                } else {
+                    false
+                }
+            })
+        })
+        CvSys.cf_release(input_raw)
+
+        if !wired_ok {
+            if queue_raw != 0u64 { AvSys.dispatch_release(queue_raw) }
+            CvSys.cf_release(delegate_raw)
+            CvSys.cf_release(output_raw)
+            CvSys.cf_release(session_raw)
+            CvSys.free(ctx_ptr)
+            return CameraCapture.inactive(slot, session_gen, .Failed)
+        }
+
+        CameraCapture {
+            status: .Running,
+            device_uid: chosen_uid,
+            slot,
+            session_gen,
+            session_raw,
+            output_raw,
+            delegate_raw,
+            queue_raw,
+            ctx_ptr,
+        }
+    })
+}
+
+/// Stop the `AVCaptureSession`, detach the delegate, disarm its context atomically, and release resources.
+pub fn CameraCapture.stop_and_close(move cap: CameraCapture) needs { CvSys, AvSys, std.Unsafe } {
+    if cap.ctx_ptr != 0u64 {
+        CvSys.atomic_store_8(cap.ctx_ptr + CAP_CTX_TABLE, 0u64, 3i32)
+    }
+    if cap.output_raw != 0u64 {
+        objc.with_receiver<()>(std.ffi.Ptr.from_raw<u8>(cap.output_raw), |out_id: objc.Id<objc.AnyObj>| {
+            AvSys.av_clear_delegate(out_id, 0u64, 0u64)
+        })
+    }
+    if cap.session_raw != 0u64 {
+        objc.with_receiver<()>(std.ffi.Ptr.from_raw<u8>(cap.session_raw), |sess_id: objc.Id<objc.AnyObj>| {
+            if AvSys.av_is_running(sess_id) != 0u8 {
+                AvSys.av_stop_running(sess_id)
+            }
+        })
+    }
+    if cap.output_raw != 0u64 {
+        CvSys.cf_release(cap.output_raw)
+    }
+    if cap.session_raw != 0u64 {
+        CvSys.cf_release(cap.session_raw)
+    }
+    if cap.delegate_raw != 0u64 {
+        CvSys.cf_release(cap.delegate_raw)
+    }
+    if cap.queue_raw != 0u64 {
+        AvSys.dispatch_release(cap.queue_raw)
+    }
+    if cap.ctx_ptr != 0u64 {
+        CvSys.free(cap.ctx_ptr)
+    }
+}

@@ -1,0 +1,376 @@
+namespace dante.rtp
+
+/// Result of popping the next scheduled RTP packet from `JitterBuffer`.
+@derive(Eq, Show)
+pub enum JitterPop {
+    Packet(Vec<u8>)
+    Missing
+    Empty
+}
+
+priv struct JitterSlot {
+    pub occupied: bool = false
+    pub seq: u16 = 0
+    pub timestamp: u32 = 0
+    pub payload: Vec<u8> = []
+}
+
+const JITTER_RING_SIZE: u64 = 64
+
+/// Signed 16-bit RTP sequence number difference (`a - b` in `-32768..=32767`).
+/// Positive when `a` is ahead of `b` in modular 16-bit sequence space.
+pub fn seq_diff(a: u16, b: u16) -> i32 {
+    let raw: i32 = a.to_i32() - b.to_i32()
+    if raw > 32767 {
+        raw - 65536
+    } else if raw < -32768 {
+        raw + 65536
+    } else {
+        raw
+    }
+}
+
+priv fn u16_add_mod(a: u16, delta: u16) -> u16 {
+    let sum: u32 = a.to_u32() + delta.to_u32()
+    (sum % 65536u32).to_u16()
+}
+
+priv fn u32_diff_signed(a: u32, b: u32) -> i64 {
+    let diff: i64 = a.to_i64() - b.to_i64()
+    if diff > 2147483647i64 {
+        diff - 4294967296i64
+    } else if diff < -2147483648i64 {
+        diff + 4294967296i64
+    } else {
+        diff
+    }
+}
+
+/// Adaptive 16-bit sequence-reordering RTP jitter buffer with packet-loss tracking
+/// and RFC 3550 §6.4.1 interarrival jitter estimation.
+pub struct JitterBuffer {
+    priv slots: Vec<JitterSlot>
+    priv initialized: bool = false
+    priv primed: bool = false
+    priv next_seq: u16 = 0
+    priv highest_seq: u16 = 0
+    priv buffered: u64 = 0
+    pub min_delay_packets: u64 = 1
+    pub clock_rate_hz: u32 = 48000
+    pub packets_received: u64 = 0
+    pub packets_lost: u64 = 0
+    pub packets_late: u64 = 0
+    priv has_prev_transit: bool = false
+    priv prev_transit: i64 = 0
+    priv jitter_estimate: f64 = 0.0
+    priv synthetic_arrival: u32 = 0
+}
+
+priv fn make_empty_slots() -> Vec<JitterSlot> {
+    let slots: Vec<JitterSlot> = Vec.with_capacity<JitterSlot>(JITTER_RING_SIZE)
+    let i: u64 = 0
+    while i < JITTER_RING_SIZE {
+        slots.push(JitterSlot {})
+        i += 1
+    }
+    slots
+}
+
+/// Create a default audio jitter buffer (48 kHz Opus clock, 1-packet minimum playout depth).
+pub fn JitterBuffer.new() -> JitterBuffer {
+    JitterBuffer { slots: make_empty_slots() }
+}
+
+/// Create a jitter buffer with explicit minimum buffering depth and RTP clock rate (e.g. 48000 or 90000).
+pub fn JitterBuffer.with_config(min_delay_packets: u64, clock_rate_hz: u32) -> JitterBuffer {
+    let rate: u32 = if clock_rate_hz == 0 { 48000 } else { clock_rate_hz }
+    let delay: u64 = if min_delay_packets == 0 { 1 } else if min_delay_packets > 32 { 32 } else { min_delay_packets }
+    JitterBuffer {
+        slots: make_empty_slots()
+        min_delay_packets: delay
+        clock_rate_hz: rate
+    }
+}
+
+pub fn JitterBuffer.reset(mut jb: JitterBuffer) {
+    let i: u64 = 0
+    while i < JITTER_RING_SIZE {
+        jb.slots[i].occupied = false
+        jb.slots[i].payload.clear()
+        i += 1
+    }
+    jb.initialized = false
+    jb.primed = false
+    jb.next_seq = 0
+    jb.highest_seq = 0
+    jb.buffered = 0
+    jb.packets_received = 0
+    jb.packets_lost = 0
+    jb.packets_late = 0
+    jb.has_prev_transit = false
+    jb.prev_transit = 0
+    jb.jitter_estimate = 0.0
+    jb.synthetic_arrival = 0
+}
+
+pub fn JitterBuffer.buffered_len(jb: JitterBuffer) -> u64 {
+    jb.buffered
+}
+
+/// RFC 3550 interarrival jitter in RTP timestamp units.
+pub fn JitterBuffer.jitter_units(jb: JitterBuffer) -> u32 {
+    if jb.jitter_estimate <= 0.0 { 0u32 } else { jb.jitter_estimate.to_u32() }
+}
+
+/// RFC 3550 interarrival jitter converted to milliseconds.
+pub fn JitterBuffer.jitter_ms(jb: JitterBuffer) -> f32 {
+    if jb.clock_rate_hz == 0 {
+        return 0.0f32
+    }
+    ((jb.jitter_estimate * 1000.0) / jb.clock_rate_hz.to_f64()).to_f32()
+}
+
+/// Cumulative packet loss percentage (`0.0..=100.0`).
+pub fn JitterBuffer.loss_pct(jb: JitterBuffer) -> f32 {
+    let total = jb.packets_received + jb.packets_lost
+    if total == 0 {
+        return 0.0f32
+    }
+    ((jb.packets_lost.to_f64() * 100.0) / total.to_f64()).to_f32()
+}
+
+/// Push an RTP packet with an explicit arrival time in RTP timestamp units
+/// (e.g. `arrival_ms * (clock_rate_hz / 1000)` for accurate RFC 3550 jitter).
+pub fn JitterBuffer.push_with_arrival(
+    mut jb: JitterBuffer,
+    seq: u16,
+    ts: u32,
+    arrival_ts_units: u32,
+    move payload: Vec<u8>,
+) {
+    // Update RFC 3550 §6.4.1 interarrival jitter estimator.
+    let transit = u32_diff_signed(arrival_ts_units, ts)
+    if jb.has_prev_transit {
+        let d_i64 = transit - jb.prev_transit
+        let abs_d: f64 = if d_i64 < 0 { (-d_i64).to_f64() } else { d_i64.to_f64() }
+        jb.jitter_estimate = jb.jitter_estimate + (abs_d - jb.jitter_estimate) / 16.0
+    } else {
+        jb.has_prev_transit = true
+    }
+    jb.prev_transit = transit
+
+    if !jb.initialized {
+        jb.initialized = true
+        jb.next_seq = seq
+        jb.highest_seq = seq
+    }
+
+    let delta_from_next = seq_diff(seq, jb.next_seq)
+    if delta_from_next < 0 {
+        // Packet arrived after playout cursor already passed it.
+        jb.packets_late += 1
+        return
+    }
+
+    // If the incoming packet jumps beyond the ring window, advance `next_seq`
+    // and evict/count skipped slots cleanly.
+    if delta_from_next >= JITTER_RING_SIZE.to_i32() {
+        let jump_to = u16_add_mod(seq, (65536u64 - (JITTER_RING_SIZE - 1)).to_u16())
+        let skip_steps = seq_diff(jump_to, jb.next_seq)
+        if skip_steps > 0 {
+            let s: i32 = 0
+            while s < skip_steps {
+                let idx = (jb.next_seq.to_u64()) % JITTER_RING_SIZE
+                if jb.slots[idx].occupied && jb.slots[idx].seq == jb.next_seq {
+                    jb.slots[idx].occupied = false
+                    jb.slots[idx].payload.clear()
+                    if jb.buffered > 0 { jb.buffered -= 1 }
+                } else {
+                    jb.packets_lost += 1
+                }
+                jb.next_seq = u16_add_mod(jb.next_seq, 1u16)
+                s += 1
+            }
+        }
+    }
+
+    let slot_idx = (seq.to_u64()) % JITTER_RING_SIZE
+    let was_same = jb.slots[slot_idx].occupied && jb.slots[slot_idx].seq == seq
+    if !was_same {
+        if !jb.slots[slot_idx].occupied {
+            jb.buffered += 1
+        }
+        jb.packets_received += 1
+    }
+    jb.slots[slot_idx] = JitterSlot {
+        occupied: true
+        seq: seq
+        timestamp: ts
+        payload: move payload
+    }
+
+    if seq_diff(seq, jb.highest_seq) > 0 {
+        jb.highest_seq = seq
+    }
+    if jb.buffered >= jb.min_delay_packets {
+        jb.primed = true
+    }
+}
+
+/// Push an RTP packet using synthetic arrival cadence (20ms / 960 samples per packet at 48kHz).
+pub fn JitterBuffer.push(mut jb: JitterBuffer, seq: u16, ts: u32, move payload: Vec<u8>) {
+    let arrival = if !jb.has_prev_transit {
+        jb.synthetic_arrival = ts
+        ts
+    } else {
+        let step: u32 = jb.clock_rate_hz / 50u32
+        let next_arr = (jb.synthetic_arrival.to_u64() + step.to_u64()) % 4294967296u64
+        jb.synthetic_arrival = next_arr.to_u32()
+        jb.synthetic_arrival
+    }
+    jb.push_with_arrival(seq, ts, arrival, move payload)
+}
+
+/// Pop the next packet in sequence order:
+/// - `.Empty` when the buffer has no packets ready (or has not reached `min_delay_packets` yet).
+/// - `.Packet(bytes)` when `next_seq` is present.
+/// - `.Missing` when `next_seq` is missing while newer packets are buffered (advances `next_seq` & increments `packets_lost`).
+pub fn JitterBuffer.pop_next(mut jb: JitterBuffer) -> JitterPop {
+    if !jb.initialized || jb.buffered == 0 {
+        return .Empty
+    }
+    if !jb.primed && jb.buffered < jb.min_delay_packets {
+        return .Empty
+    }
+    jb.primed = true
+
+    let idx = (jb.next_seq.to_u64()) % JITTER_RING_SIZE
+    if jb.slots[idx].occupied && jb.slots[idx].seq == jb.next_seq {
+        let out: Vec<u8> = Vec.with_capacity_u8(jb.slots[idx].payload.len())
+        out.push_bytes(jb.slots[idx].payload.view_of())
+        jb.slots[idx].occupied = false
+        jb.slots[idx].payload.clear()
+        if jb.buffered > 0 { jb.buffered -= 1 }
+        jb.next_seq = u16_add_mod(jb.next_seq, 1u16)
+        return .Packet(move out)
+    }
+
+    // Current `next_seq` is absent, but newer packets are waiting -> report packet loss and advance.
+    if seq_diff(jb.highest_seq, jb.next_seq) >= 0 {
+        jb.packets_lost += 1
+        jb.next_seq = u16_add_mod(jb.next_seq, 1u16)
+        return .Missing
+    }
+    .Empty
+}
+
+/// Real-time media telemetry aggregator producing `dante.model.CallTelemetry` snapshots.
+pub struct TelemetryTracker {
+    priv last_sample_ms: u64 = 0
+    priv audio_tx_bytes: u64 = 0
+    priv audio_rx_bytes: u64 = 0
+    priv video_tx_bytes: u64 = 0
+    priv video_rx_bytes: u64 = 0
+    priv ping_ms: u32 = 0
+    priv jitter_ms: f32 = 0.0
+    priv packet_loss_pct: f32 = 0.0
+    priv video_w: u32 = 0
+    priv video_h: u32 = 0
+    priv video_fps: u32 = 0
+    priv audio_codec: str = "Opus 48kHz"
+    priv video_codec: str = "H.264 VT"
+    priv aead_mode: str = "aead_aes256_gcm_rtpsize"
+    priv dave_status: dante.model.DaveStatus = .Inactive
+    priv dave_epoch: u64 = 0
+    priv voice_region: str = "local"
+    priv rtc_state: str = "Idle"
+}
+
+pub fn TelemetryTracker.new(start_ms: u64) -> TelemetryTracker {
+    TelemetryTracker { last_sample_ms: start_ms }
+}
+
+pub fn TelemetryTracker.record_audio_tx(mut t: TelemetryTracker, bytes: u64) {
+    t.audio_tx_bytes += bytes
+}
+
+pub fn TelemetryTracker.record_audio_rx(mut t: TelemetryTracker, bytes: u64) {
+    t.audio_rx_bytes += bytes
+}
+
+pub fn TelemetryTracker.record_video_tx(mut t: TelemetryTracker, bytes: u64) {
+    t.video_tx_bytes += bytes
+}
+
+pub fn TelemetryTracker.record_video_rx(mut t: TelemetryTracker, bytes: u64) {
+    t.video_rx_bytes += bytes
+}
+
+pub fn TelemetryTracker.set_ping_ms(mut t: TelemetryTracker, ping_ms: u32) {
+    t.ping_ms = ping_ms
+}
+
+pub fn TelemetryTracker.set_jitter_and_loss(mut t: TelemetryTracker, jitter_ms: f32, loss_pct: f32) {
+    t.jitter_ms = jitter_ms
+    t.packet_loss_pct = loss_pct
+}
+
+pub fn TelemetryTracker.set_video_stats(mut t: TelemetryTracker, width: u32, height: u32, fps: u32) {
+    t.video_w = width
+    t.video_h = height
+    t.video_fps = fps
+}
+
+pub fn TelemetryTracker.set_transport_info(mut t: TelemetryTracker, aead_mode: str, voice_region: str, rtc_state: str) {
+    t.aead_mode = aead_mode.clone()
+    t.voice_region = voice_region.clone()
+    t.rtc_state = rtc_state.clone()
+}
+
+pub fn TelemetryTracker.set_dave_state(mut t: TelemetryTracker, status: dante.model.DaveStatus, epoch: u64) {
+    t.dave_status = status
+    t.dave_epoch = epoch
+}
+
+priv fn bytes_to_kbps(bytes: u64, elapsed_ms: u64) -> u32 {
+    if elapsed_ms == 0 {
+        return 0u32
+    }
+    // (bytes * 8 bits) / (elapsed_ms / 1000 s) / 1000 = (bytes * 8) / elapsed_ms
+    ((bytes * 8u64) / elapsed_ms).to_u32()
+}
+
+/// Produce a `CallTelemetry` snapshot for the interval since the previous sample and reset byte counters.
+pub fn TelemetryTracker.sample(mut t: TelemetryTracker, now_ms: u64) -> dante.model.CallTelemetry {
+    let elapsed = if now_ms > t.last_sample_ms { now_ms - t.last_sample_ms } else { 0 }
+    let audio_tx_kbps = bytes_to_kbps(t.audio_tx_bytes, elapsed)
+    let audio_rx_kbps = bytes_to_kbps(t.audio_rx_bytes, elapsed)
+    let video_tx_kbps = bytes_to_kbps(t.video_tx_bytes, elapsed)
+    let video_rx_kbps = bytes_to_kbps(t.video_rx_bytes, elapsed)
+
+    t.audio_tx_bytes = 0
+    t.audio_rx_bytes = 0
+    t.video_tx_bytes = 0
+    t.video_rx_bytes = 0
+    t.last_sample_ms = now_ms
+
+    dante.model.CallTelemetry {
+        ping_ms: t.ping_ms
+        jitter_ms: t.jitter_ms
+        packet_loss_pct: t.packet_loss_pct
+        audio_tx_kbps: audio_tx_kbps
+        audio_rx_kbps: audio_rx_kbps
+        video_tx_kbps: video_tx_kbps
+        video_rx_kbps: video_rx_kbps
+        video_w: t.video_w
+        video_h: t.video_h
+        video_fps: t.video_fps
+        audio_codec: t.audio_codec.clone()
+        video_codec: t.video_codec.clone()
+        aead_mode: t.aead_mode.clone()
+        dave_status: t.dave_status
+        dave_epoch: t.dave_epoch
+        voice_region: t.voice_region.clone()
+        rtc_state: t.rtc_state.clone()
+    }
+}

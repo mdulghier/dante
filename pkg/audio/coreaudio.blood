@@ -1,0 +1,696 @@
+namespace dante.audio
+
+// CoreAudio & AudioToolbox FourCC and property constants (macOS SDK).
+pub const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1u32
+pub const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = 0x676C6F62u32 // 'glob'
+pub const K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT: u32 = 0x696E7074u32  // 'inpt'
+pub const K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT: u32 = 0x6F757470u32 // 'outp'
+pub const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0u32
+
+pub const K_AUDIO_HARDWARE_PROPERTY_DEVICES: u32 = 0x64657623u32               // 'dev#'
+pub const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE: u32 = 0x64496E20u32  // 'dIn '
+pub const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 = 0x644F7574u32 // 'dOut'
+pub const K_AUDIO_DEVICE_PROPERTY_STREAMS: u32 = 0x73746D23u32                 // 'stm#'
+pub const K_AUDIO_DEVICE_PROPERTY_DEVICE_NAME_CFSTRING: u32 = 0x6C6E616Du32    // 'lnam'
+pub const K_AUDIO_DEVICE_PROPERTY_DEVICE_UID: u32 = 0x75696420u32              // 'uid '
+
+pub const K_CF_STRING_ENCODING_UTF8: u32 = 0x08000100u32
+
+pub const K_AUDIO_UNIT_TYPE_OUTPUT: u32 = 0x61756F75u32              // 'auou'
+pub const K_AUDIO_UNIT_SUBTYPE_VOICE_PROCESSING_IO: u32 = 0x7670696Fu32 // 'vpio'
+pub const K_AUDIO_UNIT_MANUFACTURER_APPLE: u32 = 0x6170706Cu32       // 'appl'
+
+pub const K_AUDIO_UNIT_SCOPE_GLOBAL: u32 = 0u32
+pub const K_AUDIO_UNIT_SCOPE_INPUT: u32 = 1u32
+pub const K_AUDIO_UNIT_SCOPE_OUTPUT: u32 = 2u32
+
+pub const K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT: u32 = 8u32
+pub const K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK: u32 = 23u32
+pub const K_AUDIO_OUTPUT_UNIT_PROPERTY_CURRENT_DEVICE: u32 = 2000u32
+pub const K_AUDIO_OUTPUT_UNIT_PROPERTY_ENABLE_IO: u32 = 2003u32
+pub const K_AUDIO_OUTPUT_UNIT_PROPERTY_SET_INPUT_CALLBACK: u32 = 2005u32
+pub const K_AU_VOICE_IO_PROPERTY_BYPASS_VOICE_PROCESSING: u32 = 2100u32
+
+pub const K_AUDIO_FORMAT_LINEAR_PCM: u32 = 0x6C70636Du32 // 'lpcm'
+pub const K_AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1u32
+pub const K_AUDIO_FORMAT_FLAG_IS_PACKED: u32 = 8u32
+pub const K_AUDIO_FORMAT_FLAGS_FLOAT_PACKED: u32 = 9u32
+
+priv const VOICE_SCRATCH_MAX_FRAMES: u32 = 4096u32
+priv const VOICE_SCRATCH_MAX_CHANNELS: u32 = 2u32
+priv const VOICE_SCRATCH_BYTES: u32 = 32768u32 // 4096 * 2 * 4
+
+/// CoreAudio `AudioObjectPropertyAddress` (`@repr(C)`).
+@repr(C)
+@derive(Copy)
+pub struct AudioObjectPropertyAddress {
+    pub selector: u32
+    pub scope: u32
+    pub element: u32
+}
+
+/// CoreAudio `AudioStreamBasicDescription` (`@repr(C)`, 40 bytes).
+@repr(C)
+@derive(Copy)
+pub struct AudioStreamBasicDescription {
+    pub sample_rate: f64
+    pub format_id: u32
+    pub format_flags: u32
+    pub bytes_per_packet: u32
+    pub frames_per_packet: u32
+    pub bytes_per_frame: u32
+    pub channels_per_frame: u32
+    pub bits_per_channel: u32
+    pub reserved: u32
+}
+
+/// Construct an interleaved 32-bit float PCM `AudioStreamBasicDescription`.
+pub fn AudioStreamBasicDescription.float32_interleaved(sample_rate: f64, channels: u32) -> AudioStreamBasicDescription {
+    let bytes_per_frame = channels * 4u32
+    AudioStreamBasicDescription {
+        sample_rate
+        format_id: K_AUDIO_FORMAT_LINEAR_PCM
+        format_flags: K_AUDIO_FORMAT_FLAGS_FLOAT_PACKED
+        bytes_per_packet: bytes_per_frame
+        frames_per_packet: 1u32
+        bytes_per_frame
+        channels_per_frame: channels
+        bits_per_channel: 32u32
+        reserved: 0u32
+    }
+}
+
+/// AudioToolbox `AudioComponentDescription` (`@repr(C)`, 20 bytes).
+@repr(C)
+@derive(Copy)
+pub struct AudioComponentDescription {
+    pub component_type: u32
+    pub component_sub_type: u32
+    pub component_manufacturer: u32
+    pub component_flags: u32
+    pub component_flags_mask: u32
+}
+
+/// AudioToolbox `AURenderCallbackStruct` (`@repr(C)`, 16 bytes).
+@repr(C)
+@derive(Copy)
+pub struct AURenderCallbackStruct {
+    pub input_proc: u64
+    pub input_proc_ref_con: u64
+}
+
+/// CoreAudio `AudioBuffer` (`@repr(C)`, 16 bytes on arm64).
+@repr(C)
+@derive(Copy)
+pub struct AudioBufferRaw {
+    pub num_channels: u32
+    pub data_byte_size: u32
+    pub data: u64
+}
+
+/// Single-buffer `AudioBufferList` (`@repr(C)`, 24 bytes on arm64).
+@repr(C)
+@derive(Copy)
+pub struct AudioBufferList1 {
+    pub num_buffers: u32
+    pub buf0: AudioBufferRaw
+}
+
+/// Native callback context allocated once per `VoiceAudioUnit` so realtime CoreAudio
+/// callbacks never allocate heap memory or take locks.
+@repr(C)
+@derive(Copy)
+priv struct VoiceIoContext {
+    pub unit_raw: u64
+    pub input_ring_raw: u64
+    pub output_ring_raw: u64
+    pub input_channels: u32
+    pub output_channels: u32
+    pub scratch_addr: u64
+    pub scratch_bytes: u32
+    pub _pad: u32
+}
+
+/// Opaque CoreFoundation `CFStringRef` handle.
+@derive(Copy)
+@repr(transparent)
+pub struct CfStringHandle {
+    priv raw: u64
+}
+
+/// Opaque AudioToolbox `AudioComponent` handle.
+@derive(Copy)
+@repr(transparent)
+pub struct AudioComponentHandle {
+    priv raw: u64
+}
+
+/// Opaque AudioToolbox `AudioComponentInstance` / `AudioUnit` handle.
+@derive(Copy)
+@repr(transparent)
+pub struct AudioUnitHandle {
+    priv raw: u64
+}
+
+/// Direct CoreFoundation bindings for decoding CoreAudio `CFStringRef` device names/UIDs.
+pub shareable extern service CoreFoundationSys {
+    fn cfstring_get_cstring(s: CfStringHandle, @ptr mut buf: [u8], buf_size: i64, encoding: u32) -> u8 = "CFStringGetCString"
+    fn cf_release(cf: CfStringHandle) = "CFRelease"
+}
+
+/// Direct CoreAudio HAL bindings for enumerating audio devices on macOS.
+pub shareable extern service CoreAudioSys {
+    fn get_property_data_size(
+        obj_id: u32,
+        addr: AudioObjectPropertyAddress,
+        qual_size: u32,
+        qual_data: Option<std.ffi.Ptr<u8>>,
+        mut out_size: u32,
+    ) -> i32 = "AudioObjectGetPropertyDataSize"
+
+    fn get_property_data_u32(
+        obj_id: u32,
+        addr: AudioObjectPropertyAddress,
+        qual_size: u32,
+        qual_data: Option<std.ffi.Ptr<u8>>,
+        mut io_size: u32,
+        mut out_val: u32,
+    ) -> i32 = "AudioObjectGetPropertyData"
+
+    fn get_property_data_u32_buf(
+        obj_id: u32,
+        addr: AudioObjectPropertyAddress,
+        qual_size: u32,
+        qual_data: Option<std.ffi.Ptr<u8>>,
+        mut io_size: u32,
+        @ptr mut out_buf: [u32],
+    ) -> i32 = "AudioObjectGetPropertyData"
+
+    fn get_property_data_ptr(
+        obj_id: u32,
+        addr: AudioObjectPropertyAddress,
+        qual_size: u32,
+        qual_data: Option<std.ffi.Ptr<u8>>,
+        mut io_size: u32,
+        mut out_ptr: u64,
+    ) -> i32 = "AudioObjectGetPropertyData"
+}
+
+/// Direct AudioToolbox bindings for `VoiceProcessingIO` capture & playback.
+pub shareable extern service AudioUnitSys {
+    fn find_next(in_comp: Option<AudioComponentHandle>, desc: AudioComponentDescription) -> Option<AudioComponentHandle> = "AudioComponentFindNext"
+    fn instance_new(in_comp: AudioComponentHandle, mut out_unit: u64) -> i32 = "AudioComponentInstanceNew"
+    fn instance_dispose(unit: AudioUnitHandle) -> i32 = "AudioComponentInstanceDispose"
+    fn initialize(unit: AudioUnitHandle) -> i32 = "AudioUnitInitialize"
+    fn uninitialize(unit: AudioUnitHandle) -> i32 = "AudioUnitUninitialize"
+    fn output_start(unit: AudioUnitHandle) -> i32 = "AudioOutputUnitStart"
+    fn output_stop(unit: AudioUnitHandle) -> i32 = "AudioOutputUnitStop"
+
+    fn set_property_u32(unit: AudioUnitHandle, prop_id: u32, scope: u32, elem: u32, in_data: std.ffi.Ptr<u32>, data_size: u32) -> i32 = "AudioUnitSetProperty"
+    fn set_property_asbd(unit: AudioUnitHandle, prop_id: u32, scope: u32, elem: u32, in_data: AudioStreamBasicDescription, data_size: u32) -> i32 = "AudioUnitSetProperty"
+    fn set_property_cb(unit: AudioUnitHandle, prop_id: u32, scope: u32, elem: u32, in_data: AURenderCallbackStruct, data_size: u32) -> i32 = "AudioUnitSetProperty"
+    fn get_property_asbd(unit: AudioUnitHandle, prop_id: u32, scope: u32, elem: u32, mut out_data: AudioStreamBasicDescription, mut io_size: u32) -> i32 = "AudioUnitGetProperty"
+
+    fn render(
+        unit: AudioUnitHandle,
+        io_action_flags: std.ffi.MutPtr<u32>,
+        in_time_stamp: std.ffi.Ptr<u8>,
+        in_bus_number: u32,
+        in_number_frames: u32,
+        mut io_data: AudioBufferList1,
+    ) -> i32 = "AudioUnitRender"
+
+    @c_symbol("dante_audio_input_cb")
+    fn input_cb_sym() -> std.ffi.CFn<fn(Option<std.ffi.MutPtr<u8>>, std.ffi.MutPtr<u32>, std.ffi.Ptr<u8>, u32, u32, Option<std.ffi.MutPtr<u8>>) -> i32>
+
+    @c_symbol("dante_audio_render_cb")
+    fn render_cb_sym() -> std.ffi.CFn<fn(Option<std.ffi.MutPtr<u8>>, std.ffi.MutPtr<u32>, std.ffi.Ptr<u8>, u32, u32, Option<std.ffi.MutPtr<u8>>) -> i32>
+}
+
+/// CoreAudio realtime input callback (`kAudioOutputUnitProperty_SetInputCallback`).
+/// Renders microphone audio into a pre-allocated native scratch buffer and pushes
+/// stereo `f32` samples into `input_ring` with zero heap allocations and zero locks.
+@c_fn("dante_audio_input_cb")
+pub fn dante_audio_input_cb(
+    in_ref_con: Option<std.ffi.MutPtr<u8>>,
+    io_action_flags: std.ffi.MutPtr<u32>,
+    in_time_stamp: std.ffi.Ptr<u8>,
+    in_bus_number: u32,
+    in_number_frames: u32,
+    _io_data: Option<std.ffi.MutPtr<u8>>,
+) -> i32 {
+    let .Some(ref_ptr) = in_ref_con else { return 0i32 }
+    provide { std.Unsafe } {
+        provide { RingSys, AudioUnitSys } {
+            let ctx_ptr = std.ffi.Ptr.from_raw<VoiceIoContext>(ref_ptr.raw())
+            let ctx = ctx_ptr.read()
+            if ctx.unit_raw == 0u64 || ctx.input_ring_raw == 0u64 || ctx.scratch_addr == 0u64 {
+                return 0i32
+            }
+            let ch = if ctx.input_channels == 0u32 { 1u32 } else { ctx.input_channels }
+            let max_frames = ctx.scratch_bytes / (ch * 4u32)
+            let frames = if in_number_frames <= max_frames { in_number_frames } else { max_frames }
+            if frames == 0u32 { return 0i32 }
+            let byte_size = frames * ch * 4u32
+            let abl = AudioBufferList1 {
+                num_buffers: 1u32
+                buf0: AudioBufferRaw {
+                    num_channels: ch
+                    data_byte_size: byte_size
+                    data: ctx.scratch_addr
+                }
+            }
+            let unit = AudioUnitHandle { raw: ctx.unit_raw }
+            let status = AudioUnitSys.render(unit, io_action_flags, in_time_stamp, in_bus_number, frames, mut abl)
+            if status == 0i32 {
+                let src = std.ffi.Ptr.from_raw<f32>(ctx.scratch_addr)
+                if ch == 1u32 {
+                    let _ = ring_push_mono_as_stereo_raw(ctx.input_ring_raw, src, frames.to_u64())
+                } else {
+                    let _ = ring_push_raw(ctx.input_ring_raw, src, (frames * ch).to_u64())
+                }
+            }
+            status
+        }
+    }
+}
+
+/// CoreAudio realtime render callback (`kAudioUnitProperty_SetRenderCallback`).
+/// Pops interleaved stereo `f32` samples from `output_ring` directly into the CoreAudio
+/// output buffer with zero heap allocations and zero locks (zero-filling on underrun).
+@c_fn("dante_audio_render_cb")
+pub fn dante_audio_render_cb(
+    in_ref_con: Option<std.ffi.MutPtr<u8>>,
+    _io_action_flags: std.ffi.MutPtr<u32>,
+    _in_time_stamp: std.ffi.Ptr<u8>,
+    _in_bus_number: u32,
+    in_number_frames: u32,
+    io_data: Option<std.ffi.MutPtr<u8>>,
+) -> i32 {
+    let .Some(ref_ptr) = in_ref_con else { return 0i32 }
+    let .Some(abl_ptr_u8) = io_data else { return 0i32 }
+    provide { std.Unsafe } {
+        provide { RingSys } {
+            let ctx_ptr = std.ffi.Ptr.from_raw<VoiceIoContext>(ref_ptr.raw())
+            let ctx = ctx_ptr.read()
+            let abl_ptr = std.ffi.Ptr.from_raw<AudioBufferList1>(abl_ptr_u8.raw())
+            let abl = abl_ptr.read()
+            if abl.num_buffers == 0u32 || abl.buf0.data == 0u64 {
+                return 0i32
+            }
+            let buf_ch = if abl.buf0.num_channels == 0u32 { 2u32 } else { abl.buf0.num_channels }
+            let want_samples = (in_number_frames * buf_ch).to_u64()
+            let max_samples = (abl.buf0.data_byte_size / 4u32).to_u64()
+            let count = if want_samples <= max_samples { want_samples } else { max_samples }
+            let dst = std.ffi.MutPtr.from_raw<f32>(abl.buf0.data)
+            let _ = ring_pop_raw_zero_fill(ctx.output_ring_raw, dst, count)
+            0i32
+        }
+    }
+}
+
+/// Decode a CoreFoundation `CFStringRef` property of `device_id` and release it.
+priv fn read_device_cfstring(device_id: u32, selector: u32) -> str needs { CoreAudioSys, CoreFoundationSys } {
+    let addr = AudioObjectPropertyAddress {
+        selector
+        scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL
+        element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN
+    }
+    let size: u32 = 8u32
+    let cf_raw: u64 = 0u64
+    let status = CoreAudioSys.get_property_data_ptr(device_id, addr, 0u32, .None, mut size, mut cf_raw)
+    if status != 0i32 || cf_raw == 0u64 {
+        return ""
+    }
+    let cf = CfStringHandle { raw: cf_raw }
+    defer CoreFoundationSys.cf_release(cf)
+    let buf: Vec<u8> = Vec.filled(512u64, 0u8)
+    let ok = CoreFoundationSys.cfstring_get_cstring(cf, mut buf, 512i64, K_CF_STRING_ENCODING_UTF8)
+    if ok == 0u8 {
+        return ""
+    }
+    let end: u64 = 0u64
+    while end < buf.len() && buf[end] != 0u8 {
+        end += 1u64
+    }
+    buf.truncate(end)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Check whether `device_id` exposes at least one audio stream in `scope`.
+priv fn device_has_streams(device_id: u32, scope: u32) -> bool needs { CoreAudioSys } {
+    let addr = AudioObjectPropertyAddress {
+        selector: K_AUDIO_DEVICE_PROPERTY_STREAMS
+        scope
+        element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN
+    }
+    let size: u32 = 0u32
+    let status = CoreAudioSys.get_property_data_size(device_id, addr, 0u32, .None, mut size)
+    status == 0i32 && size > 0u32
+}
+
+/// Query the default CoreAudio input or output device ID (returns 0 if unavailable).
+priv fn query_default_device(selector: u32) -> u32 needs { CoreAudioSys } {
+    let addr = AudioObjectPropertyAddress {
+        selector
+        scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL
+        element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN
+    }
+    let size: u32 = 4u32
+    let dev_id: u32 = 0u32
+    let status = CoreAudioSys.get_property_data_u32(K_AUDIO_OBJECT_SYSTEM_OBJECT, addr, 0u32, .None, mut size, mut dev_id)
+    if status == 0i32 { dev_id } else { 0u32 }
+}
+
+/// Enumerate all macOS CoreAudio input and output devices, returning `(inputs, outputs)`.
+pub fn enumerate_audio_devices() -> (Vec<dante.model.AudioDeviceInfo>, Vec<dante.model.AudioDeviceInfo>) needs { CoreAudioSys, CoreFoundationSys } {
+    let inputs: Vec<dante.model.AudioDeviceInfo> = []
+    let outputs: Vec<dante.model.AudioDeviceInfo> = []
+    if !(std.os.target() is .MacOs) {
+        return (move inputs, move outputs)
+    }
+
+    let default_in = query_default_device(K_AUDIO_HARDWARE_PROPERTY_DEFAULT_INPUT_DEVICE)
+    let default_out = query_default_device(K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE)
+
+    let devs_addr = AudioObjectPropertyAddress {
+        selector: K_AUDIO_HARDWARE_PROPERTY_DEVICES
+        scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL
+        element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN
+    }
+    let byte_size: u32 = 0u32
+    let sz_status = CoreAudioSys.get_property_data_size(K_AUDIO_OBJECT_SYSTEM_OBJECT, devs_addr, 0u32, .None, mut byte_size)
+    if sz_status != 0i32 || byte_size < 4u32 {
+        return (move inputs, move outputs)
+    }
+
+    let count = (byte_size / 4u32).to_u64()
+    let ids: Vec<u32> = Vec.filled(count, 0u32)
+    let io_size = byte_size
+    let get_status = CoreAudioSys.get_property_data_u32_buf(K_AUDIO_OBJECT_SYSTEM_OBJECT, devs_addr, 0u32, .None, mut io_size, mut ids)
+    if get_status != 0i32 {
+        return (move inputs, move outputs)
+    }
+    let actual_count = (io_size / 4u32).to_u64()
+    let n = if actual_count < ids.len() { actual_count } else { ids.len() }
+
+    for i in 0u64..n {
+        let dev_id = ids[i]
+        let has_in = device_has_streams(dev_id, K_AUDIO_OBJECT_PROPERTY_SCOPE_INPUT)
+        let has_out = device_has_streams(dev_id, K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT)
+        if !has_in && !has_out {
+            continue
+        }
+        let raw_name = read_device_cfstring(dev_id, K_AUDIO_DEVICE_PROPERTY_DEVICE_NAME_CFSTRING)
+        let name = if raw_name.len() > 0u64 { raw_name } else { "Audio Device #$dev_id" }
+        let raw_uid = read_device_cfstring(dev_id, K_AUDIO_DEVICE_PROPERTY_DEVICE_UID)
+        let uid = if raw_uid.len() > 0u64 { raw_uid } else { "coreaudio-$dev_id" }
+        if has_in {
+            inputs.push(dante.model.AudioDeviceInfo {
+                id: dev_id
+                uid: uid.clone()
+                name: name.clone()
+                is_input: true
+                is_default: dev_id == default_in
+            })
+        }
+        if has_out {
+            outputs.push(dante.model.AudioDeviceInfo {
+                id: dev_id
+                uid
+                name
+                is_input: false
+                is_default: dev_id == default_out
+            })
+        }
+    }
+
+    (move inputs, move outputs)
+}
+
+/// Set a `UInt32` property on an `AudioUnit` using a temporary stack-free native cell.
+priv fn au_set_u32(unit: AudioUnitHandle, prop_id: u32, scope: u32, elem: u32, val: u32) -> i32 needs { RingSys, AudioUnitSys, std.Unsafe } {
+    let cell_opt = RingSys.calloc(std.ffi.CSize.from_u64(1u64), std.ffi.CSize.from_u64(4u64))
+    let .Some(cell_u8) = cell_opt else { return -108i32 }
+    defer RingSys.free(cell_u8)
+    let cell_u32 = std.ffi.MutPtr.from_raw<u32>(cell_u8.raw())
+    cell_u32.write(val)
+    AudioUnitSys.set_property_u32(unit, prop_id, scope, elem, std.ffi.Ptr.from_raw<u32>(cell_u8.raw()), 4u32)
+}
+
+/// macOS `VoiceProcessingIO` AudioUnit wrapper providing hardware AEC, noise suppression,
+/// and AGC, bridged to Blood via lock-free `NativePcmRing`s (with graceful headless fallback).
+pub struct VoiceAudioUnit {
+    priv unit_raw: u64
+    priv ctx_addr: u64
+    priv scratch_addr: u64
+    pub input_ring: NativePcmRing
+    pub output_ring: NativePcmRing
+    pub hardware_available: bool
+    pub running: bool
+    pub aec_bypassed: bool
+    pub input_channels: u32
+}
+
+/// Open and configure a `VoiceProcessingIO` AudioUnit at 48 kHz float32.
+/// If the host has no audio hardware (e.g., headless CI), returns a valid `VoiceAudioUnit`
+/// with `hardware_available == false` and live rings so callers degrade gracefully.
+pub fn VoiceAudioUnit.open(ring_capacity_samples: u64, input_device_id: u32, output_device_id: u32) -> VoiceAudioUnit needs { RingSys, AudioUnitSys, std.Unsafe } fails { dante.ports.MediaError } {
+    let input_ring = NativePcmRing.new(ring_capacity_samples)?
+    let output_ring = NativePcmRing.new(ring_capacity_samples)?
+
+    let headless = VoiceAudioUnit {
+        unit_raw: 0u64
+        ctx_addr: 0u64
+        scratch_addr: 0u64
+        input_ring
+        output_ring
+        hardware_available: false
+        running: false
+        aec_bypassed: false
+        input_channels: 2u32
+    }
+
+    if !(std.os.target() is .MacOs) {
+        return headless
+    }
+
+    let desc = AudioComponentDescription {
+        component_type: K_AUDIO_UNIT_TYPE_OUTPUT
+        component_sub_type: K_AUDIO_UNIT_SUBTYPE_VOICE_PROCESSING_IO
+        component_manufacturer: K_AUDIO_UNIT_MANUFACTURER_APPLE
+        component_flags: 0u32
+        component_flags_mask: 0u32
+    }
+    let .Some(comp) = AudioUnitSys.find_next(.None, desc) else {
+        return headless
+    }
+
+    let unit_raw: u64 = 0u64
+    let new_rc = AudioUnitSys.instance_new(comp, mut unit_raw)
+    if new_rc != 0i32 || unit_raw == 0u64 {
+        return headless
+    }
+    let unit = AudioUnitHandle { raw: unit_raw }
+
+    // Enable both microphone capture (bus 1, input scope) and speaker output (bus 0, output scope).
+    let _ = au_set_u32(unit, K_AUDIO_OUTPUT_UNIT_PROPERTY_ENABLE_IO, K_AUDIO_UNIT_SCOPE_INPUT, 1u32, 1u32)
+    let _ = au_set_u32(unit, K_AUDIO_OUTPUT_UNIT_PROPERTY_ENABLE_IO, K_AUDIO_UNIT_SCOPE_OUTPUT, 0u32, 1u32)
+
+    if output_device_id != 0u32 {
+        let _ = au_set_u32(unit, K_AUDIO_OUTPUT_UNIT_PROPERTY_CURRENT_DEVICE, K_AUDIO_UNIT_SCOPE_GLOBAL, 0u32, output_device_id)
+    } else if input_device_id != 0u32 {
+        let _ = au_set_u32(unit, K_AUDIO_OUTPUT_UNIT_PROPERTY_CURRENT_DEVICE, K_AUDIO_UNIT_SCOPE_GLOBAL, 0u32, input_device_id)
+    }
+
+    // Configure 48 kHz stereo float32 on speaker render bus (bus 0, input scope).
+    let stereo_fmt = AudioStreamBasicDescription.float32_interleaved(48000.0, 2u32)
+    let out_fmt_rc = AudioUnitSys.set_property_asbd(
+        unit,
+        K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
+        K_AUDIO_UNIT_SCOPE_INPUT,
+        0u32,
+        stereo_fmt,
+        40u32,
+    )
+
+    // Configure 48 kHz float32 on mic capture bus (bus 1, output scope): prefer stereo, fall back to mono.
+    let in_ch: u32 = 2u32
+    let in_fmt_rc = AudioUnitSys.set_property_asbd(
+        unit,
+        K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
+        K_AUDIO_UNIT_SCOPE_OUTPUT,
+        1u32,
+        stereo_fmt,
+        40u32,
+    )
+    if in_fmt_rc != 0i32 {
+        let mono_fmt = AudioStreamBasicDescription.float32_interleaved(48000.0, 1u32)
+        let mono_rc = AudioUnitSys.set_property_asbd(
+            unit,
+            K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
+            K_AUDIO_UNIT_SCOPE_OUTPUT,
+            1u32,
+            mono_fmt,
+            40u32,
+        )
+        if mono_rc == 0i32 {
+            in_ch = 1u32
+        }
+    }
+
+    if out_fmt_rc != 0i32 {
+        let _ = AudioUnitSys.instance_dispose(unit)
+        return headless
+    }
+
+    // Pre-allocate callback context and capture scratch buffer once.
+    let ctx_opt = RingSys.calloc(std.ffi.CSize.from_u64(1u64), std.ffi.CSize.from_u64(64u64))
+    let scratch_opt = RingSys.calloc(std.ffi.CSize.from_u64(1u64), std.ffi.CSize.from_u64(VOICE_SCRATCH_BYTES.to_u64()))
+    let .Some(ctx_u8) = ctx_opt else {
+        if scratch_opt is .Some(sp) { RingSys.free(sp) }
+        let _ = AudioUnitSys.instance_dispose(unit)
+        return headless
+    }
+    let .Some(scratch_u8) = scratch_opt else {
+        RingSys.free(ctx_u8)
+        let _ = AudioUnitSys.instance_dispose(unit)
+        return headless
+    }
+
+    let ctx_val = VoiceIoContext {
+        unit_raw
+        input_ring_raw: headless.input_ring.raw_addr()
+        output_ring_raw: headless.output_ring.raw_addr()
+        input_channels: in_ch
+        output_channels: 2u32
+        scratch_addr: scratch_u8.raw()
+        scratch_bytes: VOICE_SCRATCH_BYTES
+        _pad: 0u32
+    }
+    let ctx_ptr = std.ffi.MutPtr.from_raw<VoiceIoContext>(ctx_u8.raw())
+    ctx_ptr.write(ctx_val)
+
+    // Attach realtime input and render callbacks.
+    let in_cb = AURenderCallbackStruct {
+        input_proc: AudioUnitSys.input_cb_sym().raw()
+        input_proc_ref_con: ctx_u8.raw()
+    }
+    let _ = AudioUnitSys.set_property_cb(
+        unit,
+        K_AUDIO_OUTPUT_UNIT_PROPERTY_SET_INPUT_CALLBACK,
+        K_AUDIO_UNIT_SCOPE_GLOBAL,
+        0u32,
+        in_cb,
+        16u32,
+    )
+
+    let render_cb = AURenderCallbackStruct {
+        input_proc: AudioUnitSys.render_cb_sym().raw()
+        input_proc_ref_con: ctx_u8.raw()
+    }
+    let _ = AudioUnitSys.set_property_cb(
+        unit,
+        K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK,
+        K_AUDIO_UNIT_SCOPE_INPUT,
+        0u32,
+        render_cb,
+        16u32,
+    )
+
+    let init_rc = AudioUnitSys.initialize(unit)
+    if init_rc != 0i32 {
+        let _ = AudioUnitSys.instance_dispose(unit)
+        RingSys.free(ctx_u8)
+        RingSys.free(scratch_u8)
+        return headless
+    }
+
+    VoiceAudioUnit {
+        unit_raw
+        ctx_addr: ctx_u8.raw()
+        scratch_addr: scratch_u8.raw()
+        input_ring: headless.input_ring
+        output_ring: headless.output_ring
+        hardware_available: true
+        running: false
+        aec_bypassed: false
+        input_channels: in_ch
+    }
+}
+
+/// Start realtime CoreAudio capture & playback (returns `true` if started or already running).
+pub fn VoiceAudioUnit.start(mut u: VoiceAudioUnit) -> bool needs { AudioUnitSys } {
+    if !u.hardware_available || u.unit_raw == 0u64 {
+        u.running = true
+        return false
+    }
+    if u.running { return true }
+    let rc = AudioUnitSys.output_start(AudioUnitHandle { raw: u.unit_raw })
+    if rc == 0i32 {
+        u.running = true
+        true
+    } else {
+        false
+    }
+}
+
+/// Stop realtime CoreAudio capture & playback.
+pub fn VoiceAudioUnit.stop(mut u: VoiceAudioUnit) needs { AudioUnitSys } {
+    if u.hardware_available && u.unit_raw != 0u64 && u.running {
+        let _ = AudioUnitSys.output_stop(AudioUnitHandle { raw: u.unit_raw })
+    }
+    u.running = false
+}
+
+/// Toggle Apple VoiceProcessingIO hardware AEC / noise suppression / AGC bypass.
+pub fn VoiceAudioUnit.set_aec_bypass(mut u: VoiceAudioUnit, bypass: bool) -> bool needs { RingSys, AudioUnitSys, std.Unsafe } {
+    u.aec_bypassed = bypass
+    if !u.hardware_available || u.unit_raw == 0u64 {
+        return false
+    }
+    let val: u32 = if bypass { 1u32 } else { 0u32 }
+    let rc = au_set_u32(
+        AudioUnitHandle { raw: u.unit_raw },
+        K_AU_VOICE_IO_PROPERTY_BYPASS_VOICE_PROCESSING,
+        K_AUDIO_UNIT_SCOPE_GLOBAL,
+        0u32,
+        val,
+    )
+    rc == 0i32
+}
+
+/// Stop, dispose the AudioUnit, release callback buffers, and free both PCM rings.
+pub fn VoiceAudioUnit.close(move u: VoiceAudioUnit) needs { RingSys, AudioUnitSys, std.Unsafe } {
+    if u.hardware_available && u.unit_raw != 0u64 {
+        let unit = AudioUnitHandle { raw: u.unit_raw }
+        if u.running {
+            let _ = AudioUnitSys.output_stop(unit)
+        }
+        let _ = AudioUnitSys.uninitialize(unit)
+        let _ = AudioUnitSys.instance_dispose(unit)
+    }
+    if u.ctx_addr != 0u64 {
+        RingSys.free(std.ffi.MutPtr.from_raw<u8>(u.ctx_addr))
+    }
+    if u.scratch_addr != 0u64 {
+        RingSys.free(std.ffi.MutPtr.from_raw<u8>(u.scratch_addr))
+    }
+    NativePcmRing.close(move u.input_ring)
+    NativePcmRing.close(move u.output_ring)
+}
+
+/// Live macOS implementation of `dante.ports.AudioControl`.
+pub layer AudioControlLive: dante.ports.AudioControl needs { CoreAudioSys, CoreFoundationSys } {
+    fn list_devices() -> (Vec<dante.model.AudioDeviceInfo>, Vec<dante.model.AudioDeviceInfo>) fails { dante.ports.MediaError } {
+        enumerate_audio_devices()
+    }
+
+    fn play_chime(kind: dante.model.ChimeKind) fails { dante.ports.MediaError } {
+        let bank = ChimeBank.new()
+        let samples = bank.samples_for(kind)
+        if samples.len() == 0u64 {
+            fail dante.ports.MediaError { message: "empty chime buffer" }
+        }
+    }
+}

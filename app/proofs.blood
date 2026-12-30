@@ -1,0 +1,280 @@
+/// Renders every state of the panel offscreen through Metal, for looking at rather than for shipping.
+namespace dante.app
+
+// Call participants occupy slots 1..12, the server icon 13 and the sign-in code 15.
+priv const WALLPAPER_SLOT: u32 = 14u32
+priv const PROOF_MARGIN: f32 = 56.0
+
+priv fn demo_person(id: str, name: str, slot: u32, speaking: bool, muted: bool) -> dante.model.VoiceParticipant {
+    dante.model.VoiceParticipant {
+        user_id: id.clone(), display_name: name.clone(), speaking, audio_level: if speaking { 0.7 } else { 0.0 }, muted
+        self_video: slot > 0u32, video_slot: slot, has_live_video: slot > 0u32, is_self: id == "self"
+    }
+}
+
+priv fn demo_channel(id: str, guild: str, server: str, name: str, people: u32, stage: bool) -> dante.model.VoiceChannelInfo {
+    dante.model.VoiceChannelInfo {
+        id: id.clone(), guild_id: .Some(guild.clone()), guild_name: server.clone(), name: name.clone()
+        kind: if stage { .StageVoice } else { .GuildVoice }, active_user_count: people, has_active_call: people > 0u32
+    }
+}
+
+priv fn demo_state(mut s: dante.model.AppSnapshot) {
+    s.auth = .SignedIn { user_id: "self", username: "markus", display_name: "Markus", avatar_hash: "", token_kind: .User }
+    s.guilds = [
+        dante.model.GuildInfo { id: "acme", name: "Acme Studio", icon_hash: "demo" }
+        dante.model.GuildInfo { id: "lab", name: "Audio Lab", icon_hash: "" }
+    ]
+    s.selected_guild_id = .Some("acme")
+    s.channels = [
+        demo_channel("c1", "acme", "Acme Studio", "Design Sync", 3u32, false)
+        demo_channel("c2", "acme", "Acme Studio", "Lounge", 0u32, false)
+        demo_channel("c3", "acme", "Acme Studio", "Focus room", 0u32, false)
+        demo_channel("c4", "lab", "Audio Lab", "Town Hall", 12u32, true)
+        demo_channel("c5", "lab", "Audio Lab", "Mixing desk", 0u32, false)
+    ]
+    s.audio_inputs = [
+        dante.model.AudioDeviceInfo { id: 1u32, uid: "a", name: "MacBook Pro Microphone", is_input: true, is_default: true }
+        dante.model.AudioDeviceInfo { id: 2u32, uid: "b", name: "Shure MV7", is_input: true, is_default: false }
+    ]
+    s.audio_outputs = [
+        dante.model.AudioDeviceInfo { id: 3u32, uid: "c", name: "External Headphones", is_input: false, is_default: true }
+        dante.model.AudioDeviceInfo { id: 4u32, uid: "d", name: "MacBook Pro Speakers", is_input: false, is_default: false }
+    ]
+    s.prefs.selected_input_device_id = 2u32
+    s.prefs.selected_output_device_id = 3u32
+    s.prefs.selected_camera_uid = "cam"
+    s.cameras = [
+        dante.model.CameraDeviceInfo { uid: "cam", name: "FaceTime HD Camera", is_default: true }
+        dante.model.CameraDeviceInfo { uid: "phone", name: "iPhone Camera", is_default: false }
+    ]
+    s.capture_sources = [
+        dante.model.CaptureSourceInfo { id: 1u32, kind: .Display, title: "Built-in Display", width: 3024u32, height: 1964u32 }
+        dante.model.CaptureSourceInfo { id: 2u32, kind: .Window, title: "Figma, Dante panel exploration", width: 1920u32, height: 1200u32 }
+        dante.model.CaptureSourceInfo { id: 3u32, kind: .Window, title: "Ghostty", width: 1440u32, height: 900u32 }
+    ]
+}
+
+priv fn demo_call(mut s: dante.model.AppSnapshot) {
+    s.call = dante.model.CallState {
+        generation: s.call.generation, phase: .Connected, guild_id: .Some("acme"), channel_id: .Some("c1"), channel_name: "Design Sync"
+        elapsed_secs: 842u64, local_mic_level: 0.64, local_speaking: true, self_video: true
+        participants: [
+            demo_person("self", "Markus", 1u32, false, false)
+            demo_person("elena", "Elena Rossi", 3u32, true, false)
+            demo_person("devon", "Devon", 0u32, false, true)
+        ]
+        telemetry: dante.model.CallTelemetry {
+            ping_ms: 14u32, jitter_ms: 1.4, audio_tx_kbps: 64u32, audio_rx_kbps: 128u32, video_tx_kbps: 4200u32, video_rx_kbps: 6800u32
+            video_w: 1920u32, video_h: 1080u32, video_fps: 60u32, dave_status: .Active, dave_epoch: 3u64, voice_region: "frankfurt", rtc_state: "Connected"
+        }
+    }
+}
+
+priv fn demo_voices(mut s: dante.model.AppSnapshot) {
+    demo_call(mut s)
+    s.call.self_video = false
+    s.call.participants = [
+        demo_person("self", "Markus", 0u32, false, false), demo_person("elena", "Elena Rossi", 0u32, true, false)
+        demo_person("devon", "Devon", 0u32, false, true), demo_person("priya", "Priya N", 0u32, false, false)
+    ]
+}
+
+/// Where the pointer rests in a hover proof, as a share of the panel.
+priv fn proof_pointer(name: str) -> Option<(f32, f32)> {
+    match name {
+        "hover-stage" => .Some((0.75, 0.35))
+        "hover-room" => .Some((0.42, 0.42))
+        "hover-floating" => .Some((0.4, 0.4))
+        "hover-share" => .Some((0.5, 0.62))
+        _ => .None
+    }
+}
+
+/// Every state worth looking at. `island` is a display without a camera housing.
+priv const PROOFS: [str; 34] = [
+    "pill-call", "pill-muted", "pill-idle", "peek", "stage", "stage-share", "stage-one", "stage-many", "spotlight", "room", "room-joining",
+    "launcher", "launcher-search", "launcher-empty", "launcher-call", "launcher-failed", "settings-general", "settings-audio", "settings-video",
+    "settings-connection", "settings-account", "share", "sign-in", "sign-in-token", "sign-in-idle", "sign-in-scanned", "floating", "floating-voices",
+    "morph-stage", "morph-launcher", "hover-stage", "hover-room", "hover-floating", "hover-share",
+]
+
+priv fn apply_proof(mut s: dante.model.AppSnapshot, name: str) {
+    s.drawer = .Expanded
+    s.held_open = true
+    if name.starts_with("pill") { s.drawer = .Collapsed }
+    let voices = name.starts_with("room") || name == "floating-voices" || name == "hover-room"
+    if voices { demo_voices(mut s) } else if !(name.starts_with("launcher") && name != "launcher-call") && name != "morph-launcher" && name != "pill-idle" && !name.starts_with("sign-in") { demo_call(mut s) }
+    match name {
+        "pill-muted" => { s.call.self_mute = true; s.call.participants[1].speaking = false }
+        "peek" => s.drawer = .Compact
+        "stage-share" => { s.call.participants[1].self_stream = true; s.call.self_stream = true; s.call.self_mute = true }
+        "stage-one" => s.call.participants = [demo_person("self", "Markus", 1u32, true, false)]
+        "stage-many" => {
+            for i in 0..7u64 { s.call.participants.push(demo_person("guest_${i}", "Guest ${i + 1}", if i < 3 { 3u32 } else { 0u32 }, false, i == 5)) }
+        }
+        "spotlight" => { s.prefs.layout = .Spotlight; s.call.pinned_user_id = .Some("elena") }
+        "room-joining" => { s.call.phase = .JoiningVoice; s.call.participants.truncate(1) }
+        "launcher-search" => { s.query = "au"; s.cursor = 1u32 }
+        "launcher-empty" => s.query = "zzz"
+        "launcher-call" => s.active_sheet = .Launcher
+        "launcher-failed" => { demo_call(mut s); s.call.phase = .Failed; s.call.error_message = .Some("the voice server timed out") }
+        "settings-general" => s.active_sheet = .General
+        "settings-audio" => s.active_sheet = .AudioSettings
+        "settings-video" => s.active_sheet = .VideoSettings
+        "settings-connection" => s.active_sheet = .Diagnostics
+        "settings-account" => s.active_sheet = .SignIn
+        "share" | "hover-share" => { s.active_sheet = .ScreenPicker; s.call.self_stream = true; s.prefs.selected_capture_source_id = 2u32 }
+        "sign-in" => s.auth = .SignedOut
+        "sign-in-token" => { s.auth = .AuthError { message: "Discord didn’t accept that token" }; s.token_form = true }
+        "sign-in-idle" => { s.auth = .SignedOut; s.remote_auth = .Idle }
+        "sign-in-scanned" => { s.auth = .SignedOut; s.remote_auth = .ScannedPendingConfirm { user_id: "elena", username: "elena.rossi", avatar_hash: "" } }
+        "floating" | "floating-voices" | "hover-floating" => s.drawer = .PopOut
+        _ => ()
+    }
+}
+
+priv fn draw_proof(s: DanteAppState, mut v: ui.View<dante.model.UserIntent>) {
+    let viewport = v.vp()
+    let state = s.ctrl.state
+    let docked = !(state.drawer is .PopOut)
+    let panel = ui.Size { w: s.panel_frame.w, h: s.panel_frame.h }
+    let notched = state.has_hardware_notch
+    let top: f32 = if !docked { 40.0 } else if notched { 0.0 } else if state.drawer is .Collapsed { 3.0 } else { state.notch_h + dante.mac.ISLAND_GAP }
+    v.stack("desktop", ui.Box.fill()) { mut v =>
+        if ui.ExternalSlot.new(WALLPAPER_SLOT) is .Some(slot) {
+            v.image("wallpaper", viewport, ui.ImageId.external(slot))
+            v.decorative()
+        }
+        v.col("place", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top } }) { mut v =>
+            v.col("window", ui.Box.fixed(panel.w, panel.h)) { mut v => dante.ui.draw_panel(state, panel, mut v) }
+        }
+        if notched && docked {
+            // The camera housing covers whatever is under it, exactly as on the machine.
+            let housing = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(0x000000u32, 1.0)), radii: .Some(ui.CornerRadii.new(0.0, 0.0, 9.0, 9.0)), overlay: true, blocks_input: false
+            })
+            v.col("housing_lane", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                v.rect("housing", ui.Box { style: housing, w: .Fixed { pt: state.notch_w }, h: .Fixed { pt: state.notch_h } })
+            }
+        }
+    }
+}
+
+/// Fill a live window with sample data for `--demo`, optionally in one of the proof states.
+fn load_demo(mut s: dante.model.AppSnapshot, mut media: MediaBridge, name: str, now_ms: u64) needs { dante.video.CvSys, std.Unsafe } {
+    demo_state(mut s)
+    s.qr_slot_ready = publish_demo_pictures(mut media, now_ms)
+    s.guild_icon_slot_ready = true
+    // Being recorded is the point of a demo.
+    s.prefs.hide_from_screen_share = false
+    if name != "" { apply_proof(mut s, name) }
+    s.call.started_at_ms = now_ms - 842_000u64
+}
+
+priv const DEMO_QR_URL: str = "https://discord.com/ra/dante-remote-auth-qr-demo-fingerprint"
+
+/// Stand-ins for cameras, the server icon and the sign-in code, through the normal IOSurface path.
+priv fn publish_demo_pictures(mut media: MediaBridge, now_ms: u64) -> bool needs { dante.video.CvSys, std.Unsafe } {
+    let gen = 1u64
+    media.session_gen = gen
+    media.mailbox.set_generation(gen)
+    let _ = dante.video.fill_and_publish_test_pattern(media.mailbox, 1u32, gen, 640u64, 360u64, 24u64, 0u32, now_ms)
+    let _ = dante.video.fill_and_publish_test_pattern(media.mailbox, 3u32, gen, 640u64, 360u64, 58u64, 1u32, now_ms)
+    let _ = dante.video.fill_and_publish_test_pattern(media.mailbox, SLOT_GUILD_ICON, gen, 64u64, 64u64, 12u64, 2u32, now_ms)
+    media.publish_qr_code(DEMO_QR_URL, now_ms)
+}
+
+/// Write one PNG per state and display kind into `out_dir`.
+pub fn capture_screenshots(out_dir: str, scale: ui.BackingScale) -> bool needs {
+    ui.WindowHost,
+    ui.MacUnsafeHost,
+    dante.audio.RingSys,
+    dante.audio.AudioUnitSys,
+    dante.audio.OpusSys,
+    dante.audio.CoreAudioSys,
+    dante.audio.CoreFoundationSys,
+    dante.video.CvSys,
+    dante.video.AvSys,
+    dante.video.ScSys,
+    objc.Runtime,
+    objc.ObjcArc,
+    objc.AutoreleasePool,
+    objc.ClassRuntime,
+    objc.BlockRuntime,
+    std.Unsafe,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let _ = try std.sys.Fs.make_dir_all(out_dir)
+    let now_ns = std.sys.Clock.now()
+    let now_ms = now_ns / 1_000_000u64
+    let media = MediaBridge.new()
+    let qr_ready = publish_demo_pictures(mut media, now_ms)
+    let _ = dante.video.fill_and_publish_test_pattern(media.mailbox, WALLPAPER_SLOT, media.session_gen, 640u64, 420u64, 0u64, 3u32, now_ms)
+
+    let r = ui.app.Runner.open_headless<ui.app.Main, dante.model.UserIntent>(scale)
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    // Nothing else can wake a headless window, so never sleep between frames.
+    r.set_idle_wait_ms(0u64)
+
+    let saved: u64 = 0u64
+    for notched in [true, false] {
+        for name in PROOFS {
+            let st = make_initial_state(-1i32, now_ns)
+            demo_state(mut st.ctrl.state)
+            st.ctrl.state.has_hardware_notch = notched
+            st.ctrl.state.notch_w = if notched { 200.0 } else { 0.0 }
+            st.ctrl.state.notch_h = if notched { 38.0 } else { 30.0 }
+            st.ctrl.state.guild_icon_slot_ready = true
+            st.ctrl.state.qr_slot_ready = qr_ready
+            st.ctrl.state.remote_auth = .QrReady { qr_url: DEMO_QR_URL, fingerprint: "demo", expires_at_ms: now_ms + 120_000u64 }
+            apply_proof(mut st.ctrl.state, name)
+            let size = dante.ui.panel_size(st.ctrl.state)
+            // Caught halfway open, where a layout that reflows would give itself away.
+            if name.starts_with("morph") { size = ui.Size { w: size.w * 0.7, h: size.h * 0.55 } }
+            st.panel_frame = dante.mac.PanelFrame { x: 0.0, y: 0.0, w: size.w, h: size.h, visible: true, animating: false, content_alpha: 1.0 }
+            for step in 0..(if proof_pointer(name).is_some() { 5u64 } else { 3u64 }) {
+                let _ = r.next(
+                    mut st,
+                    |s: DanteAppState, mut sh: ui.app.Shell<ui.app.Main, dante.model.UserIntent>| {
+                        sh.window_with(ui.app.MAIN, "Dante", ui.app.WindowSpec {
+                            kind: .FloatingPanel {
+                                size: ui.Size { w: s.panel_frame.w + 2.0 * PROOF_MARGIN, h: s.panel_frame.h + PROOF_MARGIN + 36.0 }
+                                origin: .None
+                                focus: .NonActivating
+                                visible: true
+                            }
+                            theme: .Dark
+                            // Show where things land, not whatever they were passing through.
+                            motion: .Instant
+                        })
+                    },
+                    |_id: ui.app.Main, s: DanteAppState, mut v: ui.View<dante.model.UserIntent>| { draw_proof(s, mut v) },
+                    |mut s: DanteAppState, move msg: dante.model.UserIntent, mut _cmds: ui.Cmds<dante.model.UserIntent>| {
+                        let _ = s.ctrl.on_intent(move msg, now_ms)
+                    },
+                )
+                let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                    let _ = media.pump_frame(mut st.ctrl, mut sh, .None, .None, now_ms + step * 16u64)
+                    if proof_pointer(name) is .Some((px, py)) {
+                        let top: f32 = if st.ctrl.state.drawer is .PopOut { 40.0 } else if notched { 0.0 } else { 30.0 + dante.mac.ISLAND_GAP }
+                        // Host events carry sixteenths of a point.
+                        let _ = sh.post_event(ui.engine.EV_MOVE, 0u32, ((PROOF_MARGIN + size.w * px) * 16.0).to_i32(), ((top + size.h * py) * 16.0).to_i32())
+                    }
+                }
+                r.invalidate(ui.app.MAIN)
+            }
+            let ok = false
+            let kind = if notched { "notch" } else { "island" }
+            let _ = r.with_window(ui.app.MAIN) { mut sh => ok = sh.screenshot(std.path.join(out_dir, "${kind}-${name}.png")) }
+            if ok { saved += 1u64 } else { std.sys.Stdio.eprintln("Could not render ${kind}-${name}") }
+        }
+    }
+    MediaBridge.shutdown(move media)
+    let total = PROOFS.len() * 2u64
+    std.sys.Stdio.eprintln("Rendered ${saved} of ${total} proofs to $out_dir")
+    saved == total
+}

@@ -1,0 +1,476 @@
+namespace dante.control
+
+test "out-of-order voice server and voice state start voice session once" {
+    let ctrl = Controller.new()
+    let _ = ctrl.on_gateway_event(.Connected {
+        session_id: "gw-1"
+        user: dante.model.AccountUser { id: "100", username: "markus", display_name: "Markus", avatar_hash: "" }
+    })
+    let join_cmds = ctrl.on_intent(.JoinChannel {
+        guild_id: .Some("g1")
+        channel_id: "c1"
+        channel_name: "Lounge"
+    }, 1000)
+    assert join_cmds.len() >= 1
+    let gen = ctrl.state.call.generation
+
+    // VOICE_SERVER_UPDATE arrives BEFORE VOICE_STATE_UPDATE
+    let c1 = ctrl.on_gateway_event(.VoiceServerUpdate {
+        guild_id: .Some("g1")
+        channel_id: .Some("c1")
+        endpoint: "us-west.discord.media"
+        token: "vtok"
+    })
+    assert c1.len() == 0
+
+    // VOICE_STATE_UPDATE completes the pair and emits StartVoiceSession
+    let c2 = ctrl.on_gateway_event(.VoiceStateUpdate {
+        guild_id: .Some("g1")
+        channel_id: .Some("c1")
+        user_id: "100"
+        display_name: "Markus"
+        session_id: "vsess"
+        self_mute: false
+        self_deaf: false
+        self_video: false
+        self_stream: false
+    })
+    let started: u64 = 0
+    for cmd in c2 {
+        if cmd is .StartVoiceSession { generation, .. } && generation == gen {
+            started += 1
+        }
+    }
+    assert started == 1
+}
+
+test "stale voice generation events are ignored after switching channels" {
+    let ctrl = Controller.new()
+    let _ = ctrl.on_intent(.JoinChannel {
+        guild_id: .Some("g1")
+        channel_id: "c1"
+        channel_name: "Room A"
+    }, 1000)
+    let gen1 = ctrl.state.call.generation
+
+    let _ = ctrl.on_intent(.JoinChannel {
+        guild_id: .Some("g1")
+        channel_id: "c2"
+        channel_name: "Room B"
+    }, 2000)
+    let gen2 = ctrl.state.call.generation
+    assert gen2 > gen1
+
+    let _ = ctrl.on_voice_event(.Connected {
+        generation: gen1
+        aead_mode: "aead_aes256_gcm_rtpsize"
+        voice_region: "old"
+    })
+    assert ctrl.state.call.phase is .JoiningVoice
+
+    let _ = ctrl.on_voice_event(.Connected {
+        generation: gen2
+        aead_mode: "aead_aes256_gcm_rtpsize"
+        voice_region: "us-west"
+    })
+    assert ctrl.state.call.phase is .Connected
+    assert ctrl.state.call.telemetry.voice_region == "us-west"
+}
+
+test "pinned participant clears when participant leaves" {
+    let ctrl = Controller.new()
+    let _ = ctrl.on_intent(.EnterLocalStudio, 5000)
+    let _ = ctrl.on_intent(.PinParticipant(.Some("loopback-peer")), 5100)
+    assert ctrl.state.call.pinned_user_id == .Some("loopback-peer")
+    assert ctrl.state.prefs.layout is .Spotlight
+
+    let _ = ctrl.on_voice_event(.ParticipantDisconnected {
+        generation: ctrl.state.call.generation
+        user_id: "loopback-peer"
+    })
+    assert ctrl.state.call.pinned_user_id.is_none()
+}
+
+test "deafen implies mute and unmuting clears deafen" {
+    let ctrl = Controller.new()
+    let _ = ctrl.on_intent(.EnterLocalStudio, 100)
+    let _ = ctrl.on_intent(.ToggleDeafen, 200)
+    assert ctrl.state.call.self_deaf && ctrl.state.call.self_mute
+    let _ = ctrl.on_intent(.ToggleMute, 300)
+    assert !ctrl.state.call.self_mute && !ctrl.state.call.self_deaf
+}
+
+test "leaving a call invalidates generation so delayed Connected cannot reactivate mic" {
+    let ctrl = Controller.new()
+    let _ = ctrl.on_intent(.JoinChannel {
+        guild_id: .Some("g1")
+        channel_id: "c1"
+        channel_name: "Voice 1"
+    }, 100)
+    let old_gen = ctrl.state.call.generation
+    let _ = ctrl.on_intent(.LeaveCall, 200)
+    assert ctrl.state.call.generation > old_gen
+    assert ctrl.state.call.phase is .Idle
+
+    let late_cmds = ctrl.on_voice_event(.Connected {
+        generation: old_gen
+        aead_mode: "aead_aes256_gcm_rtpsize"
+        voice_region: "us-west"
+    })
+    assert late_cmds.len() == 0
+    assert ctrl.state.call.phase is .Idle
+}
+
+test "failed call stops camera and screen capture and ignores stale events" {
+    let ctrl = Controller.new()
+    let _ = ctrl.on_intent(.JoinChannel {
+        guild_id: .Some("g1")
+        channel_id: "c1"
+        channel_name: "Voice 1"
+    }, 100)
+    let gen = ctrl.state.call.generation
+    let _ = ctrl.on_intent(.ToggleCamera, 120)
+    let _ = ctrl.on_intent(.StartScreenShare(42), 140)
+    assert ctrl.state.call.self_video && ctrl.state.call.self_stream
+
+    let cmds = ctrl.on_voice_event(.Failed { generation: gen, message: "timeout" })
+    let stopped_cam = false
+    let stopped_scr = false
+    let stopped_aud = false
+    for cmd in cmds {
+        if cmd is .ConfigureCamera { active: false, .. } { stopped_cam = true }
+        if cmd is .ConfigureScreenShare { active: false, .. } { stopped_scr = true }
+        if cmd is .ConfigureAudio { active: false, .. } { stopped_aud = true }
+    }
+    assert stopped_cam && stopped_scr && stopped_aud
+    assert ctrl.state.call.generation > gen
+}
+
+test "delayed leave VoiceStateUpdate for old guild does not tear down newly joined channel" {
+    let ctrl = Controller.new()
+    let _ = ctrl.on_gateway_event(.Connected {
+        session_id: "gw-1"
+        user: dante.model.AccountUser { id: "100", username: "markus", display_name: "Markus", avatar_hash: "" }
+    })
+    let _ = ctrl.on_intent(.JoinChannel {
+        guild_id: .Some("g2")
+        channel_id: "c2"
+        channel_name: "New Room"
+    }, 500)
+
+    // Delayed leave ack from previous guild g1
+    let _ = ctrl.on_gateway_event(.VoiceStateUpdate {
+        guild_id: .Some("g1")
+        channel_id: .None
+        user_id: "100"
+        display_name: "Markus"
+        session_id: "old-sess"
+        self_mute: false
+        self_deaf: false
+        self_video: false
+        self_stream: false
+    })
+    assert ctrl.state.call.phase is .JoiningVoice
+    assert ctrl.state.call.channel_id == .Some("c2")
+}
+
+test "incremental ChannelsLoaded merges by channel ID without wiping prior channels" {
+    let ctrl = Controller.new()
+    let _ = ctrl.on_gateway_event(.ChannelsLoaded([
+        dante.model.VoiceChannelInfo { id: "c1", guild_id: .Some("g1"), name: "Alpha" }
+        dante.model.VoiceChannelInfo { id: "dm1", guild_id: .None, name: "Alice", kind: .Dm }
+    ]))
+    let _ = ctrl.on_gateway_event(.ChannelsLoaded([
+        dante.model.VoiceChannelInfo { id: "c2", guild_id: .Some("g2"), name: "Beta" }
+        dante.model.VoiceChannelInfo { id: "gdm1", guild_id: .None, name: "Friends", kind: .GroupDm }
+    ]))
+    assert ctrl.state.channels.len() == 2
+    assert ctrl.state.channels[0].id == "c1"
+    assert ctrl.state.channels[1].id == "c2"
+}
+
+test "video slots reserve slot 1 for local cam slot 2 for screen share and 3+ for remotes" {
+    let ctrl = Controller.new()
+    let _ = ctrl.on_intent(.JoinChannel {
+        guild_id: .Some("g1")
+        channel_id: "c1"
+        channel_name: "Stage"
+    }, 100)
+    let _ = ctrl.on_gateway_event(.VoiceStateUpdate {
+        guild_id: .Some("g1")
+        channel_id: .Some("c1")
+        user_id: "remote-1"
+        display_name: "Alice"
+        session_id: "s-alice"
+        self_mute: false
+        self_deaf: false
+        self_video: true
+        self_stream: false
+    })
+    assert ctrl.state.call.participants.len() == 2
+    assert ctrl.state.call.participants[1].video_slot == 3
+}
+
+test "opening SignIn sheet while signed out starts QR remote auth and handles QR + token" {
+    let ctrl = Controller.new()
+    let open_cmds = ctrl.on_intent(.OpenSheet(.SignIn), 100)
+    let started_qr = false
+    for cmd in open_cmds {
+        if cmd is .StartRemoteAuth { started_qr = true }
+    }
+    assert started_qr
+    assert ctrl.state.remote_auth is .Connecting
+
+    let qr_cmds = ctrl.on_gateway_event(.RemoteAuthUpdated(.QrReady {
+        qr_url: "https://discord.com/ra/test-fp"
+        fingerprint: "test-fp"
+        expires_at_ms: 99999
+    }))
+    let rendered = false
+    for cmd in qr_cmds {
+        if cmd is .RenderQrTexture { qr_url } && qr_url == "https://discord.com/ra/test-fp" {
+            rendered = true
+        }
+    }
+    assert rendered
+
+    let auth_cmds = ctrl.on_gateway_event(.RemoteAuthSucceeded {
+        token: "remote-auth-user-token"
+    })
+    let authed = false
+    for cmd in auth_cmds {
+        if cmd is .Authenticate { token, kind } && token == "remote-auth-user-token" && (kind is .User) {
+            authed = true
+        }
+    }
+    assert authed
+    assert ctrl.state.auth is .SigningIn
+}
+
+test "hover peeks, a click holds, and Escape steps back one level at a time" {
+    let ctrl = Controller.new()
+    ctrl.state.drawer = .Collapsed
+    let _ = ctrl.on_intent(.Peek, 0)
+    assert (ctrl.state.drawer is .Compact) && !ctrl.state.held_open
+    let _ = ctrl.on_intent(.SetQuery("des"), 1)
+    assert ctrl.state.held_open
+
+    let _ = ctrl.on_intent(.OpenSheet(.AudioSettings), 2)
+    assert (ctrl.state.drawer is .Expanded) && ctrl.state.held_open && ctrl.state.query == ""
+    let _ = ctrl.on_intent(.Dismiss, 3)
+    assert (ctrl.state.active_sheet is .None) && (ctrl.state.drawer is .Expanded)
+    let _ = ctrl.on_intent(.SetQuery("x"), 4)
+    let _ = ctrl.on_intent(.Dismiss, 5)
+    assert ctrl.state.query == "" && (ctrl.state.drawer is .Expanded)
+    let _ = ctrl.on_intent(.Dismiss, 6)
+    assert (ctrl.state.drawer is .Collapsed) && !ctrl.state.held_open
+
+    // A hover never downgrades a panel that is already open.
+    let _ = ctrl.on_intent(.ToggleDrawer, 7)
+    let _ = ctrl.on_intent(.Peek, 8)
+    assert (ctrl.state.drawer is .Expanded) && ctrl.state.held_open
+}
+
+test "running a command closes the launcher but moving through it does not" {
+    let ctrl = Controller.new()
+    let _ = ctrl.on_intent(.EnterLocalStudio, 0)
+    let _ = ctrl.on_intent(.OpenSheet(.Launcher), 1)
+    let _ = ctrl.on_intent(.SetQuery("mu"), 2)
+    let _ = ctrl.on_intent(.SetCursor(1), 3)
+    assert (ctrl.state.active_sheet is .Launcher) && ctrl.state.query == "mu" && ctrl.state.cursor == 1
+    let _ = ctrl.on_intent(.ToggleMute, 4)
+    assert (ctrl.state.active_sheet is .None) && ctrl.state.query == "" && ctrl.state.cursor == 0
+    assert ctrl.state.call.self_mute
+}
+
+test "leaving sign-in cancels the phone handshake" {
+    let ctrl = Controller.new()
+    let _ = ctrl.on_intent(.OpenSheet(.SignIn), 0)
+    let cancelled = false
+    for cmd in ctrl.on_intent(.Dismiss, 1) { if cmd is .CancelRemoteAuth { cancelled = true } }
+    assert cancelled && (ctrl.state.remote_auth is .Idle) && (ctrl.state.active_sheet is .None)
+}
+
+test "the floating window needs a call and leaves with it" {
+    let ctrl = Controller.new()
+    let _ = ctrl.on_intent(.SetDrawerState(.PopOut), 0)
+    assert ctrl.state.drawer is .Expanded
+    let _ = ctrl.on_intent(.EnterLocalStudio, 1)
+    let _ = ctrl.on_intent(.SetDrawerState(.PopOut), 2)
+    assert ctrl.state.drawer is .PopOut
+    let _ = ctrl.on_intent(.LeaveCall, 3)
+    assert (ctrl.state.drawer is .Collapsed) && !ctrl.state.held_open
+}
+
+test "unpinning returns to the grid" {
+    let ctrl = Controller.new()
+    let _ = ctrl.on_intent(.EnterLocalStudio, 0)
+    let _ = ctrl.on_intent(.PinParticipant(.Some("self")), 1)
+    assert ctrl.state.prefs.layout is .Spotlight
+    let _ = ctrl.on_intent(.PinParticipant(.None), 2)
+    assert ctrl.state.prefs.layout is .Grid
+}
+
+test "the leaving sound is asked for before the audio stops" {
+    let c = Controller.new()
+    let _ = c.on_intent(.EnterLocalStudio, 1u64)
+    let sound: Option<u64> = .None
+    let stop: Option<u64> = .None
+    let cmds = c.on_intent(.LeaveCall, 2u64)
+    for i in 0..cmds.len() {
+        match cmds[i] {
+            .PlayChime(kind) => { assert kind is .Leave; sound = .Some(i) }
+            .ConfigureAudio { active, .. } => { assert !active; stop = .Some(i) }
+            _ => ()
+        }
+    }
+    let (.Some(a), .Some(b)) = (sound, stop) else { assert false; return }
+    assert a < b
+}
+
+test "undeafening puts the microphone back how it was" {
+    let c = Controller.new()
+    let _ = c.on_intent(.EnterLocalStudio, 1u64)
+    let _ = c.on_intent(.ToggleDeafen, 2u64)
+    assert c.state.call.self_mute && c.state.call.self_deaf
+    let _ = c.on_intent(.ToggleDeafen, 3u64)
+    assert !c.state.call.self_mute && !c.state.call.self_deaf
+    // Muted on purpose, then deafened: still muted afterwards.
+    let _ = c.on_intent(.ToggleMute, 4u64)
+    let _ = c.on_intent(.ToggleDeafen, 5u64)
+    let _ = c.on_intent(.ToggleDeafen, 6u64)
+    assert c.state.call.self_mute && !c.state.call.self_deaf
+}
+
+/// Signed in as `me`, with Alice already in `c1`, Bob in `c2`, and nobody else in voice.
+priv fn with_people() -> Controller {
+    let c = Controller.new()
+    let _ = c.on_gateway_event(.Connected { session_id: "gw", user: dante.model.AccountUser { id: "me", username: "me", display_name: "Me", avatar_hash: "" } })
+    let _ = c.on_gateway_event(.ChannelsLoaded([
+        dante.model.VoiceChannelInfo { id: "c1", guild_id: .Some("g1"), name: "Lounge" }
+        dante.model.VoiceChannelInfo { id: "c2", guild_id: .Some("g1"), name: "Desk" }
+    ]))
+    let _ = c.on_gateway_event(.VoiceRosterLoaded { guild_ids: ["g1"], members: [
+        dante.model.VoiceMember { user_id: "alice", display_name: "Alice", guild_id: .Some("g1"), channel_id: "c1" }
+        dante.model.VoiceMember { user_id: "bob", display_name: "Bob", guild_id: .Some("g1"), channel_id: "c2" }
+    ] })
+    c
+}
+
+priv fn join_c1(mut c: Controller) {
+    let _ = c.on_intent(.JoinChannel { guild_id: .Some("g1"), channel_id: "c1", channel_name: "Lounge" }, 10u64)
+}
+
+priv fn connect(mut c: Controller) {
+    let _ = c.on_voice_event(.Connected { generation: c.state.call.generation, aead_mode: "", voice_region: "" })
+}
+
+/// Someone's voice state as Discord sends it; an empty channel means they left. Returns the sounds.
+priv fn moved(mut c: Controller, user: str, guild: str, channel: str, muted: bool) -> str {
+    let cmds = c.on_gateway_event(.VoiceStateUpdate {
+        guild_id: .Some(guild.clone()), channel_id: if channel == "" { .None } else { .Some(channel.clone()) }, user_id: user.clone()
+        display_name: "", session_id: "s", self_mute: muted, self_deaf: false, self_video: false, self_stream: false
+    })
+    let heard = ""
+    for cmd in cmds { if cmd is .PlayChime(kind) { heard.push("${kind} ") } }
+    heard
+}
+
+priv fn names(c: Controller) -> str {
+    let out = ""
+    for p in c.state.call.participants { out.push("${p.display_name} ") }
+    out
+}
+
+test "people already in a channel are there when you join" {
+    let c = with_people()
+    join_c1(mut c)
+    assert names(c) == "Me Alice "
+    // Nobody arrived, so nothing is announced, before or after connecting.
+    assert moved(mut c, "alice", "g1", "c1", true) == ""
+    connect(mut c)
+    assert moved(mut c, "alice", "g1", "c1", false) == ""
+    assert names(c) == "Me Alice "
+}
+
+test "others joining and leaving your channel are heard exactly once" {
+    let c = with_people()
+    join_c1(mut c)
+    connect(mut c)
+    assert moved(mut c, "bob", "g1", "c1", false) == "ChimeKind.Join "
+    assert names(c) == "Me Alice Bob "
+    assert moved(mut c, "bob", "g1", "c1", true) == ""
+    // The voice server and the gateway both report someone going, in either order.
+    let _ = c.on_voice_event(.ParticipantDisconnected { generation: c.state.call.generation, user_id: "bob" })
+    assert names(c) == "Me Alice "
+    assert moved(mut c, "bob", "g1", "c2", false) == "ChimeKind.Leave "
+    assert moved(mut c, "alice", "g1", "", false) == "ChimeKind.Leave "
+    assert names(c) == "Me "
+    // Elsewhere is none of your business, and so is your own echo.
+    assert moved(mut c, "carol", "g1", "c2", false) == ""
+    assert moved(mut c, "me", "g1", "c1", false) == ""
+}
+
+test "arrivals are silent while deafened, with call sounds off, or before you are connected" {
+    let c = with_people()
+    join_c1(mut c)
+    assert moved(mut c, "bob", "g1", "c1", false) == ""
+    connect(mut c)
+    let _ = c.on_intent(.ToggleDeafen, 20u64)
+    assert moved(mut c, "bob", "g1", "c2", false) == ""
+    let _ = c.on_intent(.ToggleDeafen, 21u64)
+    let _ = c.on_intent(.ToggleChimes, 22u64)
+    assert moved(mut c, "bob", "g1", "c1", false) == ""
+    assert names(c) == "Me Alice Bob "
+}
+
+test "someone only the voice server knows about was there first" {
+    let c = with_people()
+    join_c1(mut c)
+    connect(mut c)
+    let gen = c.state.call.generation
+    let _ = c.on_voice_event(.ParticipantsPresent { generation: gen, user_ids: ["me", "alice", "dave"] })
+    assert names(c) == "Me Alice Participant "
+    assert moved(mut c, "dave", "g1", "c1", true) == ""
+    // A dropped connection that comes back brings the person back with it.
+    let _ = c.on_voice_event(.ParticipantDisconnected { generation: gen, user_id: "alice" })
+    let _ = c.on_voice_event(.ParticipantsPresent { generation: gen, user_ids: ["alice"] })
+    assert names(c) == "Me Participant Alice "
+    // News from a call you already left changes nothing.
+    let _ = c.on_voice_event(.ParticipantsPresent { generation: gen - 1u64, user_ids: ["erin"] })
+    assert c.state.call.participants.len() == 3u64
+}
+
+test "channel head counts follow people around" {
+    let c = with_people()
+    assert c.state.channels[0].active_user_count == 1u32 && c.state.channels[1].active_user_count == 1u32
+    let _ = moved(mut c, "bob", "g1", "c1", false)
+    assert c.state.channels[0].active_user_count == 2u32 && !c.state.channels[1].has_active_call
+    // The channel list can load again after the people did.
+    let _ = c.on_gateway_event(.ChannelsLoaded([dante.model.VoiceChannelInfo { id: "c1", guild_id: .Some("g1"), name: "Lounge" }]))
+    assert c.state.channels[0].active_user_count == 2u32
+    let _ = moved(mut c, "bob", "g1", "", false)
+    let _ = moved(mut c, "alice", "g1", "", false)
+    assert !c.state.channels[0].has_active_call
+}
+
+test "a late goodbye from the old server does not remove someone who moved to yours" {
+    let c = with_people()
+    join_c1(mut c)
+    connect(mut c)
+    let _ = moved(mut c, "erin", "g2", "x1", false)
+    assert moved(mut c, "erin", "g1", "c1", false) == "ChimeKind.Join "
+    assert moved(mut c, "erin", "g2", "", false) == ""
+    assert c.state.call.participants.len() == 3u64
+}
+
+test "reconnecting catches up quietly" {
+    let c = with_people()
+    join_c1(mut c)
+    connect(mut c)
+    let cmds = c.on_gateway_event(.VoiceRosterLoaded { guild_ids: ["g1"], members: [
+        dante.model.VoiceMember { user_id: "bob", display_name: "Bob", guild_id: .Some("g1"), channel_id: "c1" }
+    ] })
+    for cmd in cmds { assert !(cmd is .PlayChime(_)) }
+    assert names(c) == "Me Bob "
+}

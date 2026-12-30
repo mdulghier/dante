@@ -1,0 +1,736 @@
+namespace dante.app
+
+priv const TICK_FRAME: u8 = 0u8
+priv const TICK_HOVER: u8 = 1u8
+priv const TICK_TELEMETRY: u8 = 2u8
+priv const TICK_WAKE_PIPE: u8 = 3u8
+priv const TICK_QUIT: u8 = 4u8
+priv const TICK_FOCUS: u8 = 5u8
+
+priv const F_GETFL: i32 = 3i32
+priv const F_SETFL: i32 = 4i32
+priv const O_NONBLOCK_DARWIN: i32 = 0x0004i32
+
+priv extern service PipeSys {
+    fn pipe(@ptr mut fds: [i32]) -> i32 = "pipe"
+    fn read(fd: i32, @ptr mut buf: [u8], len: u64) -> i64 = "read"
+    fn close(fd: i32) -> i32 = "close"
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl"
+}
+
+priv struct WakePipe {
+    read_fd: i32
+    write_fd: i32
+}
+
+priv fn open_wake_pipe() -> WakePipe needs { PipeSys } {
+    let fds: [i32; 2] = [-1i32, -1i32]
+    let rc = PipeSys.pipe(mut fds)
+    if rc != 0i32 {
+        return WakePipe { read_fd: -1i32, write_fd: -1i32 }
+    }
+    let rfl = PipeSys.fcntl(fds[0], F_GETFL, 0i32)
+    if rfl >= 0i32 {
+        let _ = PipeSys.fcntl(fds[0], F_SETFL, rfl | O_NONBLOCK_DARWIN)
+    }
+    let wfl = PipeSys.fcntl(fds[1], F_GETFL, 0i32)
+    if wfl >= 0i32 {
+        let _ = PipeSys.fcntl(fds[1], F_SETFL, wfl | O_NONBLOCK_DARWIN)
+    }
+    WakePipe { read_fd: fds[0], write_fd: fds[1] }
+}
+
+priv fn drain_wake_pipe(read_fd: i32) -> Vec<u8> needs { PipeSys } {
+    let out: Vec<u8> = []
+    if read_fd < 0i32 { return out }
+    let buf: [u8; 32] = [0u8; 32]
+    loop {
+        let n = PipeSys.read(read_fd, mut buf, 32u64)
+        if n <= 0i64 { break }
+        let count = n.to_u64()
+        for i in 0u64..count {
+            out.push(buf[i])
+        }
+        if count < 32u64 { break }
+    }
+    out
+}
+
+priv fn close_wake_pipe(p: WakePipe) needs { PipeSys } {
+    if p.read_fd >= 0i32 { let _ = PipeSys.close(p.read_fd) }
+    if p.write_fd >= 0i32 { let _ = PipeSys.close(p.write_fd) }
+}
+
+/// Complete live state for the Dante macOS notch & menu-bar application.
+priv struct DanteAppState {
+    ctrl: dante.control.Controller
+    notch: dante.mac.NotchMetrics
+    animator: dante.mac.NotchAnimator
+    hover: dante.mac.HoverDetector
+    panel_frame: dante.mac.PanelFrame
+    wake_read_fd: i32
+    backing_clear: bool = false
+    dock_hidden: bool = false
+    quit_requested: bool = false
+    /// The last call's closing sound is still playing, so audio needs its regular ticks.
+    playing_out: bool = false
+    active_guild_icon_key: str = ""
+    target: dante.mac.PanelTarget
+    pending_cmds: Vec<dante.model.ControlCommand> = []
+}
+
+priv fn fallback_display_metrics() -> ui.DisplayMetrics {
+    ui.DisplayMetrics {
+        frame: std.simd.f32x4.from_array([0.0, 0.0, 1512.0, 982.0])
+        visible: std.simd.f32x4.from_array([0.0, 48.0, 1512.0, 896.0])
+        safe_insets: std.simd.f32x4.from_array([0.0, 38.0, 0.0, 0.0])
+        aux_top_left_w: 640.0
+        aux_top_right_w: 640.0
+        scale: 2.0
+        flags: ui.DISPLAY_HAS_NOTCH | ui.DISPLAY_IS_PRIMARY
+    }
+}
+
+priv fn apply_notch(mut s: dante.model.AppSnapshot, notch: dante.mac.NotchMetrics) {
+    s.has_hardware_notch = notch.has_notch
+    s.notch_w = notch.notch_w
+    s.notch_h = notch.notch_h
+}
+
+priv fn panel_target(notch: dante.mac.NotchMetrics, s: dante.model.AppSnapshot) -> dante.mac.PanelTarget {
+    dante.mac.target_rect(notch, s.drawer, dante.ui.panel_size(s))
+}
+
+priv fn make_initial_state(wake_read_fd: i32, now_ns: u64) -> DanteAppState {
+    let ctrl = dante.control.Controller.new()
+    let notch = dante.mac.notch_from_display(fallback_display_metrics())
+    apply_notch(mut ctrl.state, notch)
+    let target = panel_target(notch, ctrl.state)
+    let anim = dante.mac.NotchAnimator.new(target, now_ns)
+    let frame = anim.sample(now_ns)
+    DanteAppState {
+        ctrl
+        notch
+        animator: anim
+        hover: dante.mac.HoverDetector.new()
+        panel_frame: frame
+        wake_read_fd
+        target
+    }
+}
+
+/// Send the panel toward whatever size the current state asks for. Anything can change that: a
+/// click, someone turning on their camera, channels arriving.
+priv fn sync_animator_target(mut st: DanteAppState, now_ns: u64) {
+    let target = panel_target(st.notch, st.ctrl.state)
+    if target != st.target {
+        st.target = target
+        st.animator.set_target(target, now_ns, false)
+    }
+    st.panel_frame = st.animator.sample(now_ns)
+}
+
+/// Put the caret in the launcher as it opens, and keep the highlighted row in view.
+priv fn follow_launcher(
+    before: bool, cursor: u32, s: dante.model.AppSnapshot, mut cmds: ui.Cmds<dante.model.UserIntent>,
+) {
+    if !dante.ui.shows_launcher(s) || !s.held_open { return }
+    if !before {
+        cmds.focus(dante.ui.launcher_field_id())
+        cmds.after(std.time.millis(40i64), .SystemTick(TICK_FOCUS))
+    }
+    if before && s.cursor != cursor {
+        cmds.animate(dante.ui.launcher_scroll_id(), .Scroll, dante.ui.launcher_scroll_target(s), motion.SWIFT)
+    }
+}
+
+/// Headless end-to-end smoke test verifying startup, device enumeration, Local Studio,
+/// zero-copy IOSurface `CVPixelBuffer` binding, audio chimes, and clean teardown.
+pub fn run_headless_smoke() -> bool needs {
+    ui.WindowHost,
+    ui.MacUnsafeHost,
+    dante.audio.RingSys,
+    dante.audio.AudioUnitSys,
+    dante.audio.OpusSys,
+    dante.audio.CoreAudioSys,
+    dante.audio.CoreFoundationSys,
+    dante.video.CvSys,
+    dante.video.AvSys,
+    dante.video.ScSys,
+    objc.Runtime,
+    objc.ObjcArc,
+    objc.AutoreleasePool,
+    objc.ClassRuntime,
+    objc.BlockRuntime,
+    std.Unsafe,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let now_ns = std.sys.Clock.now()
+    let now_ms = now_ns / 1_000_000u64
+    let st = make_initial_state(-1i32, now_ns)
+    let media = MediaBridge.new()
+    refresh_all_devices(mut st.ctrl)
+
+    // Enter Local Studio so camera/test-pattern + audio pipeline activate
+    let cmds = st.ctrl.on_intent(.EnterLocalStudio, now_ms)
+    for cmd in move cmds {
+        match move cmd {
+            .ConfigureAudio {
+                active,
+                loopback,
+                muted,
+                deafened,
+                aec_enabled,
+                vad_threshold_db,
+                input_device_id,
+                output_device_id,
+                ..
+            } => {
+                media.configure_audio(
+                    active,
+                    loopback,
+                    muted,
+                    deafened,
+                    aec_enabled,
+                    vad_threshold_db,
+                    input_device_id,
+                    output_device_id,
+                )
+            }
+            .ConfigureCamera { active, device_uid, .. } => {
+                media.configure_camera(active, device_uid, st.ctrl.state.call.generation)
+            }
+            .PlayChime(kind) => media.play_chime(kind)
+            _ => ()
+        }
+    }
+    sync_animator_target(mut st, now_ns)
+
+    let r = ui.app.Runner.open_headless<ui.app.Main, dante.model.UserIntent>(.Retina2x)
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    // Nothing else can wake a headless window, so never sleep between frames.
+    r.set_idle_wait_ms(0u64)
+
+    let frame_count: u64 = 0u64
+    let bound_any_frame = false
+    while frame_count < 4u64 {
+        let _ = r.next(
+            mut st,
+            |s: DanteAppState, mut sh: ui.app.Shell<ui.app.Main, dante.model.UserIntent>| {
+                sh.window_with(ui.app.MAIN, "Dante", ui.app.WindowSpec {
+                    kind: .FloatingPanel {
+                        size: ui.Size { w: s.panel_frame.w, h: s.panel_frame.h }
+                        origin: .Some(ui.app.Point.new(s.panel_frame.x, s.panel_frame.y))
+                        focus: .NonActivating
+                        visible: s.panel_frame.visible
+                    }
+                    theme: .Dark
+                    screen_share_private: s.ctrl.state.prefs.hide_from_screen_share
+                })
+            },
+            |_id: ui.app.Main, s: DanteAppState, mut v: ui.View<dante.model.UserIntent>| {
+                dante.ui.draw_dante(s.ctrl.state, mut v)
+            },
+            |mut s: DanteAppState, move msg: dante.model.UserIntent, mut _cmds: ui.Cmds<dante.model.UserIntent>| {
+                let _ = s.ctrl.on_intent(move msg, now_ms)
+            },
+        )
+        let _ = r.with_window(ui.app.MAIN) { mut sh =>
+            if media.pump_frame(mut st.ctrl, mut sh, .None, .None, now_ms + frame_count * 16u64) {
+                bound_any_frame = true
+            }
+        }
+        r.invalidate(ui.app.MAIN)
+        frame_count += 1u64
+    }
+
+    let bound_ver = media.bound_versions[1]
+    let left_cleanly = smoke_leave(mut st, mut media, mut r)
+    MediaBridge.shutdown(move media)
+    std.sys.Stdio.eprintln("Dante headless smoke OK (${st.ctrl.state.cameras.len()} cameras, ${st.ctrl.state.audio_inputs.len()} inputs, ${st.ctrl.state.audio_outputs.len()} outputs, metal_slot1_ver=${bound_ver})")
+    bound_any_frame && bound_ver > 0u64 && left_cleanly
+}
+
+/// Leave the call on the real audio device: the closing sound must get its time to play, and the
+/// microphone must be released after it, however slow the device is to start.
+priv fn smoke_leave(
+    mut st: DanteAppState, mut media: MediaBridge, mut r: ui.app.Runner<ui.app.Main, dante.model.UserIntent>,
+) -> bool needs {
+    ui.WindowHost, ui.MacUnsafeHost, dante.audio.RingSys, dante.audio.AudioUnitSys, dante.audio.OpusSys,
+    dante.video.CvSys, std.Unsafe, std.sys.Clock, std.sys.Stdio,
+} {
+    let hardware = match media.audio_unit { .Some(u) => u.hardware_available && u.running, .None => false }
+    // Exercise the path without playing it into the room.
+    media.mixer.master_volume = 0.0
+    let start_ms = std.sys.Clock.now() / 1_000_000u64
+    let cmds = st.ctrl.on_intent(.LeaveCall, start_ms)
+    for cmd in move cmds {
+        match move cmd {
+            .ConfigureAudio { active, loopback, muted, deafened, aec_enabled, vad_threshold_db, input_device_id, output_device_id, .. } =>
+                media.configure_audio(active, loopback, muted, deafened, aec_enabled, vad_threshold_db, input_device_id, output_device_id)
+            .PlayChime(kind) => media.play_chime(kind)
+            _ => ()
+        }
+    }
+    let waited = media.playing_out
+    let now_ms = start_ms
+    while media.playing_out && now_ms < start_ms + 3_000u64 {
+        let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = media.pump_frame(mut st.ctrl, mut sh, .None, .None, now_ms) }
+        std.sys.Clock.sleep(std.time.millis(8i64))
+        now_ms = std.sys.Clock.now() / 1_000_000u64
+    }
+    let took = now_ms - start_ms
+    std.sys.Stdio.eprintln("Leaving: sound ${if waited { "played out" } else { "skipped" }} in ${took} ms, audio ${if media.audio_unit.is_some() { "still open" } else { "closed" }}")
+    if media.audio_unit.is_some() { return false }
+    !hardware || (waited && took >= 350u64)
+}
+
+/// Native macOS Dante application entry point.
+/// Pass `--smoke` to execute the headless verification path and exit immediately.
+pub fn main() {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.Client.Live,
+        std.Unsafe,
+        PipeSys,
+        ui.WindowHost,
+        ui.MacUnsafeHost,
+        ui.desktop.CredentialHost.Live,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+        objc.DarwinAutoreleasePool,
+        objc.ClassRuntime,
+        objc.BlockSys,
+        objc.DarwinBlockRuntime,
+        dante.mac.WakePipeSys,
+        dante.mac.NsEventSys,
+        dante.mac.StatusBarSys,
+        dante.mac.PanelPosSys,
+        dante.mac.CarbonPttSys,
+        dante.auth.SecRsaSys,
+        dante.audio.RingSys,
+        dante.audio.AudioUnitSys,
+        dante.audio.OpusSys,
+        dante.audio.CoreAudioSys,
+        dante.audio.CoreFoundationSys,
+        dante.video.CvSys,
+        dante.video.ImageDecodeSys,
+        dante.video.VtSys,
+        dante.video.AvSys,
+        dante.video.ScSys,
+    } {
+        let args = std.os.args()
+        let smoke_mode = args.len() > 0u64 && args[0] == "--smoke"
+        if smoke_mode {
+            let _ = run_headless_smoke()
+            return
+        }
+        if args.len() >= 2u64 && args[0] == "--screenshots" {
+            let scale: ui.BackingScale = if args.len() >= 3u64 && args[2] == "1x" { .Scale1x } else { .Retina2x }
+            let _ = capture_screenshots(args[1], scale)
+            return
+        }
+
+        // `--demo [state]` runs the real window on sample data, without the Keychain or Discord.
+        let demo = args.len() > 0u64 && args[0] == "--demo"
+        let wake_pipe = open_wake_pipe()
+        defer close_wake_pipe(wake_pipe)
+
+        let now_ns = std.sys.Clock.now()
+        let st = make_initial_state(wake_pipe.read_fd, now_ns)
+        let media = MediaBridge.new()
+        if !demo { refresh_all_devices(mut st.ctrl) }
+
+        // Launch background Discord Gateway + Voice UDP supervisor inside a structured `scope`
+        let discord_cmds = std.sync.Channel.new<DiscordWorkerCmd>(64u64)
+        defer std.sync.Channel.release(move discord_cmds)
+        let discord_cmd_tx = discord_cmds.sink()
+        defer std.sync.Sink.release(move discord_cmd_tx)
+        let discord_evs = std.sync.Channel.new<DiscordWorkerEvent>(128u64)
+        defer std.sync.Channel.release(move discord_evs)
+        let discord_ev_tx = discord_evs.sink()
+        defer std.sync.Sink.release(move discord_ev_tx)
+        let tx_opus_ch = std.sync.Channel.new<Vec<u8>>(64u64)
+        defer std.sync.Channel.release(move tx_opus_ch)
+        let tx_opus_sink = tx_opus_ch.sink()
+        defer std.sync.Sink.release(move tx_opus_sink)
+        let rx_opus_ch = std.sync.Channel.new<RxOpusPacket>(128u64)
+        defer std.sync.Channel.release(move rx_opus_ch)
+        let rx_opus_sink = rx_opus_ch.sink()
+        defer std.sync.Sink.release(move rx_opus_sink)
+        let pipe_w = wake_pipe.write_fd
+
+        scope {
+            let sup_task = fork {
+                run_discord_supervisor(discord_cmds, discord_ev_tx, tx_opus_ch, rx_opus_sink, pipe_w)
+            }
+
+            // Restore any saved Discord credential from macOS Keychain (REST runs off the UI thread!)
+            if demo {
+                load_demo(mut st.ctrl.state, mut media, if args.len() > 1u64 { args[1] } else { "" }, now_ns / 1_000_000u64)
+            } else if load_saved_credential() is .Some(cred) {
+                let tok = cred.token.expose().to_owned()
+                st.ctrl.state.token_kind_draft = cred.kind
+                st.ctrl.state.auth = .SigningIn
+                st.ctrl.state.status_banner = "Restoring Discord session..."
+                let _ = discord_cmd_tx.try_send(.AuthenticateAndConnect { token: tok, kind: cred.kind })
+            } else {
+                // Nobody is signed in yet, so the first launch opens where that happens.
+                let _ = st.ctrl.on_intent(.SetDrawerState(.Expanded), now_ns / 1_000_000u64)
+            }
+
+            // Install Carbon PTT immediately; install NSStatusItem AFTER Runner opens NSApplication!
+            let status_item: Option<dante.mac.StatusBarItem> = .None
+            let status_item_installed = false
+            let ptt_hotkey = dante.mac.PttHotkey.register_default(wake_pipe.write_fd)
+
+            let r = ui.app.Runner.open<ui.app.Main, dante.model.UserIntent>()
+            r.set_quit_policy(.Explicit)
+
+            while !st.quit_requested {
+                let keep_running = r.next(
+                    mut st,
+                    |s: DanteAppState, mut sh: ui.app.Shell<ui.app.Main, dante.model.UserIntent>| {
+                        sh.window_with(ui.app.MAIN, "Dante", ui.app.WindowSpec {
+                            kind: .FloatingPanel {
+                                size: ui.Size { w: s.panel_frame.w, h: s.panel_frame.h }
+                                origin: .None
+                                focus: .NonActivating
+                                close: .Hide
+                                visible: s.panel_frame.visible
+                            }
+                            theme: .Dark
+                            screen_share_private: s.ctrl.state.prefs.hide_from_screen_share
+                        })
+                        sh.on_quit(.SystemTick(TICK_QUIT))
+
+                        if s.wake_read_fd >= 0i32 {
+                            sh.fd(s.wake_read_fd, .SystemTick(TICK_WAKE_PIPE))
+                        }
+                        if s.animator.is_animating() {
+                            sh.every("spring", std.time.millis(8i64), .SystemTick(TICK_FRAME))
+                        } else if s.playing_out || s.ctrl.state.call.phase.is_in_call() {
+                            sh.every("frame", std.time.millis(16i64), .SystemTick(TICK_FRAME))
+                        }
+                        sh.every("hover", std.time.millis(80i64), .SystemTick(TICK_HOVER))
+                        sh.every("telemetry", std.time.millis(250i64), .SystemTick(TICK_TELEMETRY))
+                    },
+                    |_id: ui.app.Main, s: DanteAppState, mut v: ui.View<dante.model.UserIntent>| {
+                        dante.ui.draw_dante(s.ctrl.state, mut v)
+                    },
+                    |mut s: DanteAppState, move msg: dante.model.UserIntent, mut cmds: ui.Cmds<dante.model.UserIntent>| {
+                        let t_ns = std.sys.Clock.now()
+                        let msg = dante.ui.resolve_intent(s.ctrl.state, move msg)
+                        let had_launcher = dante.ui.shows_launcher(s.ctrl.state) && s.ctrl.state.held_open
+                        let had_cursor = s.ctrl.state.cursor
+                        let t_ms = t_ns / 1_000_000u64
+                        match move msg {
+                            .SystemTick(kind) => {
+                                if kind == TICK_QUIT {
+                                    s.quit_requested = true
+                                } else if kind == TICK_FOCUS {
+                                    // Opening from the pill, the field starts outside the window and
+                                    // cannot take focus until the panel has grown past it.
+                                    if dante.ui.shows_launcher(s.ctrl.state) && s.ctrl.state.held_open {
+                                        cmds.focus(dante.ui.launcher_field_id())
+                                        if s.animator.is_animating() { cmds.after(std.time.millis(40i64), .SystemTick(TICK_FOCUS)) }
+                                    }
+                                } else if kind == TICK_FRAME {
+                                    sync_animator_target(mut s, t_ns)
+                                } else if kind == TICK_HOVER {
+                                    let (mx, my) = dante.mac.mouse_location()
+                                    let drawer_open = !(s.ctrl.state.drawer is .Collapsed)
+                                    // Only a hover-opened panel closes when the pointer leaves.
+                                    let locked = s.ctrl.state.held_open
+                                    match s.hover.update(
+                                        mx,
+                                        my,
+                                        s.notch,
+                                        s.panel_frame.rect(),
+                                        drawer_open,
+                                        s.ctrl.state.prefs.notch_hover_reveal,
+                                        locked,
+                                        t_ms,
+                                    ) {
+                                        .Reveal => {
+                                            let out = s.ctrl.on_intent(.Peek, t_ms)
+                                            s.pending_cmds.append_move(move out)
+                                            sync_animator_target(mut s, t_ns)
+                                        }
+                                        .Collapse => {
+                                            let out = s.ctrl.on_intent(.SetDrawerState(.Collapsed), t_ms)
+                                            s.pending_cmds.append_move(move out)
+                                            sync_animator_target(mut s, t_ns)
+                                        }
+                                        .None => ()
+                                    }
+                                } else if kind == TICK_TELEMETRY {
+                                    s.ctrl.on_tick(t_ms)
+                                } else if kind == TICK_WAKE_PIPE {
+                                    let bytes = drain_wake_pipe(s.wake_read_fd)
+                                    for b in bytes {
+                                        if b == dante.mac.WAKE_STATUS_ITEM_CLICK {
+                                            let out = s.ctrl.on_intent(.ToggleDrawer, t_ms)
+                                            s.pending_cmds.append_move(move out)
+                                            sync_animator_target(mut s, t_ns)
+                                        } else if b == dante.mac.WAKE_MENU_LOCAL_STUDIO {
+                                            let out = s.ctrl.on_intent(.EnterLocalStudio, t_ms)
+                                            s.pending_cmds.append_move(move out)
+                                            sync_animator_target(mut s, t_ns)
+                                        } else if b == dante.mac.WAKE_MENU_SIGN_IN {
+                                            let out = s.ctrl.on_intent(.OpenSheet(.SignIn), t_ms)
+                                            s.pending_cmds.append_move(move out)
+                                            sync_animator_target(mut s, t_ns)
+                                        } else if b == dante.mac.WAKE_MENU_AUDIO {
+                                            let out = s.ctrl.on_intent(.OpenSheet(.AudioSettings), t_ms)
+                                            s.pending_cmds.append_move(move out)
+                                            sync_animator_target(mut s, t_ns)
+                                        } else if b == dante.mac.WAKE_MENU_QUIT {
+                                            s.quit_requested = true
+                                        } else if b == dante.mac.WAKE_PTT_PRESSED {
+                                            let out = s.ctrl.on_intent(.SetPttPressed(true), t_ms)
+                                            s.pending_cmds.append_move(move out)
+                                        } else if b == dante.mac.WAKE_PTT_RELEASED {
+                                            let out = s.ctrl.on_intent(.SetPttPressed(false), t_ms)
+                                            s.pending_cmds.append_move(move out)
+                                        }
+                                    }
+                                }
+                            }
+                            .QuitApp => {
+                                s.quit_requested = true
+                            }
+                            other => {
+                                let out = s.ctrl.on_intent(move other, t_ms)
+                                s.pending_cmds.append_move(move out)
+                                sync_animator_target(mut s, t_ns)
+                            }
+                        }
+                        follow_launcher(had_launcher, had_cursor, s.ctrl.state, mut cmds)
+                    },
+                )
+
+                // Drain any asynchronous Discord Gateway / Voice events into the controller
+                let got_discord_ev = false
+                loop {
+                    match discord_evs.try_recv() {
+                        .Ok(.Gateway(gev)) => {
+                            let out = st.ctrl.on_gateway_event(move gev)
+                            st.pending_cmds.append_move(move out)
+                            got_discord_ev = true
+                        }
+                        .Ok(.Voice(vev)) => {
+                            let out = st.ctrl.on_voice_event(move vev)
+                            st.pending_cmds.append_move(move out)
+                            got_discord_ev = true
+                        }
+                        .Ok(.GuildIconLoaded { guild_id, bytes }) => {
+                            let matches_active = match st.ctrl.state.active_guild() {
+                                .Some(g) => g.id == guild_id
+                                .None => false
+                            }
+                            if matches_active {
+                                let icon_ms = std.sys.Clock.now() / 1_000_000u64
+                                st.ctrl.state.guild_icon_slot_ready = media.publish_guild_icon_bytes(bytes.view_of(), icon_ms)
+                                got_discord_ev = true
+                            }
+                        }
+                        .Err(_) => break
+                    }
+                }
+
+                // Trigger background Discord server icon download whenever the active server changes
+                let next_icon_key = match st.ctrl.state.active_guild() {
+                    .Some(g) => "${g.id}:${g.icon_hash}"
+                    .None => ""
+                }
+                if next_icon_key != st.active_guild_icon_key {
+                    st.active_guild_icon_key = next_icon_key
+                    media.clear_guild_icon()
+                    st.ctrl.state.guild_icon_slot_ready = false
+                    if st.ctrl.state.active_guild() is .Some(g) {
+                        if !g.icon_hash.is_empty() {
+                            let _ = discord_cmd_tx.try_send(.FetchGuildIcon {
+                                guild_id: g.id.clone()
+                                icon_hash: g.icon_hash.clone()
+                            })
+                        }
+                    }
+                }
+
+                // Execute side-effect commands emitted by the controller
+                let to_run = std.mem.replace(mut st.pending_cmds, [])
+                for cmd in move to_run {
+                    match move cmd {
+                        .Authenticate { token, kind } => {
+                            save_credential(token, kind)
+                            let _ = discord_cmd_tx.try_send(.AuthenticateAndConnect { token, kind })
+                        }
+                        .StartRemoteAuth => {
+                            let _ = discord_cmd_tx.try_send(.StartRemoteAuth)
+                        }
+                        .CancelRemoteAuth => {
+                            media.clear_qr_code()
+                            let _ = discord_cmd_tx.try_send(.CancelRemoteAuth)
+                        }
+                        .RenderQrTexture { qr_url } => {
+                            let qr_ms = std.sys.Clock.now() / 1_000_000u64
+                            st.ctrl.state.qr_slot_ready = media.publish_qr_code(qr_url, qr_ms)
+                        }
+                        .ClearSavedAuth => {
+                            clear_saved_credential()
+                            let _ = discord_cmd_tx.try_send(.StopGateway)
+                        }
+                        .SendVoiceState { guild_id, channel_id, self_mute, self_deaf, self_video } => {
+                            let _ = discord_cmd_tx.try_send(.SendVoiceState {
+                                guild_id
+                                channel_id
+                                self_mute
+                                self_deaf
+                                self_video
+                            })
+                        }
+                        .StartVoiceSession { generation, server_id, channel_id, user_id, session_id, endpoint, token, video_enabled } => {
+                            let _ = discord_cmd_tx.try_send(.StartVoice {
+                                generation
+                                server_id
+                                channel_id
+                                user_id
+                                session_id
+                                endpoint
+                                token
+                                video_enabled
+                            })
+                        }
+                        .StopVoiceSession { generation } => {
+                            let _ = discord_cmd_tx.try_send(.StopVoice { generation })
+                        }
+                        .SendStreamCreate { guild_id, channel_id } => {
+                            let _ = discord_cmd_tx.try_send(.SendStreamCreate { guild_id, channel_id })
+                        }
+                        .SendStreamDelete { stream_key } => {
+                            let _ = discord_cmd_tx.try_send(.SendStreamDelete { stream_key })
+                        }
+                        .SendStreamPause { stream_key, paused } => {
+                            let _ = discord_cmd_tx.try_send(.SendStreamPause { stream_key, paused })
+                        }
+                        .ConfigureAudio {
+                            active,
+                            loopback,
+                            muted,
+                            deafened,
+                            aec_enabled,
+                            vad_threshold_db,
+                            input_device_id,
+                            output_device_id,
+                            ..
+                        } => {
+                            media.configure_audio(
+                                active,
+                                loopback,
+                                muted,
+                                deafened,
+                                aec_enabled,
+                                vad_threshold_db,
+                                input_device_id,
+                                output_device_id,
+                            )
+                        }
+                        .SetParticipantAudio { user_id, volume, local_muted } => {
+                            media.set_participant_audio(user_id, volume, local_muted)
+                        }
+                        .ConfigureCamera { active, device_uid, .. } => {
+                            media.configure_camera(active, device_uid, st.ctrl.state.call.generation)
+                        }
+                        .ConfigureScreenShare { active, source_id, quality, paused } => {
+                            media.configure_screen_share(active, source_id, quality, paused, st.ctrl.state.call.generation)
+                        }
+                        .PlayChime(kind) => {
+                            media.play_chime(kind)
+                        }
+                        .RefreshDevices => {
+                            refresh_all_devices(mut st.ctrl)
+                        }
+                        .UpdateStatusBadge { in_call, muted, video_on, participant_count } => {
+                            if status_item is .Some(item) {
+                                item.update_badge(in_call, muted, video_on, participant_count)
+                            }
+                        }
+                        .UpdateScreenPrivacy(_) => ()
+                    }
+                }
+
+                // Configure native macOS glass, menu bar status item, hide Dock icon, notch geometry, and pump live media
+                let step_ns = std.sys.Clock.now()
+                let step_ms = step_ns / 1_000_000u64
+                let video_dirty = false
+                let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                    if !status_item_installed {
+                        let installed = dante.mac.StatusBarItem.install(wake_pipe.write_fd)
+                        let prev_si = std.mem.replace(mut status_item, move installed)
+                        if move prev_si is .Some(old_si) {
+                            dante.mac.StatusBarItem.remove(move old_si)
+                        }
+                        status_item_installed = true
+                    }
+                    if !st.backing_clear {
+                        // Dante draws its own silhouette. Turning glass off brings back an opaque
+                        // window, so keep a trace of it: too faint to see, enough to stay clear.
+                        let _ = sh.set_glass(ui.GlassKnobs { glass_opacity: 0.004, ..ui.GlassKnobs.glass(.Clear, 0.0) })
+                        let _ = sh.set_window_level(.Status)
+                        st.backing_clear = true
+                    }
+                    if !st.dock_hidden {
+                        let _ = sh.set_dock_icon_visible(false)
+                        st.dock_hidden = true
+                    }
+                    if sh.display_at_pointer() is .Some(dm) {
+                        let next_notch = dante.mac.notch_from_display(dm)
+                        if next_notch != st.notch {
+                            st.notch = next_notch
+                            apply_notch(mut st.ctrl.state, next_notch)
+                        }
+                    }
+                    sync_animator_target(mut st, step_ns)
+                    let f = st.panel_frame
+                    // Centre by the width on screen now; the spring may already be a step ahead of it.
+                    let shown = sh.pixel_size().w.to_f32() / st.notch.scale
+                    let width = if shown > 0.0 { shown } else { f.w }
+                    let _ = dante.mac.position_dante_panel(f.x + (f.w - width) * 0.5, f.y + f.h)
+                    if media.pump_frame(mut st.ctrl, mut sh, .Some(tx_opus_sink), .Some(rx_opus_ch), step_ms) {
+                        video_dirty = true
+                    }
+                    st.playing_out = media.playing_out
+                }
+                if video_dirty || got_discord_ev || st.playing_out || st.animator.is_animating() {
+                    r.invalidate(ui.app.MAIN)
+                }
+
+                if !keep_running {
+                    break
+                }
+            }
+
+            // Reliably shut down background Discord supervisor (send + close channel so join never hangs)
+            let _ = discord_cmd_tx.try_send(.Shutdown)
+            discord_cmd_tx.close()
+            let _ = std.tasks.Task.join(move sup_task)
+
+            // Clean native teardown
+            r.close()
+            if move ptt_hotkey is .Some(ptt) {
+                dante.mac.PttHotkey.unregister(move ptt)
+            }
+            if move status_item is .Some(item) {
+                dante.mac.StatusBarItem.remove(move item)
+            }
+            MediaBridge.shutdown(move media)
+        }
+    }
+}

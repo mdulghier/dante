@@ -1,0 +1,459 @@
+namespace dante.mac
+
+/// `NSVariableStatusItemLength` (`-1.0`) for macOS `NSStatusBar.statusItemWithLength:`.
+priv const NS_VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0
+
+/// Computed SF Symbol name, compact title text, and tooltip for the menu bar item.
+@derive(Eq, Show)
+pub struct StatusBadgeSpec {
+    pub symbol_name: str
+    pub title: str
+    pub tooltip: str
+}
+
+/// Pure badge presentation rules for the macOS menu bar status item.
+pub fn status_badge_spec(
+    in_call: bool,
+    muted: bool,
+    video_on: bool,
+    participant_count: u32,
+) -> StatusBadgeSpec {
+    if !in_call {
+        return StatusBadgeSpec {
+            symbol_name: "waveform.circle.fill"
+            title: ""
+            tooltip: "Dante — Discord Voice & Video"
+        }
+    }
+    let symbol_name = if video_on {
+        "video.fill"
+    } else if muted {
+        "mic.slash.fill"
+    } else {
+        "waveform"
+    }
+    let title = if participant_count > 0u32 {
+        " $participant_count"
+    } else {
+        ""
+    }
+    let tooltip = if video_on {
+        "Dante — In Video Call ($participant_count)"
+    } else if muted {
+        "Dante — In Call, Muted ($participant_count)"
+    } else {
+        "Dante — In Call ($participant_count)"
+    }
+    StatusBadgeSpec { symbol_name, title, tooltip }
+}
+
+pub extern service StatusBarSys {
+    @c_symbol("dante_status_item_click")
+    fn click_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<std.ffi.Ptr<u8>>) -> ()>
+
+    @objc_class("NSObject")
+    fn nsobject_cls() -> objc.ObjcClass
+    @objc_class("NSStatusBar")
+    fn nsstatusbar_cls() -> objc.ObjcClass
+    @objc_class("NSMenu")
+    fn nsmenu_cls() -> objc.ObjcClass
+    @objc_class("NSMenuItem")
+    fn nsmenuitem_cls() -> objc.ObjcClass
+    @objc_class("NSString")
+    fn nsstring_cls() -> objc.ObjcClass
+    @objc_class("NSImage")
+    fn nsimage_cls() -> objc.ObjcClass
+
+    @objc("new")
+    fn new_obj(cls: objc.ObjcClass) -> objc.Retained<objc.AnyObj>
+    @objc("systemStatusBar")
+    fn system_status_bar(cls: objc.ObjcClass) -> objc.Id<objc.AnyObj>
+    @objc("statusItemWithLength:")
+    fn status_item_with_length(bar: objc.Id<objc.AnyObj>, length: f64) -> Option<objc.Id<objc.AnyObj>>
+    @objc("removeStatusItem:")
+    fn remove_status_item(bar: objc.Id<objc.AnyObj>, item: objc.Id<objc.AnyObj>)
+    @objc("button")
+    fn item_button(item: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>
+    @objc("setMenu:")
+    fn set_menu(item: objc.Id<objc.AnyObj>, menu: objc.Id<objc.AnyObj>)
+    @objc("setMenu:")
+    fn clear_menu(item: objc.Id<objc.AnyObj>, nil_menu: u64)
+    @objc("addItemWithTitle:action:keyEquivalent:")
+    fn menu_add_item(
+        menu: objc.Id<objc.AnyObj>,
+        title: objc.Id<objc.NsString>,
+        action: objc.ObjcSel,
+        key_eq: objc.Id<objc.NsString>,
+    ) -> Option<objc.Id<objc.AnyObj>>
+    @objc("addItem:")
+    fn menu_add_existing(menu: objc.Id<objc.AnyObj>, mi: objc.Id<objc.AnyObj>)
+    @objc("separatorItem")
+    fn menu_separator_item(cls: objc.ObjcClass) -> Option<objc.Id<objc.AnyObj>>
+    @objc("setTag:")
+    fn set_tag(mi: objc.Id<objc.AnyObj>, tag: i64)
+    @objc("tag")
+    fn get_tag(mi: objc.Id<objc.AnyObj>) -> i64
+    @objc("setTitle:")
+    fn set_title(btn: objc.Id<objc.AnyObj>, title: objc.Id<objc.NsString>)
+    @objc("setToolTip:")
+    fn set_tooltip(btn: objc.Id<objc.AnyObj>, tip: objc.Id<objc.NsString>)
+    @objc("setImage:")
+    fn set_image(btn: objc.Id<objc.AnyObj>, img: objc.Id<objc.AnyObj>)
+    @objc("setTemplate:")
+    fn set_template(img: objc.Id<objc.AnyObj>, flag: u8)
+    @objc("setTarget:")
+    fn set_target(btn: objc.Id<objc.AnyObj>, target: objc.Id<objc.AnyObj>)
+    @objc("setAction:")
+    fn set_action(btn: objc.Id<objc.AnyObj>, action: objc.ObjcSel)
+    @objc("stringWithUTF8String:")
+    fn nsstring_utf8(cls: objc.ObjcClass, s: std.ffi.CStr) -> objc.Id<objc.NsString>
+    @objc("imageWithSystemSymbolName:accessibilityDescription:")
+    fn symbol_image(
+        cls: objc.ObjcClass,
+        name: objc.Id<objc.NsString>,
+        desc: objc.Id<objc.NsString>,
+    ) -> Option<objc.Id<objc.AnyObj>>
+}
+
+/// Objective-C action IMP (`-[DanteStatusTarget onStatusClick:]`) invoked by AppKit when the
+/// user selects an item in Dante's menu bar `NSMenu` (or clicks the status button).
+/// Reads `[sender tag]` as the wakeup byte (defaulting to `WAKE_STATUS_ITEM_CLICK`).
+@c_fn("dante_status_item_click")
+pub fn dante_status_item_click(
+    this: std.ffi.Ptr<u8>,
+    _cmd: objc.ObjcSel,
+    sender: Option<std.ffi.Ptr<u8>>,
+) {
+    if this.is_null() {
+        return
+    }
+    let fd: i32 = provide { std.Unsafe, objc.ClassRuntime } {
+        objc.with_receiver<i32>(this, |obj: objc.Id<objc.AnyObj>| -> i32 {
+            match objc.object_class<objc.AnyObj>(obj) {
+                .Some(cls) => match objc.class_ivar(cls, "_wakeFd") {
+                    .Some(iv) => objc.ivar_get<i32, objc.AnyObj>(obj, iv)
+                    .None => -1i32
+                }
+                .None => -1i32
+            }
+        })
+    }
+    let code: u8 = match sender {
+        .Some(sp) => if sp.is_null() {
+            WAKE_STATUS_ITEM_CLICK
+        } else {
+            provide { std.Unsafe, StatusBarSys } {
+                let raw_tag = objc.with_receiver<i64>(sp, |s_obj: objc.Id<objc.AnyObj>| -> i64 {
+                    StatusBarSys.get_tag(s_obj)
+                })
+                if raw_tag >= 1i64 && raw_tag <= 255i64 {
+                    raw_tag.to_u8()
+                } else {
+                    WAKE_STATUS_ITEM_CLICK
+                }
+            }
+        }
+        .None => WAKE_STATUS_ITEM_CLICK
+    }
+    provide { WakePipeSys } { write_wake_byte(fd, code) }
+}
+
+/// Register (or reuse) the Objective-C `DanteStatusTarget` subclass of `NSObject`.
+priv fn ensure_status_target_class() -> Option<objc.ObjcClass> needs {
+    objc.Runtime,
+    objc.ClassRuntime,
+    StatusBarSys,
+    std.Unsafe,
+} {
+    match objc.Runtime.get_class(std.ffi.cstr_static("DanteStatusTarget")) {
+        .Some(existing) => return .Some(existing)
+        .None => ()
+    }
+
+    let ns = StatusBarSys.nsobject_cls()
+    match objc.allocate_class(ns, "DanteStatusTarget") {
+        .Ok(b) => {
+            let ivar_ok = objc.add_ivar(mut b, "_wakeFd", 4u64, 4u64, objc.ENC_I32) is Result.Ok
+            let sel = objc.Runtime.sel_register(std.ffi.cstr_static("onStatusClick:"))
+            let imp_opt = objc.Imp.from_c_fn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, Option<std.ffi.Ptr<u8>>) -> ()>(
+                StatusBarSys.click_cb(),
+            )
+            match imp_opt {
+                .Some(imp) => {
+                    let meth_ok = objc.add_method(mut b, sel, imp, "v@:@") is Result.Ok
+                    if ivar_ok && meth_ok {
+                        .Some(objc.register_class(move b))
+                    } else {
+                        objc.dispose_class(move b)
+                        .None
+                    }
+                }
+                .None => {
+                    objc.dispose_class(move b)
+                    .None
+                }
+            }
+        }
+        .Err(_) => objc.Runtime.get_class(std.ffi.cstr_static("DanteStatusTarget"))
+    }
+}
+
+/// Convert a Blood `str` into an autoreleased `NSString` inside an active autorelease pool.
+priv fn make_nsstring(s: str) -> Option<objc.Id<objc.NsString>> needs {
+    StatusBarSys,
+    objc.AutoreleasePool,
+} {
+    provide { std.mem.Arena } {
+        let cstr_opt: Option<std.ffi.CStr> = try {
+            .Some(std.ffi.CStr.from_str(s)?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        match cstr_opt {
+            .Some(cs) => .Some(StatusBarSys.nsstring_utf8(StatusBarSys.nsstring_cls(), cs))
+            .None => .None
+        }
+    }
+}
+
+/// Apply `spec` (SF Symbol image, title, tooltip) to `btn`.
+priv fn apply_badge_to_button(
+    btn: objc.Id<objc.AnyObj>,
+    spec: StatusBadgeSpec,
+) needs { StatusBarSys, objc.AutoreleasePool } {
+    match make_nsstring(spec.title) {
+        .Some(title_s) => {
+            defer objc.end_autoreleased<objc.NsString>(move title_s)
+            StatusBarSys.set_title(btn, title_s)
+        }
+        .None => ()
+    }
+    match make_nsstring(spec.tooltip) {
+        .Some(tip_s) => {
+            defer objc.end_autoreleased<objc.NsString>(move tip_s)
+            StatusBarSys.set_tooltip(btn, tip_s)
+        }
+        .None => ()
+    }
+    match make_nsstring(spec.symbol_name) {
+        .Some(sym_s) => {
+            defer objc.end_autoreleased<objc.NsString>(move sym_s)
+            match make_nsstring("Dante") {
+                .Some(desc_s) => {
+                    defer objc.end_autoreleased<objc.NsString>(move desc_s)
+                    match StatusBarSys.symbol_image(StatusBarSys.nsimage_cls(), sym_s, desc_s) {
+                        .Some(img) => {
+                            defer objc.end_autoreleased<objc.AnyObj>(move img)
+                            StatusBarSys.set_template(img, 1u8)
+                            StatusBarSys.set_image(btn, img)
+                        }
+                        .None => StatusBarSys.set_title(btn, desc_s)
+                    }
+                }
+                .None => ()
+            }
+        }
+        .None => {
+            match make_nsstring("Dante") {
+                .Some(fallback_s) => {
+                    defer objc.end_autoreleased<objc.NsString>(move fallback_s)
+                    StatusBarSys.set_title(btn, fallback_s)
+                }
+                .None => ()
+            }
+        }
+    }
+}
+
+/// Add a single tagged menu item wired to `target`'s `onStatusClick:` action.
+priv fn append_menu_action(
+    menu: objc.Id<objc.AnyObj>,
+    target: objc.Id<objc.AnyObj>,
+    sel: objc.ObjcSel,
+    title: str,
+    key_eq: str,
+    wake_code: u8,
+) needs { StatusBarSys, objc.AutoreleasePool } {
+    match make_nsstring(title) {
+        .Some(t_ns) => {
+            defer objc.end_autoreleased<objc.NsString>(move t_ns)
+            match make_nsstring(key_eq) {
+                .Some(k_ns) => {
+                    defer objc.end_autoreleased<objc.NsString>(move k_ns)
+                    match StatusBarSys.menu_add_item(menu, t_ns, sel, k_ns) {
+                        .Some(mi) => {
+                            defer objc.end_autoreleased<objc.AnyObj>(move mi)
+                            StatusBarSys.set_target(mi, target)
+                            StatusBarSys.set_tag(mi, wake_code.to_i64())
+                        }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+}
+
+priv fn append_menu_separator(menu: objc.Id<objc.AnyObj>) needs { StatusBarSys, objc.AutoreleasePool } {
+    match StatusBarSys.menu_separator_item(StatusBarSys.nsmenuitem_cls()) {
+        .Some(sep) => {
+            defer objc.end_autoreleased<objc.AnyObj>(move sep)
+            StatusBarSys.menu_add_existing(menu, sep)
+        }
+        .None => ()
+    }
+}
+
+/// Retained macOS menu bar `NSStatusItem`, its native `NSMenu`, and its Objective-C action target.
+pub linear struct StatusBarItem {
+    priv item: objc.Retained<objc.AnyObj>
+    priv menu: objc.Retained<objc.AnyObj>
+    priv target: objc.Retained<objc.AnyObj>
+    priv wake_fd: i32
+}
+
+/// Install a native macOS menu bar `NSStatusItem` with a full `NSMenu` (Show/Hide, Local Studio,
+/// Discord Account, Audio Settings, and Quit Dante ⌘Q) wired to `wake_write_fd`.
+pub fn StatusBarItem.install(wake_write_fd: i32) -> Option<StatusBarItem> needs {
+    StatusBarSys,
+    objc.Runtime,
+    objc.ClassRuntime,
+    objc.ObjcArc,
+    objc.AutoreleasePool,
+    std.Unsafe,
+} {
+    if std.os.target_os() != 1u8 {
+        return .None
+    }
+    objc.with_autorelease_pool<Option<StatusBarItem>>(|| -> Option<StatusBarItem> {
+        let .Some(target_cls) = ensure_status_target_class() else {
+            return .None
+        }
+        let target = StatusBarSys.new_obj(target_cls)
+        match objc.class_ivar(target_cls, "_wakeFd") {
+            .Some(iv) => {
+                objc.with_id<objc.AnyObj, ()>(target, |tid: objc.Id<objc.AnyObj>| {
+                    objc.ivar_set<i32, objc.AnyObj>(tid, iv, wake_write_fd)
+                })
+            }
+            .None => ()
+        }
+
+        let bar = StatusBarSys.system_status_bar(StatusBarSys.nsstatusbar_cls())
+        defer objc.end_autoreleased<objc.AnyObj>(move bar)
+
+        let item_opt = StatusBarSys.status_item_with_length(bar, NS_VARIABLE_STATUS_ITEM_LENGTH)
+        match item_opt {
+            .None => {
+                objc.release<objc.AnyObj>(move target)
+                .None
+            }
+            .Some(raw_item) => {
+                let retained_item = objc.retain<objc.AnyObj>(raw_item)
+                objc.end_autoreleased<objc.AnyObj>(move raw_item)
+
+                let menu = StatusBarSys.new_obj(StatusBarSys.nsmenu_cls())
+                let sel = objc.Runtime.sel_register(std.ffi.cstr_static("onStatusClick:"))
+
+                objc.with_id<objc.AnyObj, ()>(menu, |menu_id: objc.Id<objc.AnyObj>| {
+                    objc.with_id<objc.AnyObj, ()>(target, |tid: objc.Id<objc.AnyObj>| {
+                        append_menu_action(menu_id, tid, sel, "Show / Hide Dante", "", WAKE_STATUS_ITEM_CLICK)
+                        append_menu_separator(menu_id)
+                        append_menu_action(menu_id, tid, sel, "Local Studio", "", WAKE_MENU_LOCAL_STUDIO)
+                        append_menu_action(menu_id, tid, sel, "Discord Account…", "", WAKE_MENU_SIGN_IN)
+                        append_menu_action(menu_id, tid, sel, "Audio Settings…", "", WAKE_MENU_AUDIO)
+                        append_menu_separator(menu_id)
+                        append_menu_action(menu_id, tid, sel, "Quit Dante", "q", WAKE_MENU_QUIT)
+                    })
+                })
+
+                objc.with_id<objc.AnyObj, ()>(retained_item, |item_id: objc.Id<objc.AnyObj>| {
+                    match StatusBarSys.item_button(item_id) {
+                        .Some(btn) => {
+                            defer objc.end_autoreleased<objc.AnyObj>(move btn)
+                            let initial_spec = status_badge_spec(false, false, false, 0u32)
+                            apply_badge_to_button(btn, initial_spec)
+                        }
+                        .None => ()
+                    }
+                    objc.with_id<objc.AnyObj, ()>(menu, |menu_id: objc.Id<objc.AnyObj>| {
+                        StatusBarSys.set_menu(item_id, menu_id)
+                    })
+                })
+
+                .Some(StatusBarItem {
+                    item: move retained_item
+                    menu: move menu
+                    target: move target
+                    wake_fd: wake_write_fd
+                })
+            }
+        }
+    })
+}
+
+/// Update the menu bar item's SF Symbol, participant count badge, and tooltip.
+pub fn StatusBarItem.update_badge(
+    item: StatusBarItem,
+    in_call: bool,
+    muted: bool,
+    video_on: bool,
+    participant_count: u32,
+) needs { StatusBarSys, objc.AutoreleasePool } {
+    if std.os.target_os() != 1u8 {
+        return
+    }
+    let spec = status_badge_spec(in_call, muted, video_on, participant_count)
+    objc.with_autorelease_pool<()>(|| {
+        objc.with_id<objc.AnyObj, ()>(item.item, |item_id: objc.Id<objc.AnyObj>| {
+            match StatusBarSys.item_button(item_id) {
+                .Some(btn) => {
+                    defer objc.end_autoreleased<objc.AnyObj>(move btn)
+                    apply_badge_to_button(btn, spec)
+                }
+                .None => ()
+            }
+        })
+    })
+}
+
+/// Remove the status item from `NSStatusBar` and release all retained Objective-C handles.
+pub fn StatusBarItem.remove(move item: StatusBarItem) needs {
+    StatusBarSys,
+    objc.ClassRuntime,
+    objc.ObjcArc,
+    objc.AutoreleasePool,
+    std.Unsafe,
+} {
+    let StatusBarItem { item: item_ret, menu: menu_ret, target: target_ret, wake_fd: _ } = move item
+    if std.os.target_os() != 1u8 {
+        objc.release<objc.AnyObj>(move item_ret)
+        objc.release<objc.AnyObj>(move menu_ret)
+        objc.release<objc.AnyObj>(move target_ret)
+        return
+    }
+    objc.with_autorelease_pool<()>(|| {
+        // Disarm click FD before detaching from NSStatusBar.
+        objc.with_id<objc.AnyObj, ()>(target_ret, |tid: objc.Id<objc.AnyObj>| {
+            match objc.object_class<objc.AnyObj>(tid) {
+                .Some(cls) => match objc.class_ivar(cls, "_wakeFd") {
+                    .Some(iv) => objc.ivar_set<i32, objc.AnyObj>(tid, iv, -1i32)
+                    .None => ()
+                }
+                .None => ()
+            }
+        })
+
+        let bar = StatusBarSys.system_status_bar(StatusBarSys.nsstatusbar_cls())
+        defer objc.end_autoreleased<objc.AnyObj>(move bar)
+        objc.with_id<objc.AnyObj, ()>(item_ret, |item_id: objc.Id<objc.AnyObj>| {
+            StatusBarSys.clear_menu(item_id, 0u64)
+            StatusBarSys.remove_status_item(bar, item_id)
+        })
+    })
+    objc.release<objc.AnyObj>(move item_ret)
+    objc.release<objc.AnyObj>(move menu_ret)
+    objc.release<objc.AnyObj>(move target_ret)
+}

@@ -1,0 +1,638 @@
+namespace dante.dave
+
+/// Opus DTX silence packet passed through verbatim without DAVE framing.
+pub const OPUS_SILENCE_FRAME: [u8; 3] = [0xF8u8, 0xFFu8, 0xFEu8]
+
+/// 2-byte magic trailer marking a DAVE-encrypted media frame.
+pub const DAVE_MAGIC: [u8; 2] = [0xFAu8, 0xFAu8]
+
+/// Truncated AES-128-GCM tag length in DAVE frames (64 bits = 8 bytes).
+pub const DAVE_TAG_LEN: u64 = 8
+
+/// Minimum DAVE supplemental footer length: 8B tag + 1B nonce + 1B size + 2B magic.
+pub const DAVE_MIN_FOOTER_LEN: u64 = 12
+
+/// Maximum nonce-increment retries when avoiding H.264 start-code emulation.
+pub const DAVE_MAX_EMULATION_RETRIES: u32 = 10
+
+/// An unencrypted byte range `[offset .. offset + size)` inside a DAVE media frame.
+@derive(Copy, Eq, Show)
+pub struct UnencryptedRange {
+    pub offset: u64
+    pub size: u64
+}
+
+/// Returns `true` if `frame` is the 3-byte Opus silence frame `[0xF8, 0xFF, 0xFE]`.
+pub fn is_opus_silence(frame: [u8]) -> bool {
+    frame.len == 3u64 && frame[0] == 0xF8u8 && frame[1] == 0xFFu8 && frame[2] == 0xFEu8
+}
+
+/// Builds the 96-bit DAVE AES-128-GCM IV: `[0x00 x 8 || truncated_nonce_le_4B]`.
+pub fn dave_gcm_iv(truncated_nonce: u32) -> [u8; 12] {
+    let iv: [u8; 12] = [0u8; 12]
+    std.bytes.store_u32_le_slice(mut iv, 8, truncated_nonce)
+    iv
+}
+
+/// Pure-Blood AES-128-GCM encryption with an 8-byte truncated authentication tag (NIST SP 800-38D).
+/// Uses `std.crypto.AesGcmKey` (hardware AES-NI/ARMv8+PMULL natively, bit-sliced pure Blood in VM).
+pub fn aes128_gcm_seal_tag8(
+    key16: [u8; 16],
+    nonce: [u8; 12],
+    aad: [u8],
+    plain: [u8],
+) -> (Vec<u8>, [u8; 8]) fails { dante.ports.CryptoError } {
+    let k = try {
+        std.crypto.AesGcmKey.new(key16)?
+    } catch {
+        _ => fail crypto_error("aes128_gcm_seal_tag8: invalid AES-128 key")
+    }
+    defer k.wipe()
+    let sealed = std.bytes.Bytes.with_capacity(plain.len + 16)
+    defer sealed.zeroize()
+    try {
+        k.seal(nonce, aad, plain, mut sealed)?
+    } catch {
+        _ => fail crypto_error("aes128_gcm_seal_tag8: seal failed")
+    }
+    let view = sealed.view_of()
+    let tag8: [u8; 8] = [0u8; 8]
+    let _ = std.slice.copy_bytes(mut tag8, view[plain.len..plain.len + DAVE_TAG_LEN])
+    let ct_buf = std.bytes.Bytes.with_capacity(plain.len)
+    ct_buf.push_bytes(view[0..plain.len])
+    (ct_buf.into_vec(), tag8)
+}
+
+/// Pure-Blood AES-128-GCM decryption verifying an 8-byte truncated authentication tag (NIST SP 800-38D).
+/// Exploits AES-CTR involution (`C XOR KS = P`) followed by full GCM tag recomputation over `(aad, C)`
+/// and constant-time 8-byte tag comparison via `std.crypto.ct_eq_fixed`; wipes all temporary buffers
+/// on both success and error paths so unauthenticated plaintext is never returned.
+pub fn aes128_gcm_open_tag8(
+    key16: [u8; 16],
+    nonce: [u8; 12],
+    aad: [u8],
+    ciphertext: [u8],
+    tag8: [u8; 8],
+) -> Vec<u8> fails { dante.ports.CryptoError } {
+    let k = try {
+        std.crypto.AesGcmKey.new(key16)?
+    } catch {
+        _ => fail crypto_error("aes128_gcm_open_tag8: invalid AES-128 key")
+    }
+    defer k.wipe()
+
+    if ciphertext.len == 0u64 {
+        let check = std.bytes.Bytes.with_capacity(16)
+        defer check.zeroize()
+        try {
+            k.seal(nonce, aad, b"", mut check)?
+        } catch {
+            _ => fail crypto_error("aes128_gcm_open_tag8: tag computation failed")
+        }
+        if !std.crypto.ct_eq_fixed(check.view_of()[0..DAVE_TAG_LEN], tag8) {
+            fail crypto_error("aes128_gcm_open_tag8: truncated tag mismatch")
+        }
+        return Vec.new<u8>()
+    }
+
+    // Step 1: Derive candidate plaintext via AES-CTR involution.
+    let ctr_out = std.bytes.Bytes.with_capacity(ciphertext.len + 16)
+    defer ctr_out.zeroize()
+    try {
+        k.seal(nonce, b"", ciphertext, mut ctr_out)?
+    } catch {
+        _ => fail crypto_error("aes128_gcm_open_tag8: CTR decryption failed")
+    }
+    let plain_cand = ctr_out.view_of()[0..ciphertext.len]
+
+    // Step 2: Re-seal candidate plaintext under (nonce, aad) to obtain exact GHASH(H, aad, ciphertext) ^ E_K(J0).
+    let check = std.bytes.Bytes.with_capacity(ciphertext.len + 16)
+    defer check.zeroize()
+    try {
+        k.seal(nonce, aad, plain_cand, mut check)?
+    } catch {
+        _ => fail crypto_error("aes128_gcm_open_tag8: GCM verification failed")
+    }
+
+    // Step 3: Constant-time comparison of the 8-byte truncated tag.
+    let expected_tag8 = check.view_of()[ciphertext.len..ciphertext.len + DAVE_TAG_LEN]
+    if !std.crypto.ct_eq_fixed(expected_tag8, tag8) {
+        fail crypto_error("aes128_gcm_open_tag8: truncated tag mismatch")
+    }
+
+    // Step 4: Copy verified plaintext out before defers wipe temporaries.
+    let out = std.bytes.Bytes.with_capacity(ciphertext.len)
+    out.push_bytes(plain_cand)
+    out.into_vec()
+}
+
+/// Returns `true` if `bytes` contains an H.264 Annex-B start-code or emulation sequence
+/// (`00 00 00`, `00 00 01`, `00 00 02`, or `00 00 03`, which also covers `00 00 00 01`).
+pub fn has_start_code_emulation(bytes: [u8]) -> bool {
+    if bytes.len < 3u64 {
+        return false
+    }
+    let limit = bytes.len - 2u64
+    for i in 0u64..limit {
+        if bytes[i] == 0u8 && bytes[i + 1] == 0u8 && bytes[i + 2] <= 3u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks for start-code emulation across a slice boundary (`prev_tail` followed by `next`).
+priv fn has_boundary_emulation(prev_tail: [u8], next: [u8]) -> bool {
+    let p_len = prev_tail.len
+    if p_len == 0u64 || next.len == 0u64 {
+        return false
+    }
+    // Check 2 bytes from prev_tail + 1 byte from next
+    if p_len >= 2u64 && prev_tail[p_len - 2] == 0u8 && prev_tail[p_len - 1] == 0u8 && next[0] <= 3u8 {
+        return true
+    }
+    // Check 1 byte from prev_tail + 2 bytes from next
+    if next.len >= 2u64 && prev_tail[p_len - 1] == 0u8 && next[0] == 0u8 && next[1] <= 3u8 {
+        return true
+    }
+    false
+}
+
+/// Pushes an unencrypted range, coalescing with the previous range if contiguous.
+priv fn push_coalesced_range(mut ranges: Vec<UnencryptedRange>, offset: u64, size: u64) {
+    if size == 0u64 {
+        return
+    }
+    let n = ranges.len()
+    if n > 0u64 {
+        let slice = Vec.slice_mut<UnencryptedRange>(mut ranges, 0u64, n)
+        let prev = slice[n - 1u64]
+        if prev.offset + prev.size == offset {
+            slice[n - 1u64] = UnencryptedRange { offset: prev.offset, size: prev.size + size }
+            return
+        }
+    }
+    ranges.push(UnencryptedRange { offset, size })
+}
+
+/// Scans an H.264 Annex-B bitstream for NAL units and returns the unencrypted ranges:
+/// - Non-VCL NALUs (SPS=7, PPS=8, SEI=6, AUD=9, etc.) remain completely unencrypted.
+/// - VCL NALUs (types 1..=5, including IDR=5) keep start code + 1-byte NAL header unencrypted,
+///   while their slice payload is encrypted.
+pub fn scan_h264_unencrypted_ranges(data: [u8]) -> Vec<UnencryptedRange> {
+    let starts: Vec<u64> = []
+    let sc_lens: Vec<u64> = []
+    let i: u64 = 0u64
+    while i + 2u64 < data.len {
+        if data[i] == 0u8 && data[i + 1] == 0u8 {
+            if data[i + 2] == 1u8 {
+                starts.push(i)
+                sc_lens.push(3u64)
+                i += 3u64
+                continue
+            }
+            if i + 3u64 < data.len && data[i + 2] == 0u8 && data[i + 3] == 1u8 {
+                starts.push(i)
+                sc_lens.push(4u64)
+                i += 4u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+
+    let ranges: Vec<UnencryptedRange> = []
+    let count = starts.len()
+    if count == 0u64 {
+        return ranges
+    }
+    let starts_v = starts.view_of()
+    let sc_lens_v = sc_lens.view_of()
+    for idx in 0u64..count {
+        let nal_start = starts_v[idx]
+        let sc_len = sc_lens_v[idx]
+        let nal_end = if idx + 1u64 < count { starts_v[idx + 1u64] } else { data.len }
+        let hdr_pos = nal_start + sc_len
+        if hdr_pos >= nal_end {
+            push_coalesced_range(mut ranges, nal_start, nal_end - nal_start)
+        } else {
+            let nal_type = data[hdr_pos] & 0x1Fu8
+            if nal_type >= 1u8 && nal_type <= 5u8 {
+                // VCL NAL unit: keep start code + 1-byte NAL header unencrypted.
+                push_coalesced_range(mut ranges, nal_start, sc_len + 1u64)
+            } else {
+                // Non-VCL NAL unit (SPS, PPS, SEI, AUD, etc.): keep whole NAL unit unencrypted.
+                push_coalesced_range(mut ranges, nal_start, nal_end - nal_start)
+            }
+        }
+    }
+    ranges
+}
+
+/// Validates that `ranges` are sorted, non-overlapping, and within `payload_len`.
+priv fn validate_ranges(ranges: [UnencryptedRange], payload_len: u64) fails { dante.ports.CryptoError } {
+    let cursor: u64 = 0u64
+    for i in 0u64..ranges.len {
+        let r = ranges[i]
+        if r.offset < cursor {
+            fail crypto_error("DAVE frame: overlapping or unsorted unencrypted ranges")
+        }
+        if r.offset > payload_len || r.size > payload_len - r.offset {
+            fail crypto_error("DAVE frame: unencrypted range exceeds payload length")
+        }
+        cursor = r.offset + r.size
+    }
+}
+
+/// Splits `payload` into `(aad, crypto_bytes)` according to `ranges`.
+priv fn split_by_ranges(
+    payload: [u8],
+    ranges: [UnencryptedRange],
+) -> (Vec<u8>, Vec<u8>) {
+    let aad = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.with_capacity(payload.len)
+    let cursor: u64 = 0u64
+    for i in 0u64..ranges.len {
+        let r = ranges[i]
+        if r.offset > cursor {
+            body.push_bytes(payload[cursor..r.offset])
+        }
+        if r.size > 0u64 {
+            aad.push_bytes(payload[r.offset..r.offset + r.size])
+        }
+        cursor = r.offset + r.size
+    }
+    if cursor < payload.len {
+        body.push_bytes(payload[cursor..payload.len])
+    }
+    (aad.into_vec(), body.into_vec())
+}
+
+/// Interleaves `unencrypted` ranges from `original` with `crypto_bytes` into a frame payload,
+/// optionally checking encrypted slices for H.264 start-code emulation.
+priv fn interleave_ranges(
+    original: [u8],
+    ranges: [UnencryptedRange],
+    crypto_bytes: [u8],
+    check_emulation: bool,
+) -> (Vec<u8>, bool) {
+    let out = std.bytes.Bytes.with_capacity(original.len)
+    let cursor: u64 = 0u64
+    let crypto_pos: u64 = 0u64
+    let found_emulation = false
+    for i in 0u64..ranges.len {
+        let r = ranges[i]
+        if r.offset > cursor {
+            let enc_len = r.offset - cursor
+            let enc_slice = crypto_bytes[crypto_pos..crypto_pos + enc_len]
+            if check_emulation && has_start_code_emulation(enc_slice) {
+                found_emulation = true
+            }
+            out.push_bytes(enc_slice)
+            crypto_pos += enc_len
+        }
+        if r.size > 0u64 {
+            out.push_bytes(original[r.offset..r.offset + r.size])
+        }
+        cursor = r.offset + r.size
+    }
+    if cursor < original.len {
+        let enc_len = original.len - cursor
+        let enc_slice = crypto_bytes[crypto_pos..crypto_pos + enc_len]
+        if check_emulation && has_start_code_emulation(enc_slice) {
+            found_emulation = true
+        }
+        out.push_bytes(enc_slice)
+    }
+    (out.into_vec(), found_emulation)
+}
+
+/// Builds the DAVE supplemental footer:
+/// `[8B tag][ULEB128 nonce][ULEB128 ranges...][1B supplemental_size][0xFA][0xFA]`.
+priv fn build_dave_footer(
+    tag8: [u8; 8],
+    truncated_nonce: u32,
+    ranges: [UnencryptedRange],
+) -> Vec<u8> fails { dante.ports.CryptoError } {
+    let footer = std.bytes.Bytes.with_capacity(32)
+    footer.push_bytes(tag8)
+    encode_uleb128(truncated_nonce.to_u64(), mut footer)
+    for i in 0u64..ranges.len {
+        encode_uleb128(ranges[i].offset, mut footer)
+        encode_uleb128(ranges[i].size, mut footer)
+    }
+    // Total supplemental size includes the 1-byte size field and 2-byte magic trailer.
+    let total_size = footer.len() + 3u64
+    if total_size > 255u64 {
+        fail crypto_error("DAVE frame: supplemental footer exceeds 255 bytes")
+    }
+    footer.push_byte(total_size.to_u8())
+    footer.push_bytes(DAVE_MAGIC)
+    footer.into_vec()
+}
+
+/// Parsed DAVE frame supplemental footer metadata.
+pub struct ParsedDaveFooter {
+    pub payload_len: u64
+    pub tag8: [u8; 8]
+    pub truncated_nonce: u32
+    pub ranges: Vec<UnencryptedRange>
+}
+
+/// Parses and validates the DAVE supplemental footer at the end of `frame`.
+pub fn parse_dave_footer(frame: [u8]) -> ParsedDaveFooter fails { dante.ports.CryptoError } {
+    if frame.len < DAVE_MIN_FOOTER_LEN {
+        fail crypto_error("DAVE frame: shorter than minimum supplemental footer")
+    }
+    let n = frame.len
+    if frame[n - 2] != DAVE_MAGIC[0] || frame[n - 1] != DAVE_MAGIC[1] {
+        fail crypto_error("DAVE frame: missing 0xFAFA magic marker")
+    }
+    let supp_size = frame[n - 3].to_u64()
+    if supp_size < DAVE_MIN_FOOTER_LEN || supp_size > n {
+        fail crypto_error("DAVE frame: invalid supplemental size")
+    }
+    let footer_start = n - supp_size
+    let meta_end = n - 3u64
+    let tag8: [u8; 8] = [0u8; 8]
+    let _ = std.slice.copy_bytes(mut tag8, frame[footer_start..footer_start + DAVE_TAG_LEN])
+
+    let off = footer_start + DAVE_TAG_LEN
+    let meta = frame[0..meta_end]
+    let nonce_u64 = decode_uleb128(meta, mut off)?
+    if nonce_u64 > 0xFFFF_FFFFu64 {
+        fail crypto_error("DAVE frame: truncated nonce exceeds u32")
+    }
+    let ranges: Vec<UnencryptedRange> = []
+    while off < meta_end {
+        let r_off = decode_uleb128(meta, mut off)?
+        let r_size = decode_uleb128(meta, mut off)?
+        ranges.push(UnencryptedRange { offset: r_off, size: r_size })
+    }
+    validate_ranges(ranges.view_of(), footer_start)?
+    ParsedDaveFooter {
+        payload_len: footer_start,
+        tag8,
+        truncated_nonce: nonce_u64.to_u32(),
+        ranges,
+    }
+}
+
+/// Per-local-sender DAVE media frame encryptor.
+pub struct DaveFrameEncryptor {
+    priv ratchet: HashRatchet
+    priv next_nonce: u32
+    priv enabled: bool
+}
+
+/// Creates a disabled (passthrough) `DaveFrameEncryptor` before epoch 1 is established.
+pub fn DaveFrameEncryptor.passthrough() -> DaveFrameEncryptor {
+    DaveFrameEncryptor {
+        ratchet: HashRatchet.from_base_secret([0u8; 16]),
+        next_nonce: 1u32,
+        enabled: false,
+    }
+}
+
+/// Creates an active `DaveFrameEncryptor` from a 16-byte sender base secret.
+pub fn DaveFrameEncryptor.from_base_secret(base_secret: [u8; 16]) -> DaveFrameEncryptor {
+    DaveFrameEncryptor {
+        ratchet: HashRatchet.from_base_secret(base_secret),
+        next_nonce: 1u32,
+        enabled: true,
+    }
+}
+
+/// Creates an active `DaveFrameEncryptor` starting at an explicit truncated nonce (useful for tests).
+pub fn DaveFrameEncryptor.with_nonce(base_secret: [u8; 16], start_nonce: u32) -> DaveFrameEncryptor {
+    DaveFrameEncryptor {
+        ratchet: HashRatchet.from_base_secret(base_secret),
+        next_nonce: start_nonce,
+        enabled: true,
+    }
+}
+
+/// Returns whether encryption is active (`false` = passthrough mode).
+pub fn DaveFrameEncryptor.is_enabled(enc: DaveFrameEncryptor) -> bool {
+    enc.enabled
+}
+
+/// Returns the next truncated nonce that will be used.
+pub fn DaveFrameEncryptor.next_nonce(enc: DaveFrameEncryptor) -> u32 {
+    enc.next_nonce
+}
+
+/// Rotates this encryptor to a new epoch's sender base secret, wiping the previous ratchet.
+pub fn DaveFrameEncryptor.rotate_secret(mut enc: DaveFrameEncryptor, base_secret: [u8; 16]) {
+    enc.ratchet.wipe()
+    enc.ratchet = HashRatchet.from_base_secret(base_secret)
+    enc.next_nonce = 1u32
+    enc.enabled = true
+}
+
+/// Disables encryption (passthrough mode) and wipes active key material.
+pub fn DaveFrameEncryptor.disable(mut enc: DaveFrameEncryptor) {
+    enc.ratchet.wipe()
+    enc.enabled = false
+}
+
+/// Encrypts a single Opus audio or H.264 Annex-B video frame using DAVE E2EE framing.
+pub fn DaveFrameEncryptor.encrypt_frame(
+    mut enc: DaveFrameEncryptor,
+    media: dante.ports.DaveMediaType,
+    plain: [u8],
+) -> Vec<u8> fails { dante.ports.CryptoError } {
+    // Opus silence frames always pass through unencrypted without DAVE framing.
+    if media == .OpusAudio && is_opus_silence(plain) {
+        let out = std.bytes.Bytes.with_capacity(3)
+        out.push_bytes(OPUS_SILENCE_FRAME)
+        return out.into_vec()
+    }
+    if !enc.enabled {
+        let out = std.bytes.Bytes.with_capacity(plain.len)
+        out.push_bytes(plain)
+        return out.into_vec()
+    }
+
+    let is_h264 = media == .H264Video
+    let ranges: Vec<UnencryptedRange> = if is_h264 {
+        scan_h264_unencrypted_ranges(plain)
+    } else {
+        Vec.new<UnencryptedRange>()
+    }
+    let (aad, plain_body) = split_by_ranges(plain, ranges.view_of())
+
+    let attempts: u32 = 0u32
+    loop {
+        if attempts > DAVE_MAX_EMULATION_RETRIES {
+            fail crypto_error("DAVE encrypt: exceeded start-code emulation retry limit")
+        }
+        let nonce = enc.next_nonce
+        enc.next_nonce = enc.next_nonce.wrapping_add(1u32)
+
+        let key16 = enc.ratchet.key_for_nonce(nonce)?
+        defer std.mem.volatile_zero(mut key16)
+        let iv = dave_gcm_iv(nonce)
+        let (ct_body, tag8) = aes128_gcm_seal_tag8(key16, iv, aad.view_of(), plain_body.view_of())?
+        let footer = build_dave_footer(tag8, nonce, ranges.view_of())?
+        let (interleaved, ct_emulation) = interleave_ranges(plain, ranges.view_of(), ct_body.view_of(), is_h264)
+
+        if is_h264 {
+            let footer_emulation = has_start_code_emulation(footer.view_of())
+            let boundary_emulation = has_boundary_emulation(interleaved.view_of(), footer.view_of())
+            if ct_emulation || footer_emulation || boundary_emulation {
+                attempts += 1u32
+                continue
+            }
+        }
+
+        let frame = std.bytes.Bytes.with_capacity(interleaved.len() + footer.len())
+        frame.push_bytes(interleaved.view_of())
+        frame.push_bytes(footer.view_of())
+        return frame.into_vec()
+    }
+}
+
+/// Per-remote-sender DAVE media frame decryptor with replay protection and
+/// previous-epoch ratchet retention across epoch transition windows.
+pub struct DaveFrameDecryptor {
+    priv ratchet: HashRatchet
+    priv replay: ReplayWindow
+    priv prev_ratchet: Option<HashRatchet>
+    priv prev_replay: ReplayWindow
+}
+
+/// Creates a `DaveFrameDecryptor` for a remote sender's 16-byte base secret.
+pub fn DaveFrameDecryptor.from_base_secret(base_secret: [u8; 16]) -> DaveFrameDecryptor {
+    DaveFrameDecryptor {
+        ratchet: HashRatchet.from_base_secret(base_secret),
+        replay: ReplayWindow.new(),
+        prev_ratchet: .None,
+        prev_replay: ReplayWindow.new(),
+    }
+}
+
+/// Transitions this decryptor to a new epoch's sender base secret, retaining the
+/// previous epoch's ratchet and replay window for in-flight frames during the transition window.
+pub fn DaveFrameDecryptor.transition_secret(mut dec: DaveFrameDecryptor, new_base_secret: [u8; 16]) {
+    match dec.prev_ratchet {
+        .Some(old) => {
+            let dropped = old
+            dropped.wipe()
+        }
+        .None => ()
+    }
+    let prior = std.mem.replace<HashRatchet>(
+        mut dec.ratchet,
+        HashRatchet.from_base_secret(new_base_secret),
+    )
+    dec.prev_ratchet = .Some(move prior)
+    dec.prev_replay = dec.replay
+    dec.replay = ReplayWindow.new()
+}
+
+/// Drops and wipes the retained previous-epoch ratchet once the transition window closes.
+pub fn DaveFrameDecryptor.expire_previous_epoch(mut dec: DaveFrameDecryptor) {
+    match dec.prev_ratchet {
+        .Some(old) => {
+            let dropped = old
+            dropped.wipe()
+        }
+        .None => ()
+    }
+    dec.prev_ratchet = .None
+    dec.prev_replay = ReplayWindow.new()
+}
+
+/// Wipes both current and previous-epoch ratchets in place.
+pub fn DaveFrameDecryptor.wipe(mut dec: DaveFrameDecryptor) {
+    dec.ratchet.wipe()
+    dec.expire_previous_epoch()
+}
+
+/// Attempts decryption against a single `(ratchet, replay)` pair; updates replay only on tag success.
+priv fn try_decrypt_with_ratchet(
+    mut ratchet: HashRatchet,
+    mut replay: ReplayWindow,
+    iv: [u8; 12],
+    nonce: u32,
+    aad: [u8],
+    ct_body: [u8],
+    tag8: [u8; 8],
+) -> Vec<u8> fails { dante.ports.CryptoError } {
+    if !replay.check(nonce) {
+        fail crypto_error("DAVE decrypt: replayed or too-old frame nonce")
+    }
+    let key16 = ratchet.key_for_nonce(nonce)?
+    defer std.mem.volatile_zero(mut key16)
+    let pt_body = aes128_gcm_open_tag8(key16, iv, aad, ct_body, tag8)?
+    replay.accept(nonce)
+    pt_body
+}
+
+/// Decrypts a DAVE-framed media packet (passing Opus silence `0xF8 0xFF 0xFE` through unchanged).
+/// Verifies the 8-byte truncated GCM tag and enforces per-sender replay protection.
+pub fn DaveFrameDecryptor.decrypt_frame(
+    mut dec: DaveFrameDecryptor,
+    media: dante.ports.DaveMediaType,
+    frame: [u8],
+) -> Vec<u8> fails { dante.ports.CryptoError } {
+    if media == .OpusAudio && is_opus_silence(frame) {
+        let out = std.bytes.Bytes.with_capacity(3)
+        out.push_bytes(OPUS_SILENCE_FRAME)
+        return out.into_vec()
+    }
+
+    let parsed = parse_dave_footer(frame)?
+    let payload = frame[0..parsed.payload_len]
+    let (aad, ct_body) = split_by_ranges(payload, parsed.ranges.view_of())
+    let iv = dave_gcm_iv(parsed.truncated_nonce)
+
+    // Try current epoch ratchet first.
+    let cur_res = try {
+        try_decrypt_with_ratchet(
+            mut dec.ratchet,
+            mut dec.replay,
+            iv,
+            parsed.truncated_nonce,
+            aad.view_of(),
+            ct_body.view_of(),
+            parsed.tag8,
+        )?
+    }
+    match cur_res {
+        .Ok(pt_body) => {
+            let (plain, _) = interleave_ranges(payload, parsed.ranges.view_of(), pt_body.view_of(), false)
+            return plain
+        }
+        .Err(primary_err) => {
+            // Fall back to retained previous-epoch ratchet during transition window.
+            let prev_opt = std.mem.replace<Option<HashRatchet>>(mut dec.prev_ratchet, .None)
+            match prev_opt {
+                .Some(prev_r) => {
+                    let prev_mut = prev_r
+                    let prev_res = try {
+                        try_decrypt_with_ratchet(
+                            mut prev_mut,
+                            mut dec.prev_replay,
+                            iv,
+                            parsed.truncated_nonce,
+                            aad.view_of(),
+                            ct_body.view_of(),
+                            parsed.tag8,
+                        )?
+                    }
+                    dec.prev_ratchet = .Some(move prev_mut)
+                    match prev_res {
+                        .Ok(pt_body) => {
+                            let (plain, _) = interleave_ranges(payload, parsed.ranges.view_of(), pt_body.view_of(), false)
+                            return plain
+                        }
+                        .Err(_) => fail primary_err
+                    }
+                }
+                .None => fail primary_err
+            }
+        }
+    }
+}

@@ -1,0 +1,234 @@
+namespace dante.mac
+
+/// Carbon event class `'keyb'` (`kEventClassKeyboard`).
+pub const K_EVENT_CLASS_KEYBOARD: u32 = 0x6B657962u32
+
+/// Carbon event kind `kEventHotKeyPressed`.
+pub const K_EVENT_HOT_KEY_PRESSED: u32 = 5u32
+
+/// Carbon event kind `kEventHotKeyReleased`.
+pub const K_EVENT_HOT_KEY_RELEASED: u32 = 6u32
+
+/// FourCC signature `'DNTE'` for Dante's Carbon hotkey registration.
+pub const DANTE_HOTKEY_SIGNATURE: u32 = 0x444E5445u32
+
+/// Carbon modifier masks (`HIToolbox/Events.h`).
+pub const CARBON_CMD_KEY: u32 = 256u32
+pub const CARBON_SHIFT_KEY: u32 = 512u32
+pub const CARBON_OPTION_KEY: u32 = 2048u32
+pub const CARBON_CONTROL_KEY: u32 = 4096u32
+
+/// Virtual key code for Space (`kVK_Space`).
+pub const KVK_SPACE: u32 = 0x31u32
+
+/// Carbon `eventNotHandledErr` (`-9874`).
+priv const CARBON_EVENT_NOT_HANDLED_ERR: i32 = -9874i32
+
+/// Configurable Push-to-Talk hotkey chord (macOS virtual key code + Carbon modifier mask).
+@derive(Copy, Eq, Show)
+pub struct PttChord {
+    pub key_code: u32
+    pub modifiers: u32
+}
+
+/// Default Push-to-Talk chord: `Option+Space`.
+pub fn PttChord.default() -> PttChord {
+    PttChord {
+        key_code: KVK_SPACE
+        modifiers: CARBON_OPTION_KEY
+    }
+}
+
+/// Map a Carbon `GetEventKind` value to the Dante wakeup byte (`0x02` pressed, `0x03` released).
+pub fn ptt_wake_code_for_event_kind(kind: u32) -> Option<u8> {
+    if kind == K_EVENT_HOT_KEY_PRESSED {
+        .Some(WAKE_PTT_PRESSED)
+    } else if kind == K_EVENT_HOT_KEY_RELEASED {
+        .Some(WAKE_PTT_RELEASED)
+    } else {
+        .None
+    }
+}
+
+/// Pack Carbon's 8-byte `EventHotKeyID { OSType signature; UInt32 id; }` into one 64-bit word
+/// matching the ARM64 & x86_64 little-endian by-value register layout.
+pub fn pack_hotkey_id(signature: u32, id: u32) -> u64 {
+    signature.to_u64() | (id.to_u64() << 32u64)
+}
+
+@repr(C) @derive(Copy)
+priv struct CarbonEventTypeSpec {
+    event_class: u32
+    event_kind: u32
+}
+
+@repr(C) @derive(Copy)
+priv struct CarbonEventTypeSpecPair {
+    first: CarbonEventTypeSpec
+    second: CarbonEventTypeSpec
+}
+
+pub extern service CarbonPttSys {
+    @c_symbol("dante_ptt_hotkey_cb")
+    fn hotkey_cb() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>) -> i32>
+
+    fn get_app_event_target() -> Option<std.ffi.Ptr<u8>> = "GetApplicationEventTarget"
+
+    fn install_event_handler(
+        target: std.ffi.Ptr<u8>,
+        handler: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>, Option<std.ffi.Ptr<u8>>) -> i32>,
+        num_types: u64,
+        specs: CarbonEventTypeSpecPair,
+        user_data: Option<std.ffi.Ptr<u8>>,
+        mut out_ref: Option<std.ffi.Ptr<u8>>,
+    ) -> i32 = "InstallEventHandler"
+
+    fn remove_event_handler(handler_ref: std.ffi.Ptr<u8>) -> i32 = "RemoveEventHandler"
+
+    fn register_event_hotkey(
+        key_code: u32,
+        modifiers: u32,
+        hotkey_id_packed: u64,
+        target: std.ffi.Ptr<u8>,
+        options: u32,
+        mut out_ref: Option<std.ffi.Ptr<u8>>,
+    ) -> i32 = "RegisterEventHotKey"
+
+    fn unregister_event_hotkey(hotkey_ref: std.ffi.Ptr<u8>) -> i32 = "UnregisterEventHotKey"
+
+    fn get_event_kind(event: std.ffi.Ptr<u8>) -> u32 = "GetEventKind"
+}
+
+/// Carbon `EventHandlerProcPtr` callback invoked on both `kEventHotKeyPressed` and
+/// `kEventHotKeyReleased`. Writes `0x02` (pressed) or `0x03` (released) to the wakeup pipe FD.
+@c_fn("dante_ptt_hotkey_cb")
+pub fn dante_ptt_hotkey_cb(
+    _next_handler: Option<std.ffi.Ptr<u8>>,
+    event: Option<std.ffi.Ptr<u8>>,
+    user_data: Option<std.ffi.Ptr<u8>>,
+) -> i32 {
+    let .Some(ev) = event else {
+        return CARBON_EVENT_NOT_HANDLED_ERR
+    }
+    let .Some(ud) = user_data else {
+        return CARBON_EVENT_NOT_HANDLED_ERR
+    }
+    let fd_opt = std.hot.try_with_box<i32, i32>(ud.raw(), |fd: i32| -> i32 { fd })
+    let .Some(fd) = fd_opt else {
+        return CARBON_EVENT_NOT_HANDLED_ERR
+    }
+    let kind: u32 = provide { CarbonPttSys } { CarbonPttSys.get_event_kind(ev) }
+    match ptt_wake_code_for_event_kind(kind) {
+        .Some(code) => {
+            provide { WakePipeSys } { write_wake_byte(fd, code) }
+            0i32
+        }
+        .None => CARBON_EVENT_NOT_HANDLED_ERR
+    }
+}
+
+/// Registered global Carbon Push-to-Talk hotkey handle. Must be released with `PttHotkey.unregister`.
+pub linear struct PttHotkey {
+    priv hotkey_ref: std.ffi.Ptr<u8>
+    priv handler_ref: Option<std.ffi.Ptr<u8>>
+    priv fd_box: u64
+    priv chord: PttChord
+}
+
+pub fn PttHotkey.chord(ptt: PttHotkey) -> PttChord { ptt.chord }
+
+/// Register a global Carbon Push-to-Talk hotkey for `chord`, delivering press (`0x02`) and
+/// release (`0x03`) events to `wake_write_fd`.
+pub fn PttHotkey.register(chord: PttChord, wake_write_fd: i32) -> Option<PttHotkey> needs {
+    CarbonPttSys,
+    std.Unsafe,
+} {
+    if std.os.target_os() != 1u8 {
+        return .None
+    }
+    let .Some(target) = CarbonPttSys.get_app_event_target() else {
+        return .None
+    }
+
+    let fd_box = std.hot.box_new_shared<i32>(wake_write_fd)
+    let specs = CarbonEventTypeSpecPair {
+        first: CarbonEventTypeSpec {
+            event_class: K_EVENT_CLASS_KEYBOARD
+            event_kind: K_EVENT_HOT_KEY_PRESSED
+        }
+        second: CarbonEventTypeSpec {
+            event_class: K_EVENT_CLASS_KEYBOARD
+            event_kind: K_EVENT_HOT_KEY_RELEASED
+        }
+    }
+    let user_data = Option.Some(std.ffi.Ptr.from_raw<u8>(fd_box))
+    let handler_ref: Option<std.ffi.Ptr<u8>> = .None
+    let install_rc = CarbonPttSys.install_event_handler(
+        target,
+        CarbonPttSys.hotkey_cb(),
+        2u64,
+        specs,
+        user_data,
+        mut handler_ref,
+    )
+    if install_rc != 0i32 {
+        let _ = std.hot.try_box_drop<i32>(fd_box)
+        return .None
+    }
+
+    let hotkey_id = pack_hotkey_id(DANTE_HOTKEY_SIGNATURE, 1u32)
+    let hotkey_ref: Option<std.ffi.Ptr<u8>> = .None
+    let reg_rc = CarbonPttSys.register_event_hotkey(
+        chord.key_code,
+        chord.modifiers,
+        hotkey_id,
+        target,
+        0u32,
+        mut hotkey_ref,
+    )
+    if reg_rc != 0i32 {
+        if handler_ref is .Some(hr) {
+            let _ = CarbonPttSys.remove_event_handler(hr)
+        }
+        let _ = std.hot.try_box_drop<i32>(fd_box)
+        return .None
+    }
+
+    match hotkey_ref {
+        .Some(href) => .Some(PttHotkey {
+            hotkey_ref: href
+            handler_ref
+            fd_box
+            chord
+        })
+        .None => {
+            if handler_ref is .Some(hr) {
+                let _ = CarbonPttSys.remove_event_handler(hr)
+            }
+            let _ = std.hot.try_box_drop<i32>(fd_box)
+            .None
+        }
+    }
+}
+
+/// Register the default Push-to-Talk hotkey (`Option+Space`).
+pub fn PttHotkey.register_default(wake_write_fd: i32) -> Option<PttHotkey> needs {
+    CarbonPttSys,
+    std.Unsafe,
+} {
+    PttHotkey.register(PttChord.default(), wake_write_fd)
+}
+
+/// Unregister the Carbon hotkey, remove its event handler, and disarm its wakeup pipe slot.
+pub fn PttHotkey.unregister(move ptt: PttHotkey) needs { CarbonPttSys } {
+    let PttHotkey { hotkey_ref, handler_ref, fd_box, chord: _ } = move ptt
+    if std.os.target_os() == 1u8 {
+        if !hotkey_ref.is_null() {
+            let _ = CarbonPttSys.unregister_event_hotkey(hotkey_ref)
+        }
+        if handler_ref is .Some(hr) && !hr.is_null() {
+            let _ = CarbonPttSys.remove_event_handler(hr)
+        }
+    }
+    let _ = std.hot.try_box_drop<i32>(fd_box)
+}

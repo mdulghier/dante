@@ -1,0 +1,1097 @@
+namespace dante.control
+
+/// Pure deterministic application & call controller.
+/// Drives `dante.model.AppSnapshot` transitions and emits `dante.model.ControlCommand`s.
+pub struct Controller {
+    pub state: dante.model.AppSnapshot
+    priv next_generation: u64 = 1
+    priv active_voice_started_gen: u64 = 0
+    /// Everyone in voice in every server, as Discord last described it. Who is in your call, how
+    /// busy a channel is and whether someone just arrived all come from here.
+    priv roster: Vec<dante.model.VoiceMember> = []
+}
+
+pub fn Controller.new() -> Controller {
+    Controller { state: dante.model.AppSnapshot {} }
+}
+
+pub fn Controller.snapshot(c: Controller) -> view dante.model.AppSnapshot {
+    c.state
+}
+
+/// Process a user intent and return side-effect commands.
+pub fn Controller.on_intent(mut c: Controller, move intent: dante.model.UserIntent, now_ms: u64) -> Vec<dante.model.ControlCommand> {
+    let cmds: Vec<dante.model.ControlCommand> = []
+    // Running anything from the launcher finishes with it, whether by click, Return or shortcut.
+    if !keeps_launcher(intent) {
+        c.state.query = ""
+        c.state.cursor = 0
+        if c.state.active_sheet is .Launcher { c.state.active_sheet = .None }
+    }
+    match move intent {
+        .ToggleDrawer => {
+            let next: dante.model.DrawerState = match c.state.drawer {
+                .Collapsed | .PopOut => .Expanded
+                .Compact => if c.state.call.phase.is_in_call() { .Expanded } else { .Collapsed }
+                .Expanded => .Collapsed
+            }
+            set_drawer(mut c.state, next)
+        }
+        .SetDrawerState(next_drawer) => set_drawer(mut c.state, next_drawer)
+        .Peek => {
+            if c.state.drawer is .Collapsed {
+                c.state.drawer = .Compact
+                c.state.held_open = false
+            }
+        }
+        .Dismiss => {
+            if c.state.query != "" {
+                c.state.query = ""
+                c.state.cursor = 0
+            } else if !(c.state.active_sheet is .None) {
+                show_sheet(mut c.state, .None, mut cmds)
+            } else {
+                set_drawer(mut c.state, .Collapsed)
+            }
+        }
+        .SetQuery(query) => {
+            c.state.query = query
+            c.state.cursor = 0
+            // Typing is a commitment: a stray pointer must not close the panel now.
+            c.state.held_open = true
+        }
+        .SetCursor(row) => {
+            c.state.cursor = row
+            c.state.held_open = true
+        }
+        .OpenSheet(sheet) => {
+            let next = if c.state.active_sheet == sheet { dante.model.ActiveSheet.None } else { sheet }
+            show_sheet(mut c.state, next, mut cmds)
+        }
+        .SetTokenDraft(draft) => {
+            c.state.token_draft = draft
+        }
+        .ToggleTokenForm => {
+            c.state.token_form = !c.state.token_form
+        }
+        .SetTokenKindDraft(kind) => {
+            c.state.token_kind_draft = kind
+        }
+        .SubmitSignIn => {
+            let trimmed = c.state.token_draft.trim()
+            if trimmed.is_empty() {
+                c.state.auth = .AuthError { message: "Enter a Discord token or scan the QR code" }
+            } else {
+                c.state.auth = .SigningIn
+                c.state.remote_auth = .Idle
+                c.state.qr_slot_ready = false
+                c.state.status_banner = "Connecting to Discord..."
+                cmds.push(.CancelRemoteAuth)
+                cmds.push(.Authenticate { token: trimmed, kind: c.state.token_kind_draft })
+            }
+        }
+        .StartQrSignIn => {
+            c.state.remote_auth = .Connecting
+            c.state.qr_slot_ready = false
+            c.state.status_banner = "Starting QR sign-in..."
+            cmds.push(.StartRemoteAuth)
+        }
+        .CancelQrSignIn => {
+            c.state.remote_auth = .Cancelled
+            c.state.qr_slot_ready = false
+            cmds.push(.CancelRemoteAuth)
+        }
+        .SignOut => {
+            if c.state.call.phase.is_in_call() || (c.state.call.phase is .Failed) {
+                leave_call_internal(mut c, mut cmds)
+            }
+            c.state.auth = .SignedOut
+            c.state.guilds = []
+            c.state.channels = []
+            c.roster = []
+            c.state.selected_guild_id = .None
+            c.state.token_draft = ""
+            c.state.status_banner = "Signed out"
+            cmds.push(.ClearSavedAuth)
+        }
+        .EnterLocalStudio => {
+            if c.state.call.phase.is_in_call() {
+                leave_call_internal(mut c, mut cmds)
+            }
+            let gen = c.next_generation
+            c.next_generation += 1
+            c.active_voice_started_gen = gen
+            c.state.call = dante.model.CallState {
+                generation: gen
+                phase: .LocalStudio
+                channel_id: .Some("local-studio")
+                channel_name: "Local Studio Preview"
+                self_video: true
+                started_at_ms: now_ms
+                participants: [
+                    dante.model.VoiceParticipant {
+                        user_id: "self"
+                        display_name: current_display_name(c.state.auth)
+                        speaking: false
+                        self_video: true
+                        video_slot: 1
+                        has_live_video: true
+                        is_self: true
+                    }
+                    dante.model.VoiceParticipant {
+                        user_id: "loopback-peer"
+                        display_name: "Opus Loopback Monitor"
+                        speaking: false
+                        self_video: false
+                        video_slot: 0
+                        has_live_video: false
+                        is_self: false
+                    }
+                ]
+                telemetry: dante.model.CallTelemetry {
+                    ping_ms: 1
+                    jitter_ms: 0.2
+                    packet_loss_pct: 0.0
+                    audio_tx_kbps: 64
+                    audio_rx_kbps: 64
+                    video_tx_kbps: 3500
+                    video_rx_kbps: 3500
+                    video_w: 1280
+                    video_h: 720
+                    video_fps: 30
+                    audio_codec: "Opus 48kHz"
+                    video_codec: "H.264 VT"
+                    aead_mode: "aead_aes256_gcm_rtpsize"
+                    dave_status: .Inactive
+                    dave_epoch: 0
+                    voice_region: "macos-local"
+                    rtc_state: "Local Studio"
+                }
+            }
+            set_drawer(mut c.state, .Expanded)
+            c.state.active_sheet = .None
+            c.state.status_banner = "Local Studio active (Camera + Mic Loopback)"
+            push_audio_config(c.state, true, mut cmds)
+            cmds.push(.ConfigureCamera {
+                active: true
+                device_uid: c.state.prefs.selected_camera_uid.clone()
+                quality: c.state.prefs.stream_quality
+            })
+            if c.state.prefs.chimes_enabled { cmds.push(.PlayChime(.Join)) }
+            push_badge(c.state, mut cmds)
+        }
+        .SelectGuild(gid) => {
+            c.state.selected_guild_id = gid
+        }
+        .JoinChannel { guild_id, channel_id, channel_name } => {
+            if c.state.call.phase.is_in_call() {
+                leave_call_internal(mut c, mut cmds)
+            }
+            let gen = c.next_generation
+            c.next_generation += 1
+            c.active_voice_started_gen = 0
+            c.state.call = dante.model.CallState {
+                generation: gen
+                phase: .JoiningVoice
+                guild_id: guild_id.clone()
+                channel_id: .Some(channel_id.clone())
+                channel_name: channel_name.clone()
+                started_at_ms: now_ms
+                participants: [
+                    dante.model.VoiceParticipant {
+                        user_id: current_user_id(c.state.auth)
+                        display_name: current_display_name(c.state.auth)
+                        self_video: false
+                        video_slot: 1
+                        is_self: true
+                    }
+                ]
+                telemetry: dante.model.CallTelemetry { rtc_state: "Joining..." }
+            }
+            show_members_here(mut c)
+            set_drawer(mut c.state, .Expanded)
+            c.state.active_sheet = .None
+            if guild_id.is_some() { c.state.selected_guild_id = guild_id.clone() }
+            c.state.status_banner = "Joining $channel_name..."
+            cmds.push(.SendVoiceState {
+                guild_id: guild_id
+                channel_id: .Some(channel_id)
+                self_mute: false
+                self_deaf: false
+                self_video: false
+            })
+            push_badge(c.state, mut cmds)
+        }
+        .LeaveCall => {
+            if c.state.call.phase.is_in_call() || (c.state.call.phase is .Failed) {
+                leave_call_internal(mut c, mut cmds)
+            }
+        }
+        .ToggleMute => {
+            c.state.call.self_mute = !c.state.call.self_mute
+            if !c.state.call.self_mute && c.state.call.self_deaf {
+                c.state.call.self_deaf = false
+            }
+            sync_self_participant(mut c.state)
+            if c.state.call.phase.is_in_call() {
+                let is_studio = c.state.call.phase is .LocalStudio
+                push_audio_config(c.state, is_studio, mut cmds)
+                if !is_studio { push_voice_state_update(c.state, mut cmds) }
+                if c.state.prefs.chimes_enabled {
+                    cmds.push(.PlayChime(if c.state.call.self_mute { .Mute } else { .Unmute }))
+                }
+                push_badge(c.state, mut cmds)
+            }
+        }
+        .ToggleDeafen => {
+            c.state.call.self_deaf = !c.state.call.self_deaf
+            if c.state.call.self_deaf {
+                c.state.call.muted_before_deafen = c.state.call.self_mute
+                c.state.call.self_mute = true
+            } else {
+                c.state.call.self_mute = c.state.call.muted_before_deafen
+            }
+            sync_self_participant(mut c.state)
+            if c.state.call.phase.is_in_call() {
+                let is_studio = c.state.call.phase is .LocalStudio
+                push_audio_config(c.state, is_studio, mut cmds)
+                if !is_studio { push_voice_state_update(c.state, mut cmds) }
+                if c.state.prefs.chimes_enabled {
+                    cmds.push(.PlayChime(if c.state.call.self_deaf { .Deafen } else { .Undeafen }))
+                }
+                push_badge(c.state, mut cmds)
+            }
+        }
+        .SetPttPressed(pressed) => {
+            if c.state.call.ptt_active != pressed {
+                c.state.call.ptt_active = pressed
+                if c.state.call.phase.is_in_call() {
+                    let is_studio = c.state.call.phase is .LocalStudio
+                    push_audio_config(c.state, is_studio, mut cmds)
+                }
+            }
+        }
+        .SetInputMode(mode) => {
+            c.state.prefs.input_mode = mode
+            if mode is .VoiceActivity {
+                c.state.call.ptt_active = false
+            }
+            if c.state.call.phase.is_in_call() {
+                push_audio_config(c.state, c.state.call.phase is .LocalStudio, mut cmds)
+            }
+        }
+        .SetVadThresholdDb(db) => {
+            let clamped = if db < -80.0 { -80.0 } else if db > -5.0 { -5.0 } else { db }
+            c.state.prefs.vad_threshold_db = clamped
+            if c.state.call.phase.is_in_call() {
+                push_audio_config(c.state, c.state.call.phase is .LocalStudio, mut cmds)
+            }
+        }
+        .SetParticipantVolume { user_id, volume } => {
+            let clamped = if volume < 0.0 { 0.0 } else if volume > 2.0 { 2.0 } else { volume }
+            for p in mut c.state.call.participants {
+                if p.user_id == user_id {
+                    p.local_volume = clamped
+                    cmds.push(.SetParticipantAudio {
+                        user_id: user_id.clone()
+                        volume: clamped
+                        local_muted: p.local_muted
+                    })
+                }
+            }
+        }
+        .ToggleParticipantLocalMute(user_id) => {
+            for p in mut c.state.call.participants {
+                if p.user_id == user_id {
+                    p.local_muted = !p.local_muted
+                    cmds.push(.SetParticipantAudio {
+                        user_id: user_id.clone()
+                        volume: p.local_volume
+                        local_muted: p.local_muted
+                    })
+                }
+            }
+        }
+        .ToggleCamera => {
+            c.state.call.self_video = !c.state.call.self_video
+            sync_self_participant(mut c.state)
+            if c.state.call.phase.is_in_call() {
+                cmds.push(.ConfigureCamera {
+                    active: c.state.call.self_video
+                    device_uid: c.state.prefs.selected_camera_uid.clone()
+                    quality: c.state.prefs.stream_quality
+                })
+                if !(c.state.call.phase is .LocalStudio) {
+                    push_voice_state_update(c.state, mut cmds)
+                }
+                push_badge(c.state, mut cmds)
+            }
+        }
+        .SelectCamera(uid) => {
+            c.state.prefs.selected_camera_uid = uid.clone()
+            if c.state.call.self_video && c.state.call.phase.is_in_call() {
+                cmds.push(.ConfigureCamera {
+                    active: true
+                    device_uid: uid
+                    quality: c.state.prefs.stream_quality
+                })
+            }
+        }
+        .StartScreenShare(source_id) => {
+            c.state.prefs.selected_capture_source_id = source_id
+            c.state.call.self_stream = true
+            c.state.call.stream_paused = false
+            c.state.active_sheet = .None
+            sync_self_participant(mut c.state)
+            if c.state.call.phase.is_in_call() {
+                cmds.push(.ConfigureScreenShare {
+                    active: true
+                    source_id: source_id
+                    quality: c.state.prefs.stream_quality
+                    paused: false
+                })
+                if !(c.state.call.phase is .LocalStudio) {
+                    if c.state.call.channel_id is .Some(cid) {
+                        cmds.push(.SendStreamCreate {
+                            guild_id: c.state.call.guild_id.clone()
+                            channel_id: cid.clone()
+                        })
+                    }
+                }
+                push_badge(c.state, mut cmds)
+            }
+        }
+        .StopScreenShare => {
+            if c.state.call.self_stream {
+                c.state.call.self_stream = false
+                c.state.call.stream_paused = false
+                sync_self_participant(mut c.state)
+                cmds.push(.ConfigureScreenShare {
+                    active: false
+                    source_id: c.state.prefs.selected_capture_source_id
+                    quality: c.state.prefs.stream_quality
+                    paused: false
+                })
+                if c.state.call.stream_key is .Some(sk) {
+                    cmds.push(.SendStreamDelete { stream_key: sk.clone() })
+                    c.state.call.stream_key = .None
+                }
+                push_badge(c.state, mut cmds)
+            }
+        }
+        .ToggleScreenSharePause => {
+            if c.state.call.self_stream {
+                c.state.call.stream_paused = !c.state.call.stream_paused
+                cmds.push(.ConfigureScreenShare {
+                    active: true
+                    source_id: c.state.prefs.selected_capture_source_id
+                    quality: c.state.prefs.stream_quality
+                    paused: c.state.call.stream_paused
+                })
+                if c.state.call.stream_key is .Some(sk) {
+                    cmds.push(.SendStreamPause { stream_key: sk.clone(), paused: c.state.call.stream_paused })
+                }
+            }
+        }
+        .SetStreamQuality(q) => {
+            c.state.prefs.stream_quality = q
+            if c.state.call.phase.is_in_call() {
+                if c.state.call.self_video {
+                    cmds.push(.ConfigureCamera {
+                        active: true
+                        device_uid: c.state.prefs.selected_camera_uid.clone()
+                        quality: q
+                    })
+                }
+                if c.state.call.self_stream {
+                    cmds.push(.ConfigureScreenShare {
+                        active: true
+                        source_id: c.state.prefs.selected_capture_source_id
+                        quality: q
+                        paused: c.state.call.stream_paused
+                    })
+                }
+            }
+        }
+        .SetStageLayout(layout) => {
+            c.state.prefs.layout = layout
+            if layout is .Grid { c.state.call.pinned_user_id = .None }
+        }
+        .PinParticipant(uid) => {
+            c.state.call.pinned_user_id = uid
+            c.state.prefs.layout = if c.state.call.pinned_user_id.is_some() { .Spotlight } else { .Grid }
+        }
+        .SelectAudioInput(dev_id) => {
+            c.state.prefs.selected_input_device_id = dev_id
+            if c.state.call.phase.is_in_call() {
+                push_audio_config(c.state, c.state.call.phase is .LocalStudio, mut cmds)
+            }
+        }
+        .SelectAudioOutput(dev_id) => {
+            c.state.prefs.selected_output_device_id = dev_id
+            if c.state.call.phase.is_in_call() {
+                push_audio_config(c.state, c.state.call.phase is .LocalStudio, mut cmds)
+            }
+        }
+        .ToggleAec => {
+            c.state.prefs.aec_enabled = !c.state.prefs.aec_enabled
+            if c.state.call.phase.is_in_call() {
+                push_audio_config(c.state, c.state.call.phase is .LocalStudio, mut cmds)
+            }
+        }
+        .ToggleChimes => {
+            c.state.prefs.chimes_enabled = !c.state.prefs.chimes_enabled
+        }
+        .ToggleMirrorSelf => {
+            c.state.prefs.mirror_self_video = !c.state.prefs.mirror_self_video
+        }
+        .ToggleHideFromScreenShare => {
+            c.state.prefs.hide_from_screen_share = !c.state.prefs.hide_from_screen_share
+            cmds.push(.UpdateScreenPrivacy(c.state.prefs.hide_from_screen_share))
+        }
+        .ToggleHoverReveal => {
+            c.state.prefs.notch_hover_reveal = !c.state.prefs.notch_hover_reveal
+        }
+        .RefreshDevices => {
+            cmds.push(.RefreshDevices)
+        }
+        .MoveCursor(_) | .RunHighlighted | .QuitApp | .SystemTick(_) => ()
+    }
+    cmds
+}
+
+/// Editing the search, moving through it and background signals leave the launcher as it is.
+priv fn keeps_launcher(intent: dante.model.UserIntent) -> bool {
+    match intent {
+        .SetQuery(_) | .SetCursor(_) | .MoveCursor(_) | .RunHighlighted | .SelectGuild(_) | .Dismiss | .OpenSheet(_) | .SetPttPressed(_) | .SystemTick(_) => true
+        _ => false
+    }
+}
+
+priv fn set_drawer(mut s: dante.model.AppSnapshot, next: dante.model.DrawerState) {
+    // The floating window only shows a call.
+    s.drawer = if (next is .PopOut) && !s.call.phase.is_in_call() { .Expanded } else { next }
+    s.held_open = !(s.drawer is .Collapsed)
+    if s.drawer is .PopOut { s.active_sheet = .None }
+}
+
+/// Open `sheet`, or go back with `.None`. Leaving sign-in stops the pending phone handshake.
+priv fn show_sheet(mut s: dante.model.AppSnapshot, sheet: dante.model.ActiveSheet, mut cmds: Vec<dante.model.ControlCommand>) {
+    if (s.active_sheet is .SignIn) && !(sheet is .SignIn) && !(s.remote_auth is .Idle) {
+        s.remote_auth = .Idle
+        s.qr_slot_ready = false
+        cmds.push(.CancelRemoteAuth)
+    }
+    s.query = ""
+    s.cursor = 0
+    s.active_sheet = sheet
+    if sheet is .None { return }
+    s.drawer = .Expanded
+    s.held_open = true
+    if (sheet is .SignIn) && (s.auth is .SignedOut | .AuthError { .. }) && (s.remote_auth is .Idle | .Cancelled | .Failed { .. }) {
+        s.remote_auth = .Connecting
+        s.qr_slot_ready = false
+        cmds.push(.StartRemoteAuth)
+    }
+}
+
+/// A finished call takes its floating window and call-only sheets with it.
+priv fn close_call_surfaces(mut s: dante.model.AppSnapshot, next: dante.model.DrawerState) {
+    if s.drawer is .PopOut { set_drawer(mut s, next) }
+    if s.active_sheet is .ScreenPicker | .Diagnostics { s.active_sheet = .None }
+}
+
+/// Process a Main Gateway event, handling out-of-order VOICE_STATE_UPDATE and VOICE_SERVER_UPDATE.
+pub fn Controller.on_gateway_event(mut c: Controller, move ev: dante.model.GatewayEvent) -> Vec<dante.model.ControlCommand> {
+    let cmds: Vec<dante.model.ControlCommand> = []
+    match move ev {
+        .Connected { session_id, user } => {
+            c.state.auth = .SignedIn {
+                user_id: user.id
+                username: user.username
+                display_name: user.display_name
+                avatar_hash: user.avatar_hash
+                token_kind: c.state.token_kind_draft
+            }
+            c.state.remote_auth = .Idle
+            c.state.qr_slot_ready = false
+            c.state.status_banner = "Connected to Discord"
+            c.state.token_draft = ""
+            if c.state.active_sheet is .SignIn {
+                c.state.active_sheet = .None
+            }
+            let _ = session_id
+        }
+        .Disconnected { reason, will_resume } => {
+            c.state.status_banner = if will_resume { "Reconnecting ($reason)..." } else { "Disconnected: $reason" }
+        }
+        .GuildsLoaded(guilds) => {
+            if c.state.selected_guild_id.is_none() && guilds.len() > 0 {
+                c.state.selected_guild_id = .Some(guilds[0].id.clone())
+            }
+            c.state.guilds = guilds
+        }
+        .ChannelsLoaded(channels) => {
+            merge_channels(mut c.state.channels, move channels)
+            count_members(mut c)
+        }
+        .VoiceRosterLoaded { guild_ids, members } => {
+            c.roster.retain { m => match m.guild_id { .Some(g) => !guild_ids.contains(g), .None => true } }
+            for m in move members { c.roster.push(move m) }
+            count_members(mut c)
+            // A fresh list after a reconnect says who came and went meanwhile, too late to announce.
+            if c.state.call.guild_id is .Some(here) && guild_ids.contains(here) {
+                let gone: Vec<str> = []
+                for p in c.state.call.participants {
+                    if !p.is_self && !is_here(c, p.user_id) { gone.push(p.user_id.clone()) }
+                }
+                for user_id in gone { remove_participant(mut c.state.call, user_id) }
+                show_members_here(mut c)
+                push_badge(c.state, mut cmds)
+            }
+        }
+        .VoiceStateUpdate {
+            guild_id,
+            channel_id,
+            user_id,
+            display_name,
+            session_id,
+            self_mute,
+            self_deaf,
+            self_video,
+            self_stream,
+        } => {
+            let me_id = current_user_id(c.state.auth)
+            let (before, after) = track_member(mut c, dante.model.VoiceMember {
+                user_id: user_id.clone(), display_name, guild_id: guild_id.clone(), channel_id: channel_id.clone() ?? ""
+                self_mute, self_deaf, self_video, self_stream
+            })
+            if user_id == me_id && c.state.call.phase.is_in_call() && !(c.state.call.phase is .LocalStudio) {
+                if channel_id.is_none() {
+                    let wrong_guild = guild_id.is_some()
+                        && c.state.call.guild_id.is_some()
+                        && guild_id != c.state.call.guild_id
+                    let wrong_session = c.state.call.session_id.is_some()
+                        && !session_id.is_empty()
+                        && c.state.call.session_id != .Some(session_id.clone())
+                    if wrong_guild || wrong_session {
+                        return cmds
+                    }
+                    leave_call_internal(mut c, mut cmds)
+                    return cmds
+                }
+                if guild_id.is_some() && c.state.call.guild_id.is_some() && guild_id != c.state.call.guild_id {
+                    return cmds
+                }
+                if channel_id != c.state.call.channel_id {
+                    return cmds
+                }
+                c.state.call.session_id = .Some(session_id)
+                c.state.call.self_mute = self_mute
+                c.state.call.self_deaf = self_deaf
+                c.state.call.self_video = self_video
+                c.state.call.self_stream = self_stream
+                maybe_start_voice_session(mut c, mut cmds)
+            } else if user_id != me_id && c.state.call.channel_id is .Some(here) {
+                let (was_here, now_here) = (before == .Some(here.clone()), after == .Some(here.clone()))
+                if now_here { show_members_here(mut c) } else { remove_participant(mut c.state.call, user_id) }
+                if was_here || now_here { push_badge(c.state, mut cmds) }
+                // Only for people who come and go while you can hear it, not those already here.
+                if was_here != now_here && (c.state.call.phase is .Connected) && !c.state.call.self_deaf && c.state.prefs.chimes_enabled {
+                    cmds.push(.PlayChime(if now_here { .Join } else { .Leave }))
+                }
+            }
+        }
+        .VoiceServerUpdate { guild_id, channel_id, endpoint, token } => {
+            if c.state.call.phase.is_in_call() && !(c.state.call.phase is .LocalStudio) {
+                let matches_guild = guild_id.is_some() && guild_id == c.state.call.guild_id
+                let matches_chan = channel_id.is_some() && channel_id == c.state.call.channel_id
+                if matches_guild || matches_chan || c.state.call.guild_id.is_none() {
+                    c.state.call.voice_endpoint = .Some(endpoint)
+                    c.state.call.voice_token = .Some(token)
+                    maybe_start_voice_session(mut c, mut cmds)
+                }
+            }
+        }
+        .StreamCreated { stream_key, rtc_server_id, rtc_channel_id, paused } => {
+            c.state.call.stream_key = .Some(stream_key)
+            c.state.call.stream_paused = paused
+            let _ = rtc_server_id
+            let _ = rtc_channel_id
+        }
+        .StreamServerUpdate { stream_key, endpoint, token } => {
+            c.state.call.stream_key = .Some(stream_key)
+            let _ = endpoint
+            let _ = token
+        }
+        .StreamDeleted { stream_key } => {
+            if c.state.call.stream_key == .Some(stream_key) {
+                c.state.call.stream_key = .None
+                c.state.call.self_stream = false
+                c.state.call.stream_paused = false
+                sync_self_participant(mut c.state)
+                cmds.push(.ConfigureScreenShare {
+                    active: false
+                    source_id: c.state.prefs.selected_capture_source_id
+                    quality: c.state.prefs.stream_quality
+                    paused: false
+                })
+                push_badge(c.state, mut cmds)
+            }
+        }
+        .RemoteAuthUpdated(ra) => {
+            if ra is .QrReady { qr_url, .. } {
+                cmds.push(.RenderQrTexture { qr_url: qr_url.clone() })
+            } else if ra is .Idle | .Cancelled | .Failed { .. } {
+                c.state.qr_slot_ready = false
+            }
+            c.state.remote_auth = move ra
+        }
+        .RemoteAuthSucceeded { token } => {
+            c.state.token_kind_draft = .User
+            c.state.auth = .SigningIn
+            c.state.remote_auth = .Idle
+            c.state.qr_slot_ready = false
+            c.state.status_banner = "QR approved — connecting to Discord..."
+            cmds.push(.Authenticate { token, kind: .User })
+        }
+        .AuthFailed(message) => {
+            c.state.auth = .AuthError { message: message.clone() }
+            c.state.status_banner = "Auth failed: $message"
+        }
+    }
+    cmds
+}
+
+/// Process an event from the Voice Gateway / media session, ignoring stale generations.
+pub fn Controller.on_voice_event(mut c: Controller, move ev: dante.model.VoiceSessionEvent) -> Vec<dante.model.ControlCommand> {
+    let cmds: Vec<dante.model.ControlCommand> = []
+    let cur_gen = c.state.call.generation
+    match move ev {
+        .UdpHandshaking { generation, local_ssrc, video_ssrc, rtx_ssrc } => {
+            if generation != cur_gen { return cmds }
+            c.state.call.phase = .HandshakingUdp
+            c.state.call.local_ssrc = local_ssrc
+            c.state.call.video_ssrc = video_ssrc
+            c.state.call.rtx_ssrc = rtx_ssrc
+            c.state.call.telemetry.rtc_state = "UDP Discovery"
+        }
+        .DaveNegotiating { generation, protocol_version } => {
+            if generation != cur_gen { return cmds }
+            c.state.call.phase = .NegotiatingDave
+            c.state.call.telemetry.dave_status = if protocol_version > 0 { .PendingEpoch } else { .Inactive }
+            c.state.call.telemetry.rtc_state = "DAVE MLS Handshake"
+        }
+        .DaveActive { generation, epoch } => {
+            if generation != cur_gen { return cmds }
+            c.state.call.telemetry.dave_status = .Active
+            c.state.call.telemetry.dave_epoch = epoch
+        }
+        .Connected { generation, aead_mode, voice_region } => {
+            if generation != cur_gen { return cmds }
+            let was_connected = c.state.call.phase is .Connected
+            c.state.call.phase = .Connected
+            c.state.call.telemetry.aead_mode = aead_mode
+            c.state.call.telemetry.voice_region = voice_region
+            c.state.call.telemetry.rtc_state = "Connected"
+            c.state.status_banner = "In call: ${c.state.call.channel_name}"
+            push_audio_config(c.state, false, mut cmds)
+            if !was_connected && c.state.prefs.chimes_enabled {
+                cmds.push(.PlayChime(.Join))
+            }
+            push_badge(c.state, mut cmds)
+        }
+        .Reconnecting { generation, reason } => {
+            if generation != cur_gen { return cmds }
+            c.state.call.phase = .Reconnecting
+            c.state.call.telemetry.rtc_state = "Reconnecting ($reason)"
+        }
+        .Failed { generation, message } => {
+            if generation != cur_gen { return cmds }
+            let invalidated_gen = c.next_generation
+            c.next_generation += 1
+            if c.state.call.self_video {
+                cmds.push(.ConfigureCamera {
+                    active: false
+                    device_uid: c.state.prefs.selected_camera_uid.clone()
+                    quality: c.state.prefs.stream_quality
+                })
+            }
+            if c.state.call.self_stream {
+                cmds.push(.ConfigureScreenShare {
+                    active: false
+                    source_id: c.state.prefs.selected_capture_source_id
+                    quality: c.state.prefs.stream_quality
+                    paused: false
+                })
+            }
+            c.state.call.generation = invalidated_gen
+            c.state.call.phase = .Failed
+            c.state.call.self_video = false
+            c.state.call.self_stream = false
+            c.state.call.stream_paused = false
+            c.state.call.error_message = .Some(message.clone())
+            close_call_surfaces(mut c.state, .Expanded)
+            c.state.call.telemetry.rtc_state = "Failed"
+            c.state.status_banner = "Voice error: $message"
+            sync_self_participant(mut c.state)
+            push_audio_config(c.state, false, mut cmds)
+            push_badge(c.state, mut cmds)
+        }
+        .RemoteSpeaking { generation, user_id, ssrc, speaking } => {
+            if generation != cur_gen { return cmds }
+            for p in mut c.state.call.participants {
+                if p.user_id == user_id {
+                    p.audio_ssrc = ssrc
+                    p.speaking = speaking
+                    p.audio_level = if speaking { 0.72 } else { 0.0 }
+                }
+            }
+        }
+        .RemoteVideo { generation, user_id, video_ssrc, rtx_ssrc, active } => {
+            if generation != cur_gen { return cmds }
+            for p in mut c.state.call.participants {
+                if p.user_id == user_id {
+                    p.video_ssrc = video_ssrc
+                    p.rtx_ssrc = rtx_ssrc
+                    p.self_video = active
+                    if !active { p.has_live_video = false }
+                }
+            }
+        }
+        .RemoteVideoFrameReady { generation, user_id, slot } => {
+            if generation != cur_gen { return cmds }
+            for p in mut c.state.call.participants {
+                if p.user_id == user_id {
+                    p.video_slot = slot
+                    p.has_live_video = slot > 0
+                }
+            }
+        }
+        .ParticipantsPresent { generation, user_ids } => {
+            if generation != cur_gen { return cmds }
+            let .Some(here) = c.state.call.channel_id.clone() else { return cmds }
+            // Discord announces arrivals to the server before they reach the call, so anyone still
+            // unknown at this point was here first.
+            for user_id in user_ids {
+                let known = false
+                for m in c.roster { if m.user_id == user_id { known = true } }
+                if !known { c.roster.push(dante.model.VoiceMember { user_id: user_id.clone(), guild_id: c.state.call.guild_id.clone(), channel_id: here.clone() }) }
+            }
+            count_members(mut c)
+            show_members_here(mut c)
+            push_badge(c.state, mut cmds)
+        }
+        .ParticipantDisconnected { generation, user_id } => {
+            if generation != cur_gen { return cmds }
+            remove_participant(mut c.state.call, user_id)
+            push_badge(c.state, mut cmds)
+        }
+        .TelemetrySample { generation, telemetry } => {
+            if generation != cur_gen { return cmds }
+            c.state.call.telemetry = telemetry
+        }
+        .LocalAudioLevel { level, speaking } => {
+            c.state.call.local_mic_level = level
+            c.state.call.local_speaking = speaking
+            let tx = c.state.call.is_transmitting(c.state.prefs)
+            for p in mut c.state.call.participants {
+                if p.is_self {
+                    p.speaking = tx
+                    p.audio_level = if tx { level } else { 0.0 }
+                }
+            }
+        }
+    }
+    cmds
+}
+
+/// Update elapsed call timer on periodic tick.
+pub fn Controller.on_tick(mut c: Controller, now_ms: u64) {
+    if c.state.call.phase.is_in_call() && now_ms >= c.state.call.started_at_ms {
+        c.state.call.elapsed_secs = (now_ms - c.state.call.started_at_ms) / 1000
+    }
+}
+
+/// Replace discovered audio/video/screen devices and select defaults if unset.
+pub fn Controller.set_devices(
+    mut c: Controller,
+    move audio_inputs: Vec<dante.model.AudioDeviceInfo>,
+    move audio_outputs: Vec<dante.model.AudioDeviceInfo>,
+    move cameras: Vec<dante.model.CameraDeviceInfo>,
+    move capture_sources: Vec<dante.model.CaptureSourceInfo>,
+) {
+    if c.state.prefs.selected_input_device_id == 0 {
+        for d in audio_inputs {
+            if d.is_default { c.state.prefs.selected_input_device_id = d.id }
+        }
+        if c.state.prefs.selected_input_device_id == 0 && audio_inputs.len() > 0 {
+            c.state.prefs.selected_input_device_id = audio_inputs[0].id
+        }
+    }
+    if c.state.prefs.selected_output_device_id == 0 {
+        for d in audio_outputs {
+            if d.is_default { c.state.prefs.selected_output_device_id = d.id }
+        }
+        if c.state.prefs.selected_output_device_id == 0 && audio_outputs.len() > 0 {
+            c.state.prefs.selected_output_device_id = audio_outputs[0].id
+        }
+    }
+    if c.state.prefs.selected_camera_uid.is_empty() {
+        for cam in cameras {
+            if cam.is_default { c.state.prefs.selected_camera_uid = cam.uid.clone() }
+        }
+        if c.state.prefs.selected_camera_uid.is_empty() && cameras.len() > 0 {
+            c.state.prefs.selected_camera_uid = cameras[0].uid.clone()
+        }
+    }
+    if c.state.prefs.selected_capture_source_id == 0 && capture_sources.len() > 0 {
+        c.state.prefs.selected_capture_source_id = capture_sources[0].id
+    }
+    c.state.audio_inputs = audio_inputs
+    c.state.audio_outputs = audio_outputs
+    c.state.cameras = cameras
+    c.state.capture_sources = capture_sources
+}
+
+priv fn maybe_start_voice_session(mut c: Controller, mut cmds: Vec<dante.model.ControlCommand>) {
+    let gen = c.state.call.generation
+    if c.active_voice_started_gen == gen { return }
+    let .Some(sid) = c.state.call.session_id.clone() else { return }
+    let .Some(ep) = c.state.call.voice_endpoint.clone() else { return }
+    let .Some(tok) = c.state.call.voice_token.clone() else { return }
+    let .Some(cid) = c.state.call.channel_id.clone() else { return }
+    let server_id = c.state.call.guild_id.clone() ?? cid.clone()
+    c.active_voice_started_gen = gen
+    cmds.push(.StartVoiceSession {
+        generation: gen
+        server_id: server_id
+        channel_id: cid
+        user_id: current_user_id(c.state.auth)
+        session_id: sid
+        endpoint: ep
+        token: tok
+        video_enabled: true
+    })
+}
+
+priv fn leave_call_internal(mut c: Controller, mut cmds: Vec<dante.model.ControlCommand>) {
+    let prev_gen = c.state.call.generation
+    let was_studio = c.state.call.phase is .LocalStudio
+    if c.state.call.self_video {
+        cmds.push(.ConfigureCamera {
+            active: false
+            device_uid: c.state.prefs.selected_camera_uid.clone()
+            quality: c.state.prefs.stream_quality
+        })
+    }
+    if c.state.call.self_stream {
+        cmds.push(.ConfigureScreenShare {
+            active: false
+            source_id: c.state.prefs.selected_capture_source_id
+            quality: c.state.prefs.stream_quality
+            paused: false
+        })
+        if c.state.call.stream_key is .Some(sk) {
+            cmds.push(.SendStreamDelete { stream_key: sk.clone() })
+        }
+    }
+    if !was_studio {
+        cmds.push(.StopVoiceSession { generation: prev_gen })
+        cmds.push(.SendVoiceState {
+            guild_id: c.state.call.guild_id.clone()
+            channel_id: .None
+            self_mute: false
+            self_deaf: false
+            self_video: false
+        })
+    }
+    let invalidated_gen = c.next_generation
+    c.next_generation += 1
+    c.state.call = dante.model.CallState { generation: invalidated_gen }
+    close_call_surfaces(mut c.state, .Collapsed)
+    c.state.status_banner = "Disconnected from call"
+    // Before the audio stops, which then waits for this to finish.
+    if c.state.prefs.chimes_enabled {
+        cmds.push(.PlayChime(.Leave))
+    }
+    push_audio_config(c.state, false, mut cmds)
+    push_badge(c.state, mut cmds)
+}
+
+priv fn push_audio_config(s: dante.model.AppSnapshot, loopback: bool, mut cmds: Vec<dante.model.ControlCommand>) {
+    cmds.push(.ConfigureAudio {
+        active: s.call.phase.is_in_call()
+        loopback: loopback
+        muted: s.call.self_mute
+        deafened: s.call.self_deaf
+        aec_enabled: s.prefs.aec_enabled
+        vad_threshold_db: s.prefs.vad_threshold_db
+        input_mode: s.prefs.input_mode
+        ptt_active: s.call.ptt_active
+        input_device_id: s.prefs.selected_input_device_id
+        output_device_id: s.prefs.selected_output_device_id
+    })
+}
+
+priv fn push_voice_state_update(s: dante.model.AppSnapshot, mut cmds: Vec<dante.model.ControlCommand>) {
+    cmds.push(.SendVoiceState {
+        guild_id: s.call.guild_id.clone()
+        channel_id: s.call.channel_id.clone()
+        self_mute: s.call.self_mute
+        self_deaf: s.call.self_deaf
+        self_video: s.call.self_video
+    })
+}
+
+priv fn push_badge(s: dante.model.AppSnapshot, mut cmds: Vec<dante.model.ControlCommand>) {
+    cmds.push(.UpdateStatusBadge {
+        in_call: s.call.phase.is_in_call()
+        muted: s.call.self_mute
+        video_on: s.call.self_video || s.call.self_stream
+        participant_count: s.call.participants.len().to_u32()
+    })
+}
+
+priv fn sync_self_participant(mut s: dante.model.AppSnapshot) {
+    for p in mut s.call.participants {
+        if p.is_self {
+            p.muted = s.call.self_mute
+            p.deafened = s.call.self_deaf
+            p.self_video = s.call.self_video
+            p.self_stream = s.call.self_stream
+            p.has_live_video = s.call.self_video || s.call.self_stream
+            p.video_slot = if s.call.self_stream { 2u32 } else if s.call.self_video { 1u32 } else { 0u32 }
+        }
+    }
+}
+
+priv fn merge_channels(
+    mut existing: Vec<dante.model.VoiceChannelInfo>,
+    move incoming: Vec<dante.model.VoiceChannelInfo>,
+) {
+    for ch in move incoming {
+        // Servers & server voice/stage channels only — ignore DM / Group DM user channels.
+        if ch.guild_id.is_none() || (ch.kind is .Dm | .GroupDm) {
+            continue
+        }
+        let updated = false
+        for e in mut existing {
+            if e.id == ch.id {
+                e = ch.clone()
+                updated = true
+            }
+        }
+        if !updated {
+            existing.push(move ch)
+        }
+    }
+}
+
+/// Record where someone is now. Returns the channel they were in before and the one they are in after.
+priv fn track_member(mut c: Controller, move now: dante.model.VoiceMember) -> (Option<str>, Option<str>) {
+    let before: Option<str> = .None
+    for m in c.roster {
+        if m.user_id != now.user_id { continue }
+        before = .Some(m.channel_id.clone())
+        if now.display_name.is_empty() { now.display_name = m.display_name.clone() }
+        // Moving between servers sends a goodbye from the old one, which can come second.
+        if now.channel_id.is_empty() && now.guild_id.is_some() && m.guild_id != now.guild_id { return (before.clone(), before) }
+    }
+    c.roster.retain { m => m.user_id != now.user_id }
+    let after: Option<str> = if now.channel_id.is_empty() { .None } else { .Some(now.channel_id.clone()) }
+    if after.is_some() { c.roster.push(move now) }
+    if before != after { count_members(mut c) }
+    (before, after)
+}
+
+/// Bring every channel's head count in line with the roster.
+priv fn count_members(mut c: Controller) {
+    let counts: Map<str, u32> = Map.new()
+    for m in c.roster { counts.insert(m.channel_id.clone(), (counts.lookup(m.channel_id) ?? 0u32) + 1u32) }
+    for ch in mut c.state.channels {
+        ch.active_user_count = counts.lookup(ch.id) ?? 0u32
+        ch.has_active_call = ch.active_user_count > 0u32
+    }
+}
+
+priv fn is_here(c: Controller, user_id: str) -> bool {
+    for m in c.roster { if m.user_id == user_id { return c.state.call.channel_id == .Some(m.channel_id.clone()) } }
+    false
+}
+
+/// Put everyone the roster places in your channel on the call.
+priv fn show_members_here(mut c: Controller) {
+    let me_id = current_user_id(c.state.auth)
+    for m in c.roster.clone() {
+        if m.user_id == me_id || c.state.call.channel_id != .Some(m.channel_id.clone()) { continue }
+        upsert_participant(
+            mut c.state.call.participants, m.user_id, m.display_name, m.self_mute, m.self_deaf, m.self_video, m.self_stream, false,
+        )
+    }
+}
+
+priv fn upsert_participant(
+    mut list: Vec<dante.model.VoiceParticipant>,
+    user_id: str,
+    display_name: str,
+    muted: bool,
+    deafened: bool,
+    self_video: bool,
+    self_stream: bool,
+    is_self: bool,
+) {
+    for p in mut list {
+        if p.user_id == user_id {
+            if !display_name.is_empty() { p.display_name = display_name.clone() }
+            p.muted = muted
+            p.deafened = deafened
+            p.self_video = self_video
+            p.self_stream = self_stream
+            return
+        }
+    }
+    // Slot 1 = local camera, Slot 2 = local screen share, Slots 3..15 = remote participants
+    let next_slot: u32 = if is_self {
+        1u32
+    } else {
+        let max_remote: u32 = 2u32
+        for p in list {
+            if !p.is_self && p.video_slot > max_remote {
+                max_remote = p.video_slot
+            }
+        }
+        if max_remote < 15u32 { max_remote + 1u32 } else { 15u32 }
+    }
+    list.push(dante.model.VoiceParticipant {
+        user_id: user_id.clone()
+        display_name: if display_name.is_empty() { "Participant" } else { display_name.clone() }
+        muted: muted
+        deafened: deafened
+        self_video: self_video
+        self_stream: self_stream
+        video_slot: next_slot
+        is_self: is_self
+    })
+}
+
+priv fn remove_participant(mut call: dante.model.CallState, user_id: str) {
+    call.participants.retain { p => p.user_id != user_id }
+    if call.pinned_user_id is .Some(pid) && pid == user_id {
+        call.pinned_user_id = .None
+    }
+}
+
+priv fn current_user_id(auth: dante.model.AuthState) -> str {
+    match auth {
+        .SignedIn { user_id, .. } => user_id.clone()
+        _ => "self"
+    }
+}
+
+priv fn current_display_name(auth: dante.model.AuthState) -> str {
+    match auth {
+        .SignedIn { display_name, .. } => display_name.clone()
+        _ => "You"
+    }
+}

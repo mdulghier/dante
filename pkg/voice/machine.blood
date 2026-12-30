@@ -1,0 +1,380 @@
+namespace dante.voice
+
+/// Static session configuration for a `VoiceMachine`.
+@derive(Eq, Show)
+pub struct VoiceConfig {
+    pub generation: u64
+    pub server_id: str
+    pub channel_id: str
+    pub user_id: str
+    pub session_id: str
+    pub endpoint: str
+    pub token: str
+    pub rtc_connection_id: str = "dante-rtc-1"
+    pub video_enabled: bool = true
+    pub max_dave_version: u16 = 1
+}
+
+/// Handshake lifecycle phase for the sans-I/O Voice Gateway v8 state machine.
+@derive(Copy, Eq, Show)
+pub enum VoiceHandshakeState {
+    Disconnected
+    WaitingReady
+    DiscoveringUdp
+    WaitingSessionDescription
+    Ready
+    Resuming
+}
+
+/// Side-effect actions emitted by `VoiceMachine` for the transport / DAVE / UI runtime.
+@derive(Show)
+pub enum VoiceAction {
+    SendText(str)
+    SendBinary(Vec<u8>)
+    StartHeartbeat { interval_ms: u64 }
+    DiscoverUdp { server_ip: str, server_port: u16, ssrc: u32 }
+    ConfigureTransport {
+        mode: str
+        secret_key: [u8; 32]
+        audio_ssrc: u32
+        video_ssrc: u32
+        rtx_ssrc: u32
+    }
+    DavePrepareTransition { protocol_version: u16, transition_id: u16 }
+    DaveExecuteTransition { transition_id: u16 }
+    DavePrepareEpoch { protocol_version: u16, epoch: u64 }
+    DaveBinaryMessage { op: u8, payload: Vec<u8> }
+    DaveClientsConnect { user_ids: Vec<str> }
+    DaveClientDisconnect { user_id: str }
+    EmitEvent(dante.model.VoiceSessionEvent)
+}
+
+/// Pure sans-I/O Discord Voice Gateway v8 state machine.
+/// Tracks `seq_ack` across text & binary frames, enforces never resending OP 1 Select Protocol
+/// on resume, maintains SSRC -> user_id mappings, calculates heartbeat RTT/ping, and emits
+/// `dante.model.VoiceSessionEvent`s and transport/DAVE actions.
+pub struct VoiceMachine {
+    pub config: VoiceConfig
+    pub state: VoiceHandshakeState = .Disconnected
+    pub seq_ack: i64 = -1
+    pub heartbeat_interval_ms: u64 = 0
+    pub last_heartbeat_sent_ms: u64 = 0
+    pub awaiting_heartbeat_ack: bool = false
+    pub ping_ms: u32 = 0
+    pub local_ssrc: u32 = 0
+    pub video_ssrc: u32 = 0
+    pub rtx_ssrc: u32 = 0
+    pub udp_server_ip: str = ""
+    pub udp_server_port: u16 = 0
+    pub negotiated_mode: str = ""
+    pub secret_key: [u8; 32] = [0u8; 32]
+    pub has_selected_protocol: bool = false
+    pub dave_protocol_version: u16 = 0
+    pub dave_epoch: u64 = 0
+    pub audio_ssrc_to_user: Map<u32, str>
+    pub video_ssrc_to_user: Map<u32, str>
+    pub rtx_ssrc_to_user: Map<u32, str>
+    priv supported_modes: Vec<str>
+}
+
+pub fn VoiceMachine.new(move config: VoiceConfig) -> VoiceMachine {
+    VoiceMachine {
+        config: move config
+        audio_ssrc_to_user: Map.new<u32, str>()
+        video_ssrc_to_user: Map.new<u32, str>()
+        rtx_ssrc_to_user: Map.new<u32, str>()
+        supported_modes: []
+    }
+}
+
+priv fn advance_seq_ack(mut m: VoiceMachine, seq: i64) {
+    if seq > m.seq_ack {
+        m.seq_ack = seq
+    }
+}
+
+priv fn remove_user_from_ssrc_map(mut map: Map<u32, str>, user_id: str) {
+    let to_remove: Vec<u32> = []
+    map.for_each { k, v =>
+        if v == user_id {
+            to_remove.push(k)
+        }
+    }
+    for k in to_remove {
+        let _ = map.remove(k)
+    }
+}
+
+/// Called when the Voice WebSocket opens (`is_resume == false` for fresh connect, `true` for resume).
+/// On fresh connect emits OP 0 Identify; on resume emits OP 7 Resume without resetting UDP/protocol state.
+pub fn VoiceMachine.on_ws_open(mut m: VoiceMachine, is_resume: bool) -> Vec<VoiceAction> {
+    let actions: Vec<VoiceAction> = []
+    if is_resume {
+        m.state = .Resuming
+        actions.push(.SendText(encode_voice_resume(
+            m.config.server_id,
+            m.config.session_id,
+            m.config.token,
+            m.seq_ack,
+        )))
+    } else {
+        m.state = .WaitingReady
+        m.seq_ack = -1
+        m.has_selected_protocol = false
+        actions.push(.SendText(encode_voice_identify(
+            m.config.server_id,
+            m.config.user_id,
+            m.config.session_id,
+            m.config.token,
+            m.config.video_enabled,
+            m.config.max_dave_version,
+        )))
+    }
+    actions
+}
+
+/// Called when the Voice WebSocket disconnects.
+pub fn VoiceMachine.on_ws_disconnect(mut m: VoiceMachine, reason: str, will_resume: bool) -> Vec<VoiceAction> {
+    let actions: Vec<VoiceAction> = []
+    if will_resume {
+        m.state = .Resuming
+        actions.push(.EmitEvent(.Reconnecting { generation: m.config.generation, reason: reason.clone() }))
+    } else {
+        m.state = .Disconnected
+        actions.push(.EmitEvent(.Failed { generation: m.config.generation, message: reason.clone() }))
+    }
+    actions
+}
+
+/// Called on each heartbeat interval tick with current monotonic time `now_ms`.
+pub fn VoiceMachine.on_heartbeat_tick(mut m: VoiceMachine, now_ms: u64) -> Vec<VoiceAction> {
+    m.last_heartbeat_sent_ms = now_ms
+    m.awaiting_heartbeat_ack = true
+    let actions: Vec<VoiceAction> = []
+    actions.push(.SendText(encode_voice_heartbeat(now_ms, m.seq_ack)))
+    actions
+}
+
+/// Called when UDP IP Discovery completes. Emits OP 1 Select Protocol once per session
+/// (never resends OP 1 if `has_selected_protocol` is already true, e.g. across resumes).
+pub fn VoiceMachine.on_udp_discovered(
+    mut m: VoiceMachine,
+    discovered: dante.rtp.IpDiscoveryResult,
+) -> Vec<VoiceAction> fails { VoiceError } {
+    let actions: Vec<VoiceAction> = []
+    if m.has_selected_protocol {
+        return actions
+    }
+    let mode = match select_best_aead_mode(m.supported_modes.view_of()) {
+        .Some(selected) => selected
+        .None => { fail .NoSupportedAeadMode }
+    }
+    m.has_selected_protocol = true
+    m.negotiated_mode = mode.clone()
+    m.state = .WaitingSessionDescription
+    actions.push(.SendText(encode_select_protocol(
+        discovered.ip,
+        discovered.port,
+        mode,
+        m.config.rtc_connection_id,
+        m.video_ssrc,
+        m.rtx_ssrc,
+    )))
+    actions
+}
+
+/// Process an inbound Voice Gateway v8 JSON text frame.
+pub fn VoiceMachine.on_text_frame(mut m: VoiceMachine, raw: str, now_ms: u64) -> Vec<VoiceAction> {
+    let actions: Vec<VoiceAction> = []
+    let msg = parse_voice_text_frame(raw)
+    match msg.seq {
+        .Some(s) => { advance_seq_ack(mut m, s) }
+        .None => {}
+    }
+
+    match move msg.event {
+        .Hello { heartbeat_interval_ms, .. } => {
+            m.heartbeat_interval_ms = heartbeat_interval_ms
+            actions.push(.StartHeartbeat { interval_ms: heartbeat_interval_ms })
+        }
+        .Ready { ssrc, ip, port, modes, streams } => {
+            m.local_ssrc = ssrc
+            m.udp_server_ip = ip
+            m.udp_server_port = port
+            m.supported_modes = move modes
+
+            let v_ssrc: u32 = if m.config.video_enabled { ssrc + 1u32 } else { 0u32 }
+            let r_ssrc: u32 = if m.config.video_enabled { ssrc + 2u32 } else { 0u32 }
+            if !streams.is_empty() {
+                if streams[0].ssrc != 0 {
+                    v_ssrc = streams[0].ssrc
+                }
+                if streams[0].rtx_ssrc != 0 {
+                    r_ssrc = streams[0].rtx_ssrc
+                }
+            }
+            m.video_ssrc = v_ssrc
+            m.rtx_ssrc = r_ssrc
+
+            // Guard: if resuming and protocol was already selected, never re-trigger UDP discovery/OP 1.
+            if !m.has_selected_protocol {
+                m.state = .DiscoveringUdp
+                actions.push(.EmitEvent(.UdpHandshaking {
+                    generation: m.config.generation
+                    local_ssrc: ssrc
+                    video_ssrc: v_ssrc
+                    rtx_ssrc: r_ssrc
+                }))
+                actions.push(.DiscoverUdp {
+                    server_ip: m.udp_server_ip.clone()
+                    server_port: port
+                    ssrc: ssrc
+                })
+            }
+        }
+        .Resumed => {
+            m.state = .Ready
+            actions.push(.EmitEvent(.Connected {
+                generation: m.config.generation
+                aead_mode: m.negotiated_mode.clone()
+                voice_region: extract_voice_region(m.config.endpoint)
+            }))
+        }
+        .SessionDescription { mode, secret_key, dave_protocol_version, .. } => {
+            m.negotiated_mode = mode.clone()
+            m.secret_key = secret_key
+            m.dave_protocol_version = dave_protocol_version
+            m.state = .Ready
+
+            actions.push(.ConfigureTransport {
+                mode: mode.clone()
+                secret_key: secret_key
+                audio_ssrc: m.local_ssrc
+                video_ssrc: m.video_ssrc
+                rtx_ssrc: m.rtx_ssrc
+            })
+            actions.push(.SendText(encode_media_sink_wants(100u32)))
+            if dave_protocol_version > 0u16 {
+                actions.push(.EmitEvent(.DaveNegotiating {
+                    generation: m.config.generation
+                    protocol_version: dave_protocol_version
+                }))
+            }
+            actions.push(.EmitEvent(.Connected {
+                generation: m.config.generation
+                aead_mode: mode
+                voice_region: extract_voice_region(m.config.endpoint)
+            }))
+        }
+        .HeartbeatAck { t } => {
+            m.awaiting_heartbeat_ack = false
+            if now_ms >= t {
+                m.ping_ms = (now_ms - t).to_u32()
+            } else {
+                m.ping_ms = 0u32
+            }
+        }
+        .Speaking { user_id, ssrc, speaking } => {
+            if ssrc != 0 && !user_id.is_empty() {
+                let _ = m.audio_ssrc_to_user.put(ssrc, user_id.clone())
+            }
+            actions.push(.EmitEvent(.RemoteSpeaking {
+                generation: m.config.generation
+                user_id: user_id
+                ssrc: ssrc
+                speaking: speaking != 0u32
+            }))
+        }
+        .Video { user_id, audio_ssrc, video_ssrc, rtx_ssrc, active, .. } => {
+            if audio_ssrc != 0 && !user_id.is_empty() {
+                let _ = m.audio_ssrc_to_user.put(audio_ssrc, user_id.clone())
+            }
+            if video_ssrc != 0 && !user_id.is_empty() {
+                let _ = m.video_ssrc_to_user.put(video_ssrc, user_id.clone())
+            }
+            if rtx_ssrc != 0 && !user_id.is_empty() {
+                let _ = m.rtx_ssrc_to_user.put(rtx_ssrc, user_id.clone())
+            }
+            actions.push(.EmitEvent(.RemoteVideo {
+                generation: m.config.generation
+                user_id: user_id
+                video_ssrc: video_ssrc
+                rtx_ssrc: rtx_ssrc
+                active: active
+            }))
+        }
+        .ClientsConnect { user_ids } => {
+            actions.push(.EmitEvent(.ParticipantsPresent { generation: m.config.generation, user_ids: user_ids.clone() }))
+            actions.push(.DaveClientsConnect { user_ids: move user_ids })
+        }
+        .ClientDisconnect { user_id } => {
+            remove_user_from_ssrc_map(mut m.audio_ssrc_to_user, user_id)
+            remove_user_from_ssrc_map(mut m.video_ssrc_to_user, user_id)
+            remove_user_from_ssrc_map(mut m.rtx_ssrc_to_user, user_id)
+            actions.push(.DaveClientDisconnect { user_id: user_id.clone() })
+            actions.push(.EmitEvent(.ParticipantDisconnected {
+                generation: m.config.generation
+                user_id: user_id
+            }))
+        }
+        .DavePrepareTransition { protocol_version, transition_id } => {
+            m.dave_protocol_version = protocol_version
+            actions.push(.DavePrepareTransition {
+                protocol_version: protocol_version
+                transition_id: transition_id
+            })
+            if protocol_version > 0u16 {
+                actions.push(.EmitEvent(.DaveNegotiating {
+                    generation: m.config.generation
+                    protocol_version: protocol_version
+                }))
+            }
+        }
+        .DaveExecuteTransition { transition_id } => {
+            actions.push(.DaveExecuteTransition { transition_id: transition_id })
+        }
+        .DavePrepareEpoch { protocol_version, epoch } => {
+            m.dave_protocol_version = protocol_version
+            m.dave_epoch = epoch
+            actions.push(.DavePrepareEpoch {
+                protocol_version: protocol_version
+                epoch: epoch
+            })
+            if protocol_version > 0u16 {
+                actions.push(.EmitEvent(.DaveNegotiating {
+                    generation: m.config.generation
+                    protocol_version: protocol_version
+                }))
+            }
+        }
+        .Malformed { message } => {
+            actions.push(.EmitEvent(.Failed {
+                generation: m.config.generation
+                message: message
+            }))
+        }
+        .Unknown { .. } => {}
+    }
+
+    actions
+}
+
+/// Process an inbound server -> client Voice Gateway v8 binary frame (`[u16_be seq][u8 op][payload]`).
+/// Advances `seq_ack` from the binary frame's `seq` header and forwards the DAVE payload.
+pub fn VoiceMachine.on_binary_frame(mut m: VoiceMachine, raw: [u8]) -> Vec<VoiceAction> fails { VoiceError } {
+    let frame = parse_voice_binary_frame(raw)?
+    advance_seq_ack(mut m, frame.seq.to_i64())
+    let actions: Vec<VoiceAction> = []
+    actions.push(.DaveBinaryMessage { op: frame.op, payload: move frame.payload })
+    actions
+}
+
+/// Look up the Discord `user_id` associated with an inbound audio RTP SSRC.
+pub fn VoiceMachine.lookup_audio_user(m: VoiceMachine, ssrc: u32) -> Option<str> {
+    m.audio_ssrc_to_user.lookup(ssrc)
+}
+
+/// Look up the Discord `user_id` associated with an inbound video RTP SSRC.
+pub fn VoiceMachine.lookup_video_user(m: VoiceMachine, ssrc: u32) -> Option<str> {
+    m.video_ssrc_to_user.lookup(ssrc)
+}

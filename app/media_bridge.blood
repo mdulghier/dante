@@ -1,0 +1,537 @@
+namespace dante.app
+
+/// Reserved Metal external texture slot for active Discord server/team logo.
+pub const SLOT_GUILD_ICON: u32 = 13u32
+
+/// Reserved Metal external texture slot for Discord Remote Auth QR code rendering.
+pub const SLOT_QR_CODE: u32 = 15u32
+
+/// Encoded Opus packet exchanged between the audio engine and live UDP voice worker.
+pub struct RxOpusPacket {
+    pub ssrc: u32
+    pub payload: Vec<u8>
+}
+
+/// Runtime media bridge connecting macOS CoreAudio (`VoiceProcessingIO`), Homebrew `libopus`,
+/// recorded call chimes, `AVFoundation` camera capture, `ScreenCaptureKit` screen sharing,
+/// `VideoToolbox` H.264 hardware codec, and `ui.Window` zero-copy `CVPixelBuffer` Metal slots.
+pub struct MediaBridge {
+    pub mailbox: dante.video.FrameMailbox
+    pub camera: Option<dante.video.CameraCapture>
+    pub screen: Option<dante.video.ScreenCapture>
+    pub audio_unit: Option<dante.audio.VoiceAudioUnit>
+    pub opus_enc: Option<dante.audio.OpusEncoder>
+    pub opus_dec: Option<dante.audio.OpusDecoder>
+    pub mixer: dante.audio.AudioMixer
+    pub mic: dante.audio.MicProcessor
+    pub chime_bank: dante.audio.ChimeBank
+    pub chime_player: dante.audio.ChimePlayer
+    pub bound_versions: [u64; 16]
+    pub audio_active: bool = false
+    pub loopback_mode: bool = false
+    /// The call is over and its last sound is still playing. Nothing is heard or sent meanwhile.
+    pub playing_out: bool = false
+    priv play_out_until_ms: u64 = 0u64
+    pub muted: bool = false
+    pub deafened: bool = false
+    pub active_input_dev: u32 = 0u32
+    pub active_output_dev: u32 = 0u32
+    pub camera_active: bool = false
+    pub screen_active: bool = false
+    pub screen_paused: bool = false
+    pub session_gen: u64 = 1u64
+    pub synth_frame_idx: u64 = 0u64
+    priv pcm_in_buf: Vec<f32>
+    priv pcm_mix_buf: Vec<f32>
+}
+
+pub fn MediaBridge.new() -> MediaBridge needs { dante.video.CvSys, std.Unsafe } {
+    MediaBridge {
+        mailbox: dante.video.FrameMailbox.new(1u64)
+        camera: .None
+        screen: .None
+        audio_unit: .None
+        opus_enc: .None
+        opus_dec: .None
+        mixer: dante.audio.AudioMixer.new()
+        mic: dante.audio.MicProcessor.new()
+        chime_bank: dante.audio.ChimeBank.new()
+        chime_player: dante.audio.ChimePlayer.new()
+        bound_versions: [0u64; 16]
+        pcm_in_buf: Vec.filled<f32>(dante.audio.SAMPLES_PER_PACKET, 0.0)
+        pcm_mix_buf: Vec.filled<f32>(dante.audio.SAMPLES_PER_PACKET, 0.0)
+    }
+}
+
+/// Enumerate CoreAudio devices, AVFoundation cameras, and ScreenCaptureKit displays/windows.
+pub fn refresh_all_devices(mut ctrl: dante.control.Controller) needs {
+    dante.audio.CoreAudioSys,
+    dante.audio.CoreFoundationSys,
+    dante.video.CvSys,
+    dante.video.AvSys,
+    dante.video.ScSys,
+    objc.AutoreleasePool,
+    objc.BlockRuntime,
+    std.Unsafe,
+} {
+    let (inputs, outputs) = dante.audio.enumerate_audio_devices()
+    let cameras = dante.video.list_cameras()
+    let sources = dante.video.list_capture_sources()
+    ctrl.set_devices(move inputs, move outputs, move cameras, move sources)
+}
+
+/// Trigger a call chime into the mixer playback buffer.
+pub fn MediaBridge.play_chime(mut b: MediaBridge, kind: dante.model.ChimeKind) {
+    b.mixer.trigger_chime(kind)
+    b.chime_player.trigger(kind)
+}
+
+/// Update per-participant audio volume (0.0..2.0) and local mute flag.
+pub fn MediaBridge.set_participant_audio(mut b: MediaBridge, user_id: str, volume: f32, local_muted: bool) {
+    b.mixer.set_participant_audio(user_id, volume, local_muted)
+}
+
+/// Configure CoreAudio `VoiceProcessingIO` + `libopus` encoder/decoder for active call or studio loopback.
+/// Reopens the audio unit cleanly whenever selected input/output device IDs change.
+/// Stopping while a chime plays keeps the unit open until `pump_frame` has played it out.
+pub fn MediaBridge.configure_audio(
+    mut b: MediaBridge,
+    active: bool,
+    loopback: bool,
+    muted: bool,
+    deafened: bool,
+    aec_enabled: bool,
+    vad_threshold_db: f32,
+    input_device_id: u32,
+    output_device_id: u32,
+) needs {
+    dante.audio.RingSys,
+    dante.audio.AudioUnitSys,
+    dante.audio.OpusSys,
+    std.Unsafe,
+} {
+    let device_changed = input_device_id != b.active_input_dev || output_device_id != b.active_output_dev
+    b.audio_active = active
+    b.loopback_mode = loopback
+    b.muted = muted
+    b.deafened = deafened
+    b.active_input_dev = input_device_id
+    b.active_output_dev = output_device_id
+    b.mic.set_threshold_db(vad_threshold_db)
+    // Deafened means not hearing people. Dante's own sounds still confirm what you pressed.
+    b.mixer.deafened = deafened || !active
+
+    let was_playing_out = b.playing_out
+    b.playing_out = !active && !device_changed && b.audio_unit.is_some() && b.mixer.chime_player.is_playing()
+    b.play_out_until_ms = 0u64
+    if b.playing_out { return }
+    if !active { b.mixer.chime_player.stop() }
+
+    if !active || device_changed {
+        if b.audio_unit.is_some() {
+            let prev = std.mem.replace(mut b.audio_unit, .None)
+            if move prev is .Some(u) {
+                dante.audio.VoiceAudioUnit.close(move u)
+            }
+        }
+        if !active { return }
+    }
+
+    if b.opus_enc.is_none() {
+        b.opus_enc = (try dante.audio.OpusEncoder.new()).ok()
+    }
+    if b.opus_dec.is_none() {
+        b.opus_dec = (try dante.audio.OpusDecoder.new()).ok()
+    }
+    if b.audio_unit.is_none() {
+        let opened = (try dante.audio.VoiceAudioUnit.open(32768u64, input_device_id, output_device_id)).ok()
+        if move opened is .Some(u) {
+            let _ = u.set_aec_bypass(!aec_enabled)
+            let _ = u.start()
+            b.audio_unit = .Some(move u)
+        }
+    } else if b.audio_unit.is_some() {
+        let taken = std.mem.replace(mut b.audio_unit, .None)
+        if move taken is .Some(u) {
+            if was_playing_out { u.input_ring.clear() }
+            let _ = u.set_aec_bypass(!aec_enabled)
+            b.audio_unit = .Some(move u)
+        }
+    }
+}
+
+/// Start or stop AVFoundation camera capture publishing zero-copy `32BGRA` frames into slot 1.
+pub fn MediaBridge.configure_camera(
+    mut b: MediaBridge,
+    active: bool,
+    device_uid: str,
+    generation: u64,
+) needs {
+    dante.video.CvSys,
+    dante.video.AvSys,
+    objc.Runtime,
+    objc.ObjcArc,
+    objc.AutoreleasePool,
+    objc.ClassRuntime,
+    std.Unsafe,
+} {
+    b.camera_active = active
+    if generation > 0u64 && generation != b.session_gen {
+        b.session_gen = generation
+        b.mailbox.set_generation(generation)
+    }
+    let prev = std.mem.replace(mut b.camera, .None)
+    if move prev is .Some(cap) {
+        dante.video.CameraCapture.stop_and_close(move cap)
+    }
+    if !active {
+        b.mailbox.clear_slot(dante.video.SLOT_LOCAL_CAMERA)
+        b.bound_versions[1] = 0u64
+        return
+    }
+    let started = dante.video.CameraCapture.start(device_uid, b.mailbox, b.session_gen)
+    b.camera = .Some(move started)
+}
+
+/// Start, pause, or stop ScreenCaptureKit display/window sharing publishing into slot 2.
+pub fn MediaBridge.configure_screen_share(
+    mut b: MediaBridge,
+    active: bool,
+    source_id: u32,
+    quality: dante.model.StreamQuality,
+    paused: bool,
+    generation: u64,
+) needs {
+    dante.video.CvSys,
+    dante.video.AvSys,
+    dante.video.ScSys,
+    objc.Runtime,
+    objc.ObjcArc,
+    objc.AutoreleasePool,
+    objc.ClassRuntime,
+    objc.BlockRuntime,
+    std.Unsafe,
+} {
+    b.screen_active = active
+    b.screen_paused = paused
+    if generation > 0u64 && generation != b.session_gen {
+        b.session_gen = generation
+        b.mailbox.set_generation(generation)
+    }
+    let prev = std.mem.replace(mut b.screen, .None)
+    if move prev is .Some(cap) {
+        dante.video.ScreenCapture.stop_and_close(move cap)
+    }
+    if !active {
+        b.mailbox.clear_slot(dante.video.SLOT_LOCAL_SCREEN)
+        b.bound_versions[2] = 0u64
+        return
+    }
+    if paused {
+        return
+    }
+    let started = dante.video.ScreenCapture.start_for_quality(source_id, quality, b.mailbox, b.session_gen)
+    b.screen = .Some(move started)
+}
+
+/// Longest a finished call holds the audio unit open for its last sound, should the device stall.
+const PLAY_OUT_MAX_MS: u64 = 1_500u64
+
+/// Mix the next packet, staying at most two (40 ms) ahead of the speaker to keep latency down.
+priv fn MediaBridge.fill_output(mut b: MediaBridge, unit: dante.audio.VoiceAudioUnit) needs { dante.audio.RingSys, std.Unsafe } {
+    if unit.output_ring.available_read() < dante.audio.SAMPLES_PER_PACKET * 2u64
+        && unit.output_ring.available_write() >= dante.audio.SAMPLES_PER_PACKET
+    {
+        b.mixer.mix_into(b.chime_bank, mut b.pcm_mix_buf)
+        let _ = unit.output_ring.push(b.pcm_mix_buf)
+    }
+}
+
+/// Finish the sound that was playing when the call ended, then let go of the microphone and speaker.
+priv fn MediaBridge.play_out(mut b: MediaBridge, now_ms: u64) needs { dante.audio.RingSys, dante.audio.AudioUnitSys, std.Unsafe } {
+    if b.play_out_until_ms == 0u64 { b.play_out_until_ms = now_ms + PLAY_OUT_MAX_MS }
+    let taken = std.mem.replace(mut b.audio_unit, .None)
+    if move taken is .Some(unit) {
+        // Whatever the microphone picks up now must never reach the next call.
+        unit.input_ring.clear()
+        if b.mixer.chime_player.is_playing() { b.fill_output(unit) }
+        let heard = !b.mixer.chime_player.is_playing() && unit.output_ring.available_read() == 0u64
+        if heard || !unit.hardware_available || now_ms >= b.play_out_until_ms {
+            b.mixer.chime_player.stop()
+            dante.audio.VoiceAudioUnit.close(move unit)
+        } else {
+            b.audio_unit = .Some(move unit)
+        }
+    }
+    b.playing_out = b.audio_unit.is_some()
+}
+
+/// Pump one 60 Hz media step:
+/// 1. Drains CoreAudio capture ring -> VU/VAD -> Opus encode -> either live UDP `tx_opus_tx` or Local Studio loopback.
+/// 2. Drains incoming remote Opus packets from `rx_opus_rx` -> `OpusDecoder` -> `AudioMixer`.
+/// 3. Bounds speaker playback buffer to <= 40 ms (2 x 20ms packets) to prevent ring bloat.
+/// 4. Generates animated IOSurface preview frames when camera/screen hardware hasn't delivered yet.
+/// 5. Zero-copy binds updated IOSurface `CVPixelBuffer`s directly to Metal via `Window.bind_external`.
+pub fn MediaBridge.pump_frame(
+    mut b: MediaBridge,
+    mut ctrl: dante.control.Controller,
+    mut sh: ui.Window,
+    tx_opus_tx: Option<view std.sync.Sink<Vec<u8>>>,
+    rx_opus_rx: Option<view std.sync.Channel<RxOpusPacket>>,
+    now_ms: u64,
+) -> bool needs {
+    dante.audio.RingSys,
+    dante.audio.AudioUnitSys,
+    dante.audio.OpusSys,
+    dante.video.CvSys,
+    ui.WindowHost,
+    ui.MacUnsafeHost,
+    std.Unsafe,
+} {
+    // 1. Drain any incoming remote Opus packets from the live UDP voice worker
+    if rx_opus_rx is .Some(rx_ch) {
+        let drained: u32 = 0u32
+        while drained < 8u32 {
+            let pkt_res = rx_ch.try_recv()
+            if !pkt_res.is_ok() { break }
+            if pkt_res.ok() is .Some(rxp) {
+                if b.opus_dec.is_some() {
+                    let taken_d = std.mem.replace(mut b.opus_dec, .None)
+                    if move taken_d is .Some(dec) {
+                        if (try dec.decode(rxp.payload)).ok() is .Some(decoded) {
+                            b.mixer.upsert_participant("ssrc-${rxp.ssrc}", rxp.ssrc)
+                            b.mixer.push_participant_pcm(rxp.ssrc, decoded)
+                        }
+                        b.opus_dec = .Some(move dec)
+                    }
+                }
+            }
+            drained += 1u32
+        }
+    }
+
+    // 2. Pump CoreAudio capture -> Opus -> live UDP or Local Studio loopback, and mix playback
+    if b.playing_out {
+        b.play_out(now_ms)
+    } else if b.audio_unit.is_some() {
+        let taken_u = std.mem.replace(mut b.audio_unit, .None)
+        if move taken_u is .Some(unit) {
+            let avail = unit.input_ring.available_read()
+            if avail >= dante.audio.SAMPLES_PER_PACKET {
+                let _ = unit.input_ring.pop(mut b.pcm_in_buf)
+                let reading = b.mic.process(b.pcm_in_buf)
+                let _ = ctrl.on_voice_event(.LocalAudioLevel {
+                    level: reading.level
+                    speaking: reading.speaking
+                })
+
+                let should_tx = ctrl.state.call.is_transmitting(ctrl.state.prefs)
+                if should_tx && !b.deafened {
+                    let encoded_opt: Option<Vec<u8>> = if b.opus_enc.is_some() {
+                        let taken_e = std.mem.replace(mut b.opus_enc, .None)
+                        match move taken_e {
+                            .Some(enc) => {
+                                let res = (try enc.encode(b.pcm_in_buf)).ok()
+                                b.opus_enc = .Some(move enc)
+                                move res
+                            }
+                            .None => .None
+                        }
+                    } else {
+                        .None
+                    }
+                    if move encoded_opt is .Some(pkt) {
+                        if b.loopback_mode {
+                            if b.opus_dec.is_some() {
+                                let taken_d = std.mem.replace(mut b.opus_dec, .None)
+                                if move taken_d is .Some(dec) {
+                                    if (try dec.decode(pkt)).ok() is .Some(decoded) {
+                                        b.mixer.upsert_participant("loopback-peer", 1u32)
+                                        b.mixer.push_participant_pcm(1u32, decoded)
+                                    }
+                                    b.opus_dec = .Some(move dec)
+                                }
+                            }
+                        } else if tx_opus_tx is .Some(tx) {
+                            let _ = tx.try_send(move pkt)
+                        }
+                    }
+                }
+            } else if !unit.hardware_available && b.loopback_mode && b.audio_active {
+                // Only use synthetic meter when no real CoreAudio hardware is active
+                let wave = ((now_ms / 180u64) % 10u64).to_f32() * 0.03
+                let _ = ctrl.on_voice_event(.LocalAudioLevel {
+                    level: if b.muted { 0.0 } else { 0.08 + wave }
+                    speaking: !b.muted && wave > 0.14
+                })
+            }
+
+            b.fill_output(unit)
+            b.audio_unit = .Some(move unit)
+        }
+    }
+
+    // 3. Fallback animated IOSurface preview when camera/screen hardware hasn't delivered yet
+    b.synth_frame_idx += 1u64
+    let cam_has_hw = match b.camera {
+        .Some(cap) => cap.captured_frames() > 0u64
+        .None => false
+    }
+    if b.camera_active && !cam_has_hw && (b.synth_frame_idx % 2u64 == 0u64) {
+        let _ = dante.video.fill_and_publish_test_pattern(
+            b.mailbox,
+            dante.video.SLOT_LOCAL_CAMERA,
+            b.session_gen,
+            640u64,
+            360u64,
+            b.synth_frame_idx,
+            0u32,
+            now_ms,
+        )
+    }
+
+    let scr_has_hw = match b.screen {
+        .Some(cap) => cap.captured_frames() > 0u64
+        .None => false
+    }
+    if b.screen_active && !b.screen_paused && !scr_has_hw && (b.synth_frame_idx % 2u64 == 0u64) {
+        let _ = dante.video.fill_and_publish_test_pattern(
+            b.mailbox,
+            dante.video.SLOT_LOCAL_SCREEN,
+            b.session_gen,
+            640u64,
+            360u64,
+            b.synth_frame_idx,
+            2u32,
+            now_ms,
+        )
+    }
+
+    // 4. Zero-copy bind any updated IOSurface CVPixelBuffer slots directly into Metal
+    let any_updated = false
+    let slot_idx: u32 = 1u32
+    while slot_idx < dante.video.MAILBOX_MAX_SLOTS {
+        let last_ver = b.bound_versions[slot_idx.to_u64()]
+        if b.mailbox.snapshot(slot_idx, last_ver) is .Some(snap) {
+            if ui.ExternalSlot.new(slot_idx) is .Some(ext_slot) {
+                let premul = slot_idx == SLOT_GUILD_ICON
+                let bound = sh.bind_external(ext_slot, .PixelBuffer, snap.pixel_buffer, premul)
+                if bound {
+                    let su = slot_idx.to_u64()
+                    b.bound_versions[su] = snap.version
+                    if snap.width > 0u64 && snap.height > 0u64 {
+                        ctrl.state.video_slot_w[su] = snap.width.to_u32()
+                        ctrl.state.video_slot_h[su] = snap.height.to_u32()
+                    }
+                    any_updated = true
+                }
+            }
+            dante.video.release_snapshot(snap)
+        }
+        slot_idx += 1u32
+    }
+    any_updated
+}
+
+/// Encode `qr_url` into an ISO/IEC 18004 QR matrix, render crisp BGRA32 pixels into an
+/// IOSurface-backed `CVPixelBuffer`, and publish it into `FrameMailbox` slot 15 (`SLOT_QR_CODE`).
+pub fn MediaBridge.publish_qr_code(
+    mut b: MediaBridge,
+    qr_url: str,
+    now_ms: u64,
+) -> bool needs { dante.video.CvSys, std.Unsafe } {
+    let qr_res = try dante.auth.encode_qr(qr_url)
+    let qr = match move qr_res {
+        .Ok(m) => move m
+        .Err(_) => return false
+    }
+    let qr_w: u32 = 296u32
+    let qr_h: u32 = 296u32
+    let bgra = dante.auth.render_qr_bgra(qr, qr_w, qr_h, 2u32)
+    if bgra.len() < (qr_w.to_u64() * qr_h.to_u64() * 4u64) {
+        return false
+    }
+    let .Some(pb) = dante.video.create_bgra_iosurface_pixel_buffer(qr_w.to_u64(), qr_h.to_u64()) else {
+        return false
+    }
+    if dante.video.CvSys.cv_pb_lock_base(pb, 0u64) != 0i32 {
+        dante.video.pixel_buffer_release(pb)
+        return false
+    }
+    let base = dante.video.CvSys.cv_pb_get_base(pb)
+    let stride = dante.video.CvSys.cv_pb_get_bytes_per_row(pb)
+    let row_bytes = qr_w.to_u64() * 4u64
+    if base != 0u64 && stride >= row_bytes {
+        let y: u64 = 0u64
+        while y < qr_h.to_u64() {
+            let dst_row = base + y * stride
+            let src_row = y * row_bytes
+            let x: u64 = 0u64
+            while x < row_bytes {
+                dante.video.mem_write_u8(dst_row + x, bgra[src_row + x])
+                x += 1u64
+            }
+            y += 1u64
+        }
+    }
+    let _ = dante.video.CvSys.cv_pb_unlock_base(pb, 0u64)
+    b.bound_versions[SLOT_QR_CODE.to_u64()] = 0u64
+    b.mailbox.publish_owned(SLOT_QR_CODE, b.session_gen, pb, now_ms)
+}
+
+/// Clear the QR code texture slot when leaving or cancelling QR sign-in.
+pub fn MediaBridge.clear_qr_code(mut b: MediaBridge) needs { dante.video.CvSys, std.Unsafe } {
+    b.mailbox.clear_slot(SLOT_QR_CODE)
+    b.bound_versions[SLOT_QR_CODE.to_u64()] = 0u64
+}
+
+/// Decode encoded PNG/JPEG/WebP Discord server icon bytes via macOS `ImageIO` + `CoreGraphics`
+/// into a 64x64 IOSurface `CVPixelBuffer` and publish it into Metal slot 13 (`SLOT_GUILD_ICON`).
+pub fn MediaBridge.publish_guild_icon_bytes(
+    mut b: MediaBridge,
+    bytes: [u8],
+    now_ms: u64,
+) -> bool needs { dante.video.CvSys, dante.video.ImageDecodeSys, std.Unsafe } {
+    let .Some(pb) = dante.video.decode_image_to_bgra_pixel_buffer(bytes, 64u64, 64u64) else {
+        return false
+    }
+    b.bound_versions[SLOT_GUILD_ICON.to_u64()] = 0u64
+    b.mailbox.publish_owned(SLOT_GUILD_ICON, b.session_gen, pb, now_ms)
+}
+
+/// Clear the active server/team icon texture slot (falls back to tinted server monogram).
+pub fn MediaBridge.clear_guild_icon(mut b: MediaBridge) needs { dante.video.CvSys, std.Unsafe } {
+    b.mailbox.clear_slot(SLOT_GUILD_ICON)
+    b.bound_versions[SLOT_GUILD_ICON.to_u64()] = 0u64
+}
+
+/// Cleanly stop all native capture sessions, audio units, Opus codecs, and free the `FrameMailbox`.
+pub fn MediaBridge.shutdown(move b: MediaBridge) needs {
+    dante.audio.RingSys,
+    dante.audio.AudioUnitSys,
+    dante.audio.OpusSys,
+    dante.video.CvSys,
+    dante.video.AvSys,
+    dante.video.ScSys,
+    objc.ObjcArc,
+    objc.AutoreleasePool,
+    objc.BlockRuntime,
+    std.Unsafe,
+} {
+    if move b.camera is .Some(cap) {
+        dante.video.CameraCapture.stop_and_close(move cap)
+    }
+    if move b.screen is .Some(cap) {
+        dante.video.ScreenCapture.stop_and_close(move cap)
+    }
+    if move b.audio_unit is .Some(u) {
+        dante.audio.VoiceAudioUnit.close(move u)
+    }
+    if move b.opus_enc is .Some(enc) {
+        dante.audio.OpusEncoder.close(move enc)
+    }
+    if move b.opus_dec is .Some(dec) {
+        dante.audio.OpusDecoder.close(move dec)
+    }
+    b.mailbox.destroy()
+}

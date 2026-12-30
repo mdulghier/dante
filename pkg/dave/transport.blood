@@ -1,0 +1,514 @@
+namespace dante.dave
+
+/// Discord voice UDP transport encryption modes (mandatory `rtpsize` modes).
+@derive(Copy, Eq, Show)
+pub enum TransportMode {
+    Aes256GcmRtpSize
+    XChaCha20Poly1305RtpSize
+}
+
+/// Discord wire name for `TransportMode` negotiated in Voice Gateway OP 1 / OP 4.
+pub fn TransportMode.wire_name(m: TransportMode) -> str {
+    match m {
+        .Aes256GcmRtpSize => "aead_aes256_gcm_rtpsize"
+        .XChaCha20Poly1305RtpSize => "aead_xchacha20_poly1305_rtpsize"
+    }
+}
+
+/// Parses a Discord Voice Gateway encryption mode string into `TransportMode`.
+pub fn TransportMode.from_wire_name(name: str) -> Option<TransportMode> {
+    if name == "aead_aes256_gcm_rtpsize" {
+        .Some(.Aes256GcmRtpSize)
+    } else if name == "aead_xchacha20_poly1305_rtpsize" {
+        .Some(.XChaCha20Poly1305RtpSize)
+    } else {
+        .None
+    }
+}
+
+/// AEAD authentication tag length in bytes (128 bits).
+pub const TRANSPORT_TAG_LEN: u64 = 16
+
+/// Discord `rtpsize` wire nonce suffix length in bytes (32 bits).
+pub const TRANSPORT_WIRE_NONCE_LEN: u64 = 4
+
+/// Minimum RTCP unencrypted header length in bytes.
+pub const RTCP_HEADER_LEN: u64 = 8
+
+// ChaCha20 constant words ("expand 32-byte k" in little-endian).
+priv const HCHACHA_SIGMA0: u32 = 0x61707865u32
+priv const HCHACHA_SIGMA1: u32 = 0x3320646eu32
+priv const HCHACHA_SIGMA2: u32 = 0x79622d32u32
+priv const HCHACHA_SIGMA3: u32 = 0x6b206574u32
+
+/// Single ChaCha quarter round (RFC 8439 §2.1).
+@inline
+priv fn hchacha_quarter_round(mut x: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    x[a] = x[a].wrapping_add(x[b])
+    x[d] = (x[d] ^ x[a]).rotate_left(16u32)
+    x[c] = x[c].wrapping_add(x[d])
+    x[b] = (x[b] ^ x[c]).rotate_left(12u32)
+    x[a] = x[a].wrapping_add(x[b])
+    x[d] = (x[d] ^ x[a]).rotate_left(8u32)
+    x[c] = x[c].wrapping_add(x[d])
+    x[b] = (x[b] ^ x[c]).rotate_left(7u32)
+}
+
+/// Pure-Blood HChaCha20 subkey derivation (draft-irtf-cfrg-xchacha §2.2).
+/// Runs 20 ChaCha rounds (10 double-rounds) without feed-forward addition and
+/// outputs state words `0..4` followed by `12..16` in little-endian order.
+pub fn hchacha20(key: [u8; 32], nonce16: [u8; 16]) -> [u8; 32] {
+    let x: [u32; 16] = [0u32; 16]
+    defer std.mem.volatile_zero_slice(mut x)
+    x[0] = HCHACHA_SIGMA0
+    x[1] = HCHACHA_SIGMA1
+    x[2] = HCHACHA_SIGMA2
+    x[3] = HCHACHA_SIGMA3
+    for i in 0u64..8u64 {
+        x[4 + i] = std.bytes.load_u32_le(key, 4 * i)
+    }
+    for i in 0u64..4u64 {
+        x[12 + i] = std.bytes.load_u32_le(nonce16, 4 * i)
+    }
+    for _ in 0u64..10u64 {
+        // Column rounds
+        hchacha_quarter_round(mut x, 0, 4, 8, 12)
+        hchacha_quarter_round(mut x, 1, 5, 9, 13)
+        hchacha_quarter_round(mut x, 2, 6, 10, 14)
+        hchacha_quarter_round(mut x, 3, 7, 11, 15)
+        // Diagonal rounds
+        hchacha_quarter_round(mut x, 0, 5, 10, 15)
+        hchacha_quarter_round(mut x, 1, 6, 11, 12)
+        hchacha_quarter_round(mut x, 2, 7, 8, 13)
+        hchacha_quarter_round(mut x, 3, 4, 9, 14)
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..4u64 {
+        std.bytes.store_u32_le_slice(mut out, 4 * i, x[i])
+        std.bytes.store_u32_le_slice(mut out, 16 + 4 * i, x[12 + i])
+    }
+    out
+}
+
+/// Derives the `(subkey, 12-byte ChaCha20 nonce)` pair for XChaCha20-Poly1305.
+priv fn xchacha_derive(key: [u8; 32], nonce24: [u8; 24]) -> ([u8; 32], [u8; 12]) {
+    let n16: [u8; 16] = [0u8; 16]
+    let _ = std.slice.copy_bytes(mut n16, nonce24[0..16])
+    let subkey = hchacha20(key, n16)
+    let chacha_nonce: [u8; 12] = [0u8; 12]
+    let _ = std.slice.copy_bytes(mut chacha_nonce[4..12], nonce24[16..24])
+    (subkey, chacha_nonce)
+}
+
+/// Pure-Blood XChaCha20-Poly1305 AEAD seal (draft-irtf-cfrg-xchacha §2.3) into a caller buffer.
+/// Writes `plain.len` ciphertext bytes followed by the 16-byte Poly1305 tag into `out`.
+pub fn xchacha20_poly1305_seal_into(
+    key: [u8; 32],
+    nonce24: [u8; 24],
+    aad: [u8],
+    plain: [u8],
+    mut out: [u8],
+) fails { dante.ports.CryptoError } {
+    if out.len != plain.len + TRANSPORT_TAG_LEN {
+        fail crypto_error("xchacha20_poly1305_seal_into: invalid output buffer length")
+    }
+    let (subkey, chacha_nonce) = xchacha_derive(key, nonce24)
+    defer std.mem.volatile_zero(mut subkey)
+    try {
+        std.crypto.chacha20_poly1305_seal_into(subkey, chacha_nonce, aad, plain, mut out)?
+    } catch {
+        _ => fail crypto_error("xchacha20_poly1305_seal_into: input too long")
+    }
+}
+
+/// Pure-Blood XChaCha20-Poly1305 AEAD seal returning `ciphertext || 16B tag`.
+pub fn xchacha20_poly1305_seal(
+    key: [u8; 32],
+    nonce24: [u8; 24],
+    aad: [u8],
+    plain: [u8],
+) -> Vec<u8> fails { dante.ports.CryptoError } {
+    let out: Vec<u8> = Vec.filled<u8>(plain.len + TRANSPORT_TAG_LEN, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut out, 0, plain.len + TRANSPORT_TAG_LEN)
+    xchacha20_poly1305_seal_into(key, nonce24, aad, plain, mut dst)?
+    out
+}
+
+/// Pure-Blood XChaCha20-Poly1305 AEAD open (draft-irtf-cfrg-xchacha §2.3) into a caller buffer.
+/// `sealed` is `ciphertext || 16B tag`; verifies tag before exposing plaintext and wipes `out` on error.
+pub fn xchacha20_poly1305_open_into(
+    key: [u8; 32],
+    nonce24: [u8; 24],
+    aad: [u8],
+    sealed: [u8],
+    mut out: [u8],
+) fails { dante.ports.CryptoError } {
+    if sealed.len < TRANSPORT_TAG_LEN {
+        fail crypto_error("xchacha20_poly1305_open_into: ciphertext shorter than tag")
+    }
+    let pt_len = sealed.len - TRANSPORT_TAG_LEN
+    if out.len != pt_len {
+        fail crypto_error("xchacha20_poly1305_open_into: invalid output buffer length")
+    }
+    let (subkey, chacha_nonce) = xchacha_derive(key, nonce24)
+    defer std.mem.volatile_zero(mut subkey)
+    try {
+        std.crypto.chacha20_poly1305_open_into(subkey, chacha_nonce, aad, sealed, mut out)?
+    } catch {
+        std.crypto.AeadOpenError.BadTag => fail crypto_error("xchacha20_poly1305_open_into: authentication tag mismatch")
+        std.crypto.AeadOpenError.InputTooLong => fail crypto_error("xchacha20_poly1305_open_into: input too long")
+    }
+}
+
+/// Pure-Blood XChaCha20-Poly1305 AEAD open returning decrypted plaintext.
+pub fn xchacha20_poly1305_open(
+    key: [u8; 32],
+    nonce24: [u8; 24],
+    aad: [u8],
+    sealed: [u8],
+) -> Vec<u8> fails { dante.ports.CryptoError } {
+    if sealed.len < TRANSPORT_TAG_LEN {
+        fail crypto_error("xchacha20_poly1305_open: ciphertext shorter than tag")
+    }
+    let pt_len = sealed.len - TRANSPORT_TAG_LEN
+    let out: Vec<u8> = Vec.filled<u8>(pt_len, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut out, 0, pt_len)
+    xchacha20_poly1305_open_into(key, nonce24, aad, sealed, mut dst)?
+    out
+}
+
+/// Optional native libsodium AEAD FFI capability service (links `-lsodium` declared in `package.blood`).
+pub shareable extern service SodiumAead {
+    priv fn sodium_init() -> i32 = "sodium_init"
+    priv fn xchacha20poly1305_encrypt_detached(
+        @ptr mut c: [u8],
+        @ptr mut mac: [u8],
+        mut maclen_p: u64,
+        m: [u8],
+        ad: [u8],
+        nsec: Option<std.ffi.Ptr<u8>>,
+        @ptr npub: [u8],
+        @ptr k: [u8],
+    ) -> i32 = "crypto_aead_xchacha20poly1305_ietf_encrypt_detached"
+    priv fn xchacha20poly1305_decrypt_detached(
+        @ptr mut m: [u8],
+        nsec: Option<std.ffi.MutPtr<u8>>,
+        c: [u8],
+        @ptr mac: [u8],
+        ad: [u8],
+        @ptr npub: [u8],
+        @ptr k: [u8],
+    ) -> i32 = "crypto_aead_xchacha20poly1305_ietf_decrypt_detached"
+    priv fn aes256gcm_is_available() -> i32 = "crypto_aead_aes256gcm_is_available"
+    priv fn aes256gcm_encrypt_detached(
+        @ptr mut c: [u8],
+        @ptr mut mac: [u8],
+        mut maclen_p: u64,
+        m: [u8],
+        ad: [u8],
+        nsec: Option<std.ffi.Ptr<u8>>,
+        @ptr npub: [u8],
+        @ptr k: [u8],
+    ) -> i32 = "crypto_aead_aes256gcm_encrypt_detached"
+    priv fn aes256gcm_decrypt_detached(
+        @ptr mut m: [u8],
+        nsec: Option<std.ffi.MutPtr<u8>>,
+        c: [u8],
+        @ptr mac: [u8],
+        ad: [u8],
+        @ptr npub: [u8],
+        @ptr k: [u8],
+    ) -> i32 = "crypto_aead_aes256gcm_decrypt_detached"
+}
+
+/// Initializes libsodium (idempotent; returns true when usable).
+pub fn sodium_ensure_init() -> bool needs { SodiumAead } {
+    SodiumAead.sodium_init() >= 0i32
+}
+
+/// Native libsodium XChaCha20-Poly1305 detached seal returning `ciphertext || 16B tag`.
+pub fn sodium_xchacha20_poly1305_seal(
+    key: [u8; 32],
+    nonce24: [u8; 24],
+    aad: [u8],
+    plain: [u8],
+) -> Vec<u8> needs { SodiumAead } fails { dante.ports.CryptoError } {
+    let out: Vec<u8> = Vec.filled<u8>(plain.len + TRANSPORT_TAG_LEN, 0u8)
+    let mac: [u8; 16] = [0u8; 16]
+    defer std.mem.volatile_zero(mut mac)
+    let mac_len: u64 = 0u64
+    let ct: [u8] = Vec.slice_mut<u8>(mut out, 0, plain.len)
+    let rc = SodiumAead.xchacha20poly1305_encrypt_detached(
+        mut ct,
+        mut mac,
+        mut mac_len,
+        plain,
+        aad,
+        .None,
+        nonce24,
+        key,
+    )
+    if rc != 0i32 || mac_len != TRANSPORT_TAG_LEN {
+        fail crypto_error("libsodium xchacha20poly1305 encrypt failed")
+    }
+    let tag_dst: [u8] = Vec.slice_mut<u8>(mut out, plain.len, plain.len + TRANSPORT_TAG_LEN)
+    let _ = std.slice.copy_bytes(mut tag_dst, mac)
+    out
+}
+
+/// Native libsodium XChaCha20-Poly1305 detached open (`sealed` = `ciphertext || 16B tag`).
+pub fn sodium_xchacha20_poly1305_open(
+    key: [u8; 32],
+    nonce24: [u8; 24],
+    aad: [u8],
+    sealed: [u8],
+) -> Vec<u8> needs { SodiumAead } fails { dante.ports.CryptoError } {
+    if sealed.len < TRANSPORT_TAG_LEN {
+        fail crypto_error("libsodium xchacha20poly1305: ciphertext shorter than tag")
+    }
+    let pt_len = sealed.len - TRANSPORT_TAG_LEN
+    let out: Vec<u8> = Vec.filled<u8>(pt_len, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut out, 0, pt_len)
+    let rc = SodiumAead.xchacha20poly1305_decrypt_detached(
+        mut dst,
+        .None,
+        sealed[0..pt_len],
+        sealed[pt_len..sealed.len],
+        aad,
+        nonce24,
+        key,
+    )
+    if rc != 0i32 {
+        std.mem.volatile_zero(mut dst)
+        fail crypto_error("libsodium xchacha20poly1305 authentication tag mismatch")
+    }
+    out
+}
+
+/// Native libsodium AES-256-GCM detached seal (when hardware AES-GCM is available in libsodium).
+pub fn sodium_aes256_gcm_seal(
+    key: [u8; 32],
+    nonce12: [u8; 12],
+    aad: [u8],
+    plain: [u8],
+) -> Vec<u8> needs { SodiumAead } fails { dante.ports.CryptoError } {
+    if SodiumAead.aes256gcm_is_available() == 0i32 {
+        fail crypto_error("libsodium aes256gcm not available on this CPU")
+    }
+    let out: Vec<u8> = Vec.filled<u8>(plain.len + TRANSPORT_TAG_LEN, 0u8)
+    let mac: [u8; 16] = [0u8; 16]
+    defer std.mem.volatile_zero(mut mac)
+    let mac_len: u64 = 0u64
+    let ct: [u8] = Vec.slice_mut<u8>(mut out, 0, plain.len)
+    let rc = SodiumAead.aes256gcm_encrypt_detached(
+        mut ct,
+        mut mac,
+        mut mac_len,
+        plain,
+        aad,
+        .None,
+        nonce12,
+        key,
+    )
+    if rc != 0i32 || mac_len != TRANSPORT_TAG_LEN {
+        fail crypto_error("libsodium aes256gcm encrypt failed")
+    }
+    let tag_dst: [u8] = Vec.slice_mut<u8>(mut out, plain.len, plain.len + TRANSPORT_TAG_LEN)
+    let _ = std.slice.copy_bytes(mut tag_dst, mac)
+    out
+}
+
+/// Native libsodium AES-256-GCM detached open (`sealed` = `ciphertext || 16B tag`).
+pub fn sodium_aes256_gcm_open(
+    key: [u8; 32],
+    nonce12: [u8; 12],
+    aad: [u8],
+    sealed: [u8],
+) -> Vec<u8> needs { SodiumAead } fails { dante.ports.CryptoError } {
+    if SodiumAead.aes256gcm_is_available() == 0i32 {
+        fail crypto_error("libsodium aes256gcm not available on this CPU")
+    }
+    if sealed.len < TRANSPORT_TAG_LEN {
+        fail crypto_error("libsodium aes256gcm: ciphertext shorter than tag")
+    }
+    let pt_len = sealed.len - TRANSPORT_TAG_LEN
+    let out: Vec<u8> = Vec.filled<u8>(pt_len, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut out, 0, pt_len)
+    let rc = SodiumAead.aes256gcm_decrypt_detached(
+        mut dst,
+        .None,
+        sealed[0..pt_len],
+        sealed[pt_len..sealed.len],
+        aad,
+        nonce12,
+        key,
+    )
+    if rc != 0i32 {
+        std.mem.volatile_zero(mut dst)
+        fail crypto_error("libsodium aes256gcm authentication tag mismatch")
+    }
+    out
+}
+
+/// Discord UDP RTP/RTCP transport AEAD cipher (`aead_aes256_gcm_rtpsize` & `aead_xchacha20_poly1305_rtpsize`).
+/// Uses 100% pure-Blood `std.crypto.AesGcmKey` and `hchacha20` + `std.crypto.chacha20_poly1305_*`
+/// so every mode works identically in VM tests and native builds without requiring FFI.
+pub struct TransportCipher {
+    pub mode: TransportMode
+    priv raw_key: [u8; 32]
+    priv aes_key: std.crypto.AesGcmKey
+    priv tx_nonce: u32
+    priv exhausted: bool
+}
+
+/// Creates a new `TransportCipher` with the given Discord secret key and monotonic nonce starting at `1`.
+pub fn TransportCipher.new(mode: TransportMode, key: [u8; 32]) -> TransportCipher fails { dante.ports.CryptoError } {
+    TransportCipher.with_nonce(mode, key, 1u32)?
+}
+
+/// Creates a new `TransportCipher` with an explicit starting 32-bit wire nonce.
+pub fn TransportCipher.with_nonce(
+    mode: TransportMode,
+    key: [u8; 32],
+    start_nonce: u32,
+) -> TransportCipher fails { dante.ports.CryptoError } {
+    let aes_key = try {
+        std.crypto.AesGcmKey.new(key)?
+    } catch {
+        _ => fail crypto_error("TransportCipher: failed to initialize AES-256-GCM key schedule")
+    }
+    TransportCipher {
+        mode,
+        raw_key: key,
+        aes_key,
+        tx_nonce: start_nonce,
+        exhausted: false,
+    }
+}
+
+/// Returns the next 32-bit wire nonce that `seal_rtp` / `seal_rtcp` will emit.
+pub fn TransportCipher.next_tx_nonce(c: TransportCipher) -> u32 {
+    c.tx_nonce
+}
+
+/// Wipes key material in place.
+pub fn TransportCipher.wipe(mut c: TransportCipher) {
+    std.mem.volatile_zero(mut c.raw_key)
+    c.aes_key.wipe()
+    c.exhausted = true
+}
+
+/// Allocates the next monotonic 32-bit wire nonce, refusing wraparound nonce reuse.
+priv fn TransportCipher.take_tx_nonce(mut c: TransportCipher) -> [u8; 4] fails { dante.ports.CryptoError } {
+    if c.exhausted {
+        fail crypto_error("TransportCipher: 32-bit wire nonce space exhausted")
+    }
+    let n = c.tx_nonce
+    if n == 0xFFFF_FFFFu32 {
+        c.exhausted = true
+    } else {
+        c.tx_nonce = n + 1u32
+    }
+    let wire: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_be_slice(mut wire, 0, n)
+    wire
+}
+
+/// Seals an RTP packet in Discord `rtpsize` wire format:
+/// `[aad_header][ciphertext][16B tag][4B wire_nonce]`.
+/// `aad_header` is the unencrypted RTP header (12B fixed + 4*CC CSRC + optional 4B extension header).
+/// `plaintext_ext_and_payload` is the encrypted extension data (if any) + RTP payload.
+pub fn TransportCipher.seal_rtp(
+    mut c: TransportCipher,
+    aad_header: [u8],
+    plaintext_ext_and_payload: [u8],
+) -> Vec<u8> fails { dante.ports.CryptoError } {
+    let wire_nonce = c.take_tx_nonce()?
+    let total_len = aad_header.len + plaintext_ext_and_payload.len + TRANSPORT_TAG_LEN + TRANSPORT_WIRE_NONCE_LEN
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    out.push_bytes(aad_header)
+    match c.mode {
+        .Aes256GcmRtpSize => {
+            let nonce12: [u8; 12] = [0u8; 12]
+            let _ = std.slice.copy_bytes(mut nonce12[0..4], wire_nonce)
+            try {
+                c.aes_key.seal(nonce12, aad_header, plaintext_ext_and_payload, mut out)?
+            } catch {
+                _ => fail crypto_error("TransportCipher.seal_rtp: AES-256-GCM seal failed")
+            }
+        }
+        .XChaCha20Poly1305RtpSize => {
+            let nonce24: [u8; 24] = [0u8; 24]
+            let _ = std.slice.copy_bytes(mut nonce24[0..4], wire_nonce)
+            let sealed = xchacha20_poly1305_seal(c.raw_key, nonce24, aad_header, plaintext_ext_and_payload)?
+            out.push_bytes(sealed.view_of())
+        }
+    }
+    out.push_bytes(wire_nonce)
+    out.into_vec()
+}
+
+/// Opens a Discord `rtpsize` RTP packet `[aad_header][ciphertext][16B tag][4B wire_nonce]`.
+/// Validates length `packet.len >= aad_len + 20`, verifies the 16-byte AEAD tag, and returns
+/// the decrypted `plaintext_ext_and_payload`. Fails `CryptoError` on any tampering.
+pub fn TransportCipher.open_rtp(
+    c: TransportCipher,
+    packet: [u8],
+    aad_len: u64,
+) -> Vec<u8> fails { dante.ports.CryptoError } {
+    if packet.len < aad_len + TRANSPORT_TAG_LEN + TRANSPORT_WIRE_NONCE_LEN {
+        fail crypto_error("TransportCipher.open_rtp: packet shorter than aad + tag + nonce")
+    }
+    let aad = packet[0..aad_len]
+    let sealed_end = packet.len - TRANSPORT_WIRE_NONCE_LEN
+    let sealed = packet[aad_len..sealed_end]
+    let wire_nonce = packet[sealed_end..packet.len]
+    match c.mode {
+        .Aes256GcmRtpSize => {
+            let nonce12: [u8; 12] = [0u8; 12]
+            let _ = std.slice.copy_bytes(mut nonce12[0..4], wire_nonce)
+            let pt_len = sealed.len - TRANSPORT_TAG_LEN
+            let out = std.bytes.Bytes.with_capacity(pt_len)
+            try {
+                c.aes_key.open(nonce12, aad, sealed, mut out)?
+            } catch {
+                std.crypto.AeadError.BadTag => fail crypto_error("TransportCipher.open_rtp: AES-256-GCM tag verification failed")
+                _ => fail crypto_error("TransportCipher.open_rtp: AES-256-GCM open failed")
+            }
+            out.into_vec()
+        }
+        .XChaCha20Poly1305RtpSize => {
+            let nonce24: [u8; 24] = [0u8; 24]
+            let _ = std.slice.copy_bytes(mut nonce24[0..4], wire_nonce)
+            xchacha20_poly1305_open(c.raw_key, nonce24, aad, sealed)?
+        }
+    }
+}
+
+/// Seals an RTCP packet in Discord `rtpsize` format:
+/// `[8B RTCP header AAD][encrypted body][16B tag][4B wire_nonce]`.
+pub fn TransportCipher.seal_rtcp(
+    mut c: TransportCipher,
+    rtcp_plain: [u8],
+) -> Vec<u8> fails { dante.ports.CryptoError } {
+    if rtcp_plain.len < RTCP_HEADER_LEN {
+        fail crypto_error("TransportCipher.seal_rtcp: RTCP packet shorter than 8-byte header")
+    }
+    c.seal_rtp(rtcp_plain[0..RTCP_HEADER_LEN], rtcp_plain[RTCP_HEADER_LEN..rtcp_plain.len])?
+}
+
+/// Opens a Discord `rtpsize` RTCP packet and returns the full reconstructed plaintext RTCP packet
+/// `[8B RTCP header || decrypted body]`.
+pub fn TransportCipher.open_rtcp(
+    c: TransportCipher,
+    packet: [u8],
+) -> Vec<u8> fails { dante.ports.CryptoError } {
+    if packet.len < RTCP_HEADER_LEN + TRANSPORT_TAG_LEN + TRANSPORT_WIRE_NONCE_LEN {
+        fail crypto_error("TransportCipher.open_rtcp: RTCP packet too short")
+    }
+    let body = c.open_rtp(packet, RTCP_HEADER_LEN)?
+    let out = std.bytes.Bytes.with_capacity(RTCP_HEADER_LEN + body.len())
+    out.push_bytes(packet[0..RTCP_HEADER_LEN])
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}

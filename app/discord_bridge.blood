@@ -1,0 +1,836 @@
+namespace dante.app
+
+/// Wakeup pipe byte emitted when background Discord workers post an event.
+pub const WAKE_DISCORD_EVENT: u8 = 0x04u8
+
+/// Command sent from the UI thread to the background Discord supervisor worker.
+pub enum DiscordWorkerCmd {
+    /// Run REST v10 authentication + channel discovery off the UI thread, then start Gateway v10.
+    AuthenticateAndConnect { token: str, kind: dante.model.TokenKind }
+    /// Start a Discord Remote Auth v2 QR code login session off the UI thread.
+    StartRemoteAuth
+    /// Cancel any active Discord Remote Auth v2 QR login session.
+    CancelRemoteAuth
+    /// Download a Discord server/team icon PNG off the UI thread for the menu-bar pill.
+    FetchGuildIcon { guild_id: str, icon_hash: str }
+    StopGateway
+    SendVoiceState {
+        guild_id: Option<str>
+        channel_id: Option<str>
+        self_mute: bool
+        self_deaf: bool
+        self_video: bool
+    }
+    SendStreamCreate { guild_id: Option<str>, channel_id: str }
+    SendStreamDelete { stream_key: str }
+    SendStreamPause { stream_key: str, paused: bool }
+    StartVoice {
+        generation: u64
+        server_id: str
+        channel_id: str
+        user_id: str
+        session_id: str
+        endpoint: str
+        token: str
+        video_enabled: bool
+    }
+    StopVoice { generation: u64 }
+    Shutdown
+}
+
+/// Event sent from background Discord workers back to the UI thread.
+pub enum DiscordWorkerEvent {
+    Gateway(dante.model.GatewayEvent)
+    Voice(dante.model.VoiceSessionEvent)
+    GuildIconLoaded { guild_id: str, bytes: Vec<u8> }
+}
+
+priv struct GuildIconReq {
+    guild_id: str
+    icon_hash: str
+}
+
+priv struct GatewayStartReq {
+    token: str
+    kind: dante.model.TokenKind
+}
+
+priv fn notify_ui_pipe(wake_write_fd: i32) needs { dante.mac.WakePipeSys } {
+    if wake_write_fd >= 0i32 {
+        let buf: [u8; 1] = [WAKE_DISCORD_EVENT]
+        let _ = dante.mac.WakePipeSys.write(wake_write_fd, buf)
+    }
+}
+
+/// Hand a gateway event to the app, waiting while it catches up: losing one would leave the list of
+/// who is where wrong for good. Gives up once `source` closes, which is how quitting looks from here.
+fn relay_event(
+    source: std.sync.Channel<dante.model.GatewayEvent>, ev_tx: std.sync.Sink<DiscordWorkerEvent>,
+    ev: dante.model.GatewayEvent, wake_write_fd: i32,
+) -> bool needs { std.sys.Clock, dante.mac.WakePipeSys } {
+    loop {
+        let sent = ev_tx.try_send(.Gateway(ev.clone()))
+        notify_ui_pipe(wake_write_fd)
+        if sent.is_ok() { return true }
+        if (sent is .Err(.Closed { .. })) || source.is_closed() { return false }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+}
+
+/// Load any previously saved Discord token from macOS Keychain via `dante.auth.KeychainTokenStore`.
+pub fn load_saved_credential() -> Option<dante.ports.StoredCredential> needs { ui.desktop.CredentialHost } {
+    provide { dante.auth.KeychainTokenStore } {
+        (try dante.ports.TokenStore.load()).ok() ?? .None
+    }
+}
+
+/// Persist a Discord token securely to macOS Keychain.
+pub fn save_credential(token: str, kind: dante.model.TokenKind) needs { ui.desktop.CredentialHost } {
+    provide { dante.auth.KeychainTokenStore } {
+        let _ = try dante.ports.TokenStore.save(dante.ports.StoredCredential {
+            token: std.Redacted.new<str>(token.clone())
+            kind
+        })
+    }
+}
+
+/// Remove any stored Discord token from macOS Keychain.
+pub fn clear_saved_credential() needs { ui.desktop.CredentialHost } {
+    provide { dante.auth.KeychainTokenStore } {
+        let _ = try dante.ports.TokenStore.clear()
+    }
+}
+
+/// Authenticate via Discord REST v10 (`@me`, guilds, voice/stage channels, and DM calls)
+/// on a background worker thread (never blocking the UI thread!), emitting events via `ev_tx`.
+priv fn fetch_rest_bootstrap_async(
+    token: str,
+    kind: dante.model.TokenKind,
+    ev_tx: std.sync.Sink<DiscordWorkerEvent>,
+    wake_write_fd: i32,
+) -> bool needs { http.Client, dante.mac.WakePipeSys } {
+    provide { dante.auth.DiscordRestLive } {
+        let user_res = try dante.ports.DiscordRest.fetch_me(token, kind)
+        let user = match move user_res {
+            .Ok(u) => move u
+            .Err(err) => {
+                let _ = ev_tx.try_send(.Gateway(.AuthFailed(err.message)))
+                notify_ui_pipe(wake_write_fd)
+                return false
+            }
+        }
+        let _ = ev_tx.try_send(.Gateway(.Connected {
+            session_id: "rest-ready"
+            user: move user
+        }))
+        notify_ui_pipe(wake_write_fd)
+
+        let guilds: Vec<dante.model.GuildInfo> = (try dante.ports.DiscordRest.fetch_guilds(token, kind)).ok() ?? []
+        let guilds_copy = guilds.clone()
+        let _ = ev_tx.try_send(.Gateway(.GuildsLoaded(move guilds_copy)))
+        notify_ui_pipe(wake_write_fd)
+
+        let all_channels: Vec<dante.model.VoiceChannelInfo> = []
+        let max_guilds: u64 = if guilds.len() < 25u64 { guilds.len() } else { 25u64 }
+        for i in 0u64..max_guilds {
+            let gid = guilds[i].id.clone()
+            let gname = guilds[i].name.clone()
+            let gchans: Vec<dante.model.VoiceChannelInfo> = (try dante.ports.DiscordRest.fetch_guild_voice_channels(token, kind, gid, gname)).ok() ?? []
+            for ch in move gchans {
+                all_channels.push(move ch)
+            }
+        }
+
+        let _ = ev_tx.try_send(.Gateway(.ChannelsLoaded(move all_channels)))
+        notify_ui_pipe(wake_write_fd)
+        true
+    }
+}
+
+/// Drive a live Voice Gateway v8 + UDP IP Discovery + AEAD RTP/RTCP + DAVE + bidirectional
+/// Opus audio loop until `active_gen` no longer equals `cfg.generation` or the socket closes.
+priv fn run_live_voice_worker(
+    cfg: dante.voice.VoiceConfig,
+    active_gen: std.sync.Shared<std.sync.Atomic<u64>>,
+    ev_tx: std.sync.Sink<DiscordWorkerEvent>,
+    tx_opus_rx: std.sync.Channel<Vec<u8>>,
+    rx_opus_tx: std.sync.Sink<RxOpusPacket>,
+    wake_write_fd: i32,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+    dante.mac.WakePipeSys,
+} {
+    let gen = cfg.generation
+    if active_gen.with({ a => a.load(.Acquire) }) != gen {
+        return
+    }
+
+    let channel_u64 = (try std.num.parse_u64(cfg.channel_id)).ok() ?? 0u64
+    let user_u64 = (try std.num.parse_u64(cfg.user_id)).ok() ?? 0u64
+    let ws_url = if cfg.endpoint.starts_with("wss://") {
+        "${cfg.endpoint}/?v=8"
+    } else {
+        "wss://${cfg.endpoint}/?v=8"
+    }
+
+    let ws_res = try http.WsConn.connect(ws_url, [], .None, http.WsDialConfig {})
+    let ws = match move ws_res {
+        .Ok(conn) => move conn
+        .Err(_) => {
+            let _ = ev_tx.try_send(.Voice(.Failed { generation: gen, message: "Voice WebSocket dial failed" }))
+            notify_ui_pipe(wake_write_fd)
+            return
+        }
+    }
+
+    let machine = dante.voice.VoiceMachine.new(cfg.clone())
+    let dave = dante.dave.DaveSession.new(channel_u64, user_u64)
+    let udp_fd_opt: Option<std.os.Fd> = .None
+    let udp_remote_opt: Option<std.sys.SocketAddr> = .None
+    let transport_opt: Option<dante.dave.TransportCipher> = .None
+    let speaking_announced = false
+    let rtp_seq: u16 = 1u16
+    let rtp_ts: u32 = 0u32
+    let udp_rx_buf = std.bytes.Bytes.with_capacity(2048u64)
+    let rtp_hdr_buf = std.bytes.Bytes.with_capacity(32u64)
+    let telemetry = dante.rtp.TelemetryTracker.new(std.sys.Clock.now() / 1_000_000u64)
+
+    let open_acts = machine.on_ws_open(false)
+    let out_evs: Vec<dante.model.VoiceSessionEvent> = []
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    drive_voice_session_actions(
+        mut ws,
+        mut machine,
+        mut dave,
+        move open_acts,
+        mut out_evs,
+        mut udp_fd_opt,
+        mut udp_remote_opt,
+        mut transport_opt,
+        now_ms,
+    )
+    for ev in move out_evs {
+        let _ = ev_tx.try_send(.Voice(move ev))
+        notify_ui_pipe(wake_write_fd)
+    }
+
+    let last_hb_ms = now_ms
+    let last_tel_ms = now_ms
+    loop {
+        if active_gen.with({ a => a.load(.Acquire) }) != gen || std.tasks.scope_cancelled() {
+            break
+        }
+
+        // Short 10ms WebSocket poll so bidirectional 20ms RTP audio flows with low latency
+        let poll_deadline = http.read_deadline(std.sys.Clock.now(), 10u64)
+        let ev_res = try ws.next_event(poll_deadline)
+        let cur_ms = std.sys.Clock.now() / 1_000_000u64
+
+        // Announce OP 5 Speaking once TransportCipher is ready
+        if !speaking_announced && transport_opt.is_some() && machine.local_ssrc != 0u32 {
+            let sp_txt = dante.voice.encode_speaking(1u32, 0u32, machine.local_ssrc)
+            let _ = try ws.send_text(sp_txt, http.read_deadline(std.sys.Clock.now(), 2_000u64))
+            speaking_announced = true
+        }
+
+        // Pump bidirectional encrypted UDP RTP audio when transport is active
+        if udp_fd_opt.is_some() && udp_remote_opt.is_some() && transport_opt.is_some() {
+            let taken_fd = std.mem.replace(mut udp_fd_opt, .None)
+            let taken_cipher = std.mem.replace(mut transport_opt, .None)
+            if move taken_fd is .Some(fd) {
+                if move taken_cipher is .Some(cipher) {
+                    if udp_remote_opt is .Some(remote_addr) {
+                        // Outbound: drain encoded Opus packets -> DAVE -> RTP -> AEAD -> UDP
+                        let sent_count: u32 = 0u32
+                        while sent_count < 4u32 {
+                            let tx_res = tx_opus_rx.try_recv()
+                            if !tx_res.is_ok() { break }
+                            if tx_res.ok() is .Some(opus_pkt) {
+                                let media_bytes = (try dave.encrypt_frame(.OpusAudio, opus_pkt)).ok() ?? opus_pkt
+                                rtp_hdr_buf.clear()
+                                let hdr = dante.rtp.RtpHeader {
+                                    version: 2u8
+                                    padding: false
+                                    extension: false
+                                    csrc_count: 0u8
+                                    marker: false
+                                    payload_type: 120u8
+                                    seq: rtp_seq
+                                    timestamp: rtp_ts
+                                    ssrc: machine.local_ssrc
+                                    csrcs: []
+                                    ext_profile: 0u16
+                                    ext_words: 0u16
+                                }
+                                dante.rtp.write_rtp_header(hdr, mut rtp_hdr_buf)
+                                if (try cipher.seal_rtp(rtp_hdr_buf.view_of(), media_bytes)).ok() is .Some(sealed) {
+                                    let _ = try std.sys.Net.send_to(fd, remote_addr, sealed)
+                                    telemetry.record_audio_tx(sealed.len())
+                                    rtp_seq = rtp_seq.wrapping_add(1u16)
+                                    rtp_ts = rtp_ts.wrapping_add(960u32)
+                                }
+                            }
+                            sent_count += 1u32
+                        }
+
+                        // Inbound: non-blocking UDP recv -> RTCP demux -> AEAD open -> DAVE decrypt -> rx_opus_tx
+                        let recv_count: u32 = 0u32
+                        while recv_count < 16u32 {
+                            udp_rx_buf.clear()
+                            let dg = try std.sys.Net.recv_from(fd, mut udp_rx_buf, 2048u64)
+                            if dg is .Err(_) { break }
+                            let raw = udp_rx_buf.view_of()
+                            if raw.len() >= 12u64 && !dante.rtp.is_rtcp_packet(raw) {
+                                if (try dante.rtp.parse_rtp_header(raw)).ok() is .Some(rh) {
+                                    let aad_len = rh.aad_len()
+                                    if (try cipher.open_rtp(raw, aad_len)).ok() is .Some(plain) {
+                                        let ext_bytes = if rh.extension { rh.ext_words.to_u64() * 4u64 } else { 0u64 }
+                                        if plain.len() > ext_bytes && rh.payload_type == 120u8 {
+                                            let opus_slice = plain.view_of()[ext_bytes..]
+                                            let sender_uid: u64 = match machine.lookup_audio_user(rh.ssrc) {
+                                                .Some(u_str) => (try std.num.parse_u64(u_str)).ok() ?? 0u64
+                                                .None => 0u64
+                                            }
+                                            let dec_payload = (try dave.decrypt_frame(sender_uid, .OpusAudio, opus_slice)).ok() ?? opus_slice.to_vec()
+                                            telemetry.record_audio_rx(raw.len())
+                                            let _ = rx_opus_tx.try_send(RxOpusPacket {
+                                                ssrc: rh.ssrc
+                                                payload: move dec_payload
+                                            })
+                                        }
+                                    }
+                                }
+                            }
+                            recv_count += 1u32
+                        }
+                    }
+                    transport_opt = .Some(move cipher)
+                }
+                let empty_prev = std.mem.replace(mut udp_fd_opt, .Some(move fd))
+                if move empty_prev is .Some(old_fd) {
+                    std.sys.Net.close_quiet(move old_fd)
+                }
+            }
+        }
+
+        // Publish telemetry snapshot at ~4 Hz
+        if cur_ms >= last_tel_ms + 250u64 {
+            last_tel_ms = cur_ms
+            telemetry.set_ping_ms(machine.ping_ms)
+            telemetry.set_transport_info(
+                machine.negotiated_mode,
+                dante.voice.extract_voice_region(machine.config.endpoint),
+                if transport_opt.is_some() { "Connected" } else { "Handshaking" },
+            )
+            telemetry.set_dave_state(dave.status(), dave.current_epoch)
+            let snap = telemetry.sample(cur_ms)
+            let _ = ev_tx.try_send(.Voice(.TelemetrySample { generation: gen, telemetry: move snap }))
+            notify_ui_pipe(wake_write_fd)
+        }
+
+        if machine.heartbeat_interval_ms > 0u64 && cur_ms >= last_hb_ms + machine.heartbeat_interval_ms {
+            let hb_acts = machine.on_heartbeat_tick(cur_ms)
+            let hb_evs: Vec<dante.model.VoiceSessionEvent> = []
+            drive_voice_session_actions(
+                mut ws,
+                mut machine,
+                mut dave,
+                move hb_acts,
+                mut hb_evs,
+                mut udp_fd_opt,
+                mut udp_remote_opt,
+                mut transport_opt,
+                cur_ms,
+            )
+            last_hb_ms = cur_ms
+            for ev in move hb_evs {
+                let _ = ev_tx.try_send(.Voice(move ev))
+                notify_ui_pipe(wake_write_fd)
+            }
+        }
+
+        match move ev_res {
+            .Ok(.Some(.Message(.Text(txt)))) => {
+                let acts = machine.on_text_frame(txt, cur_ms)
+                let frame_evs: Vec<dante.model.VoiceSessionEvent> = []
+                drive_voice_session_actions(
+                    mut ws,
+                    mut machine,
+                    mut dave,
+                    move acts,
+                    mut frame_evs,
+                    mut udp_fd_opt,
+                    mut udp_remote_opt,
+                    mut transport_opt,
+                    cur_ms,
+                )
+                for ev in move frame_evs {
+                    let _ = ev_tx.try_send(.Voice(move ev))
+                    notify_ui_pipe(wake_write_fd)
+                }
+            }
+            .Ok(.Some(.Message(.Binary(bin)))) => {
+                if (try machine.on_binary_frame(bin)).ok() is .Some(acts) {
+                    let bin_evs: Vec<dante.model.VoiceSessionEvent> = []
+                    drive_voice_session_actions(
+                        mut ws,
+                        mut machine,
+                        mut dave,
+                        move acts,
+                        mut bin_evs,
+                        mut udp_fd_opt,
+                        mut udp_remote_opt,
+                        mut transport_opt,
+                        cur_ms,
+                    )
+                    for ev in move bin_evs {
+                        let _ = ev_tx.try_send(.Voice(move ev))
+                        notify_ui_pipe(wake_write_fd)
+                    }
+                }
+            }
+            .Ok(.Some(.Closed(_))) => {
+                let _ = ev_tx.try_send(.Voice(.Failed { generation: gen, message: "Voice gateway closed" }))
+                notify_ui_pipe(wake_write_fd)
+                break
+            }
+            .Ok(_) => ()
+            .Err(http.WsConnError.Transport(http.FetchError.Timeout {})) => ()
+            .Err(_) => {
+                let _ = ev_tx.try_send(.Voice(.Failed { generation: gen, message: "Voice transport error" }))
+                notify_ui_pipe(wake_write_fd)
+                break
+            }
+        }
+    }
+
+    if move udp_fd_opt is .Some(fd) {
+        std.sys.Net.close_quiet(move fd)
+    }
+    ws.abort()
+}
+
+/// Long-lived background Discord supervisor spawned inside `main`'s `scope`.
+/// Coordinates three structured concurrent actors (REST/Gateway, Event Forwarder, Live Voice UDP):
+/// - REST authentication runs off the UI thread
+/// - Account switching cleanly shuts down the prior Gateway session before starting the new one
+/// - Voice uses generation-specific atomic cancellation (`active_gen`) so Stop never races Start
+pub fn run_discord_supervisor(
+    cmd_rx: std.sync.Channel<DiscordWorkerCmd>,
+    ev_tx: std.sync.Sink<DiscordWorkerEvent>,
+    tx_opus_rx: std.sync.Channel<Vec<u8>>,
+    rx_opus_tx: std.sync.Sink<RxOpusPacket>,
+    wake_write_fd: i32,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+    http.Client,
+    std.tasks.Tasks,
+    dante.mac.WakePipeSys,
+    dante.auth.SecRsaSys,
+    std.Unsafe,
+} {
+    let gw_start_ch = std.sync.Channel.new<GatewayStartReq>(4u64)
+    defer std.sync.Channel.release(move gw_start_ch)
+    let gw_cmds = std.sync.Channel.new<dante.gateway.GatewayCommand>(64u64)
+    defer std.sync.Channel.release(move gw_cmds)
+    let gw_cmd_sink = gw_cmds.sink()
+    defer std.sync.Sink.release(move gw_cmd_sink)
+    let gw_evs = std.sync.Channel.new<dante.model.GatewayEvent>(128u64)
+    defer std.sync.Channel.release(move gw_evs)
+    let gw_ev_sink = gw_evs.sink()
+    defer std.sync.Sink.release(move gw_ev_sink)
+
+    let ra_start_ch = std.sync.Channel.new<u64>(4u64)
+    defer std.sync.Channel.release(move ra_start_ch)
+    let ra_cancel = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move ra_cancel)
+
+    let voice_start_ch = std.sync.Channel.new<dante.voice.VoiceConfig>(4u64)
+    defer std.sync.Channel.release(move voice_start_ch)
+    let voice_active_gen = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move voice_active_gen)
+
+    let icon_req_ch = std.sync.Channel.new<GuildIconReq>(8u64)
+    defer std.sync.Channel.release(move icon_req_ch)
+
+    scope {
+        let gw_actor = fork {
+            loop {
+                match move gw_start_ch.recv_timeout(100_000_000u64) {
+                    .Ok(req) => {
+                        if fetch_rest_bootstrap_async(req.token, req.kind, ev_tx, wake_write_fd) {
+                            dante.gateway.run_gateway_session(
+                                req.token,
+                                req.kind,
+                                gw_cmds,
+                                gw_ev_sink,
+                                dante.gateway.DEFAULT_GATEWAY_URL,
+                            )
+                        }
+                    }
+                    .Err(.Timeout) => {
+                        if std.tasks.scope_cancelled() { break }
+                    }
+                    .Err(.Closed) => break
+                }
+            }
+        }
+
+        let ra_actor = fork {
+            let cancel_ref = ra_cancel.share()
+            defer std.sync.Shared.release_atomic(move cancel_ref)
+            loop {
+                match move ra_start_ch.recv_timeout(100_000_000u64) {
+                    .Ok(_) => {
+                        cancel_ref.with({ a => a.store(false, .Release) })
+                        dante.auth.run_remote_auth_session(cancel_ref, gw_ev_sink, { =>
+                            notify_ui_pipe(wake_write_fd)
+                        })
+                    }
+                    .Err(.Timeout) => {
+                        if std.tasks.scope_cancelled() { break }
+                    }
+                    .Err(.Closed) => break
+                }
+            }
+        }
+
+        let fwd_actor = fork {
+            loop {
+                let res = gw_evs.recv_timeout(100_000_000u64)
+                if res.is_ok() {
+                    if res.ok() is .Some(ev) {
+                        let _ = relay_event(gw_evs, ev_tx, ev, wake_write_fd)
+                    }
+                } else if res is .Err(.Closed) {
+                    break
+                } else if std.tasks.scope_cancelled() {
+                    break
+                }
+            }
+        }
+
+        let voice_actor = fork {
+            let gen_ref = voice_active_gen.share()
+            defer std.sync.Shared.release_atomic(move gen_ref)
+            loop {
+                match move voice_start_ch.recv_timeout(100_000_000u64) {
+                    .Ok(cfg) => {
+                        run_live_voice_worker(cfg, gen_ref, ev_tx, tx_opus_rx, rx_opus_tx, wake_write_fd)
+                    }
+                    .Err(.Timeout) => {
+                        if std.tasks.scope_cancelled() { break }
+                    }
+                    .Err(.Closed) => break
+                }
+            }
+        }
+
+        let icon_actor = fork {
+            loop {
+                match move icon_req_ch.recv_timeout(100_000_000u64) {
+                    .Ok(req) => {
+                        if dante.auth.guild_icon_url(req.guild_id, req.icon_hash, 64u32) is .Some(url) {
+                            let http_req = http.ClientRequest.get(url)
+                            if (try http.Client.execute(http_req)).ok() is .Some(resp) {
+                                if resp.is_ok() {
+                                    let raw = resp.bytes()
+                                    if raw.len() > 0u64 {
+                                        let copied = Vec.with_capacity<u8>(raw.len())
+                                        for b in raw { copied.push(b) }
+                                        let _ = ev_tx.try_send(.GuildIconLoaded {
+                                            guild_id: req.guild_id.clone()
+                                            bytes: move copied
+                                        })
+                                        notify_ui_pipe(wake_write_fd)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Err(.Timeout) => {
+                        if std.tasks.scope_cancelled() { break }
+                    }
+                    .Err(.Closed) => break
+                }
+            }
+        }
+
+        loop {
+            let cmd_res = cmd_rx.recv_timeout(100_000_000u64)
+            if cmd_res is .Err(.Closed) {
+                break
+            }
+            if cmd_res is .Err(.Timeout) {
+                if std.tasks.scope_cancelled() { break }
+                continue
+            }
+            let .Some(cmd) = cmd_res.ok() else { continue }
+
+            match cmd {
+                .Shutdown => {
+                    let _ = gw_cmd_sink.try_send(.Shutdown)
+                    ra_cancel.with({ a => a.store(true, .Release) })
+                    voice_active_gen.with({ a => a.store(0u64, .Release) })
+                    gw_start_ch.close()
+                    ra_start_ch.close()
+                    voice_start_ch.close()
+                    icon_req_ch.close()
+                    gw_evs.close()
+                    break
+                }
+                .FetchGuildIcon { guild_id, icon_hash } => {
+                    let _ = icon_req_ch.try_send(GuildIconReq {
+                        guild_id: guild_id.clone()
+                        icon_hash: icon_hash.clone()
+                    })
+                }
+                .StartRemoteAuth => {
+                    ra_cancel.with({ a => a.store(true, .Release) })
+                    let _ = ra_start_ch.try_send(1u64)
+                }
+                .CancelRemoteAuth => {
+                    ra_cancel.with({ a => a.store(true, .Release) })
+                }
+                .StopGateway => {
+                    let _ = gw_cmd_sink.try_send(.Shutdown)
+                }
+                .AuthenticateAndConnect { token, kind } => {
+                    // Stop any active gateway session before switching accounts
+                    let _ = gw_cmd_sink.try_send(.Shutdown)
+                    let _ = gw_start_ch.try_send(GatewayStartReq { token: token.clone(), kind })
+                }
+                .SendVoiceState { guild_id, channel_id, self_mute, self_deaf, self_video } => {
+                    let _ = gw_cmd_sink.try_send(.SendVoiceState {
+                        guild_id: guild_id.clone()
+                        channel_id: channel_id.clone()
+                        self_mute
+                        self_deaf
+                        self_video
+                    })
+                }
+                .SendStreamCreate { guild_id, channel_id } => {
+                    let _ = gw_cmd_sink.try_send(.SendStreamCreate {
+                        guild_id: guild_id.clone()
+                        channel_id: channel_id.clone()
+                    })
+                }
+                .SendStreamDelete { stream_key } => {
+                    let _ = gw_cmd_sink.try_send(.SendStreamDelete { stream_key: stream_key.clone() })
+                }
+                .SendStreamPause { stream_key, paused } => {
+                    let _ = gw_cmd_sink.try_send(.SendStreamSetPaused {
+                        stream_key: stream_key.clone()
+                        paused
+                    })
+                }
+                .StartVoice { generation, server_id, channel_id, user_id, session_id, endpoint, token, video_enabled } => {
+                    voice_active_gen.with({ a => a.store(generation, .Release) })
+                    let _ = voice_start_ch.try_send(dante.voice.VoiceConfig {
+                        generation
+                        server_id: server_id.clone()
+                        channel_id: channel_id.clone()
+                        user_id: user_id.clone()
+                        session_id: session_id.clone()
+                        endpoint: endpoint.clone()
+                        token: token.clone()
+                        video_enabled
+                    })
+                }
+                .StopVoice { generation } => {
+                    voice_active_gen.with({ a =>
+                        let cur = a.load(.Acquire)
+                        if cur == generation {
+                            a.store(0u64, .Release)
+                        }
+                    })
+                }
+            }
+        }
+
+        let _ = std.tasks.Task.join(move gw_actor)
+        let _ = std.tasks.Task.join(move ra_actor)
+        let _ = std.tasks.Task.join(move fwd_actor)
+        let _ = std.tasks.Task.join(move voice_actor)
+        let _ = std.tasks.Task.join(move icon_actor)
+    }
+}
+
+/// Execute a Voice Gateway v8 + UDP IP Discovery + DAVE E2EE handshake step over live sockets.
+pub fn drive_voice_session_actions(
+    mut ws: http.WsConn,
+    mut machine: dante.voice.VoiceMachine,
+    mut dave: dante.dave.DaveSession,
+    move actions: Vec<dante.voice.VoiceAction>,
+    mut out_events: Vec<dante.model.VoiceSessionEvent>,
+    mut udp_fd_opt: Option<std.os.Fd>,
+    mut udp_remote_opt: Option<std.sys.SocketAddr>,
+    mut transport_opt: Option<dante.dave.TransportCipher>,
+    now_ms: u64,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let deadline = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+    for act in move actions {
+        match move act {
+            .SendText(payload) => {
+                let _ = try ws.send_text(payload, deadline)
+            }
+            .SendBinary(bytes) => {
+                let _ = try ws.send_binary(bytes, deadline)
+            }
+            .StartHeartbeat { .. } => ()
+            .DiscoverUdp { server_ip, server_port, ssrc } => {
+                if (try std.sys.SocketAddr.parse_ip(server_ip, server_port)).ok() is .Some(remote_addr) {
+                    if (try std.sys.Net.socket(.V4, .Datagram)).ok() is .Some(fd) {
+                        let _ = try std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(0u16))
+                        if (try dante.voice.discover_udp_endpoint(fd, remote_addr, ssrc)).ok() is .Some(disc) {
+                            let _ = try std.sys.Net.set_nonblocking(fd, true)
+                            udp_remote_opt = .Some(remote_addr)
+                            if (try machine.on_udp_discovered(disc)).ok() is .Some(next_acts) {
+                                for na in move next_acts {
+                                    if na is .SendText(txt) {
+                                        let _ = try ws.send_text(txt, deadline)
+                                    } else if na is .EmitEvent(ev) {
+                                        out_events.push(move ev)
+                                    }
+                                }
+                            } else {
+                                out_events.push(.Failed {
+                                    generation: machine.config.generation
+                                    message: "Voice Select Protocol failed"
+                                })
+                            }
+                        } else {
+                            out_events.push(.Failed {
+                                generation: machine.config.generation
+                                message: "UDP IP discovery timed out"
+                            })
+                        }
+                        let prev = std.mem.replace(mut udp_fd_opt, .Some(move fd))
+                        if move prev is .Some(old_fd) {
+                            std.sys.Net.close_quiet(move old_fd)
+                        }
+                    } else {
+                        out_events.push(.Failed {
+                            generation: machine.config.generation
+                            message: "Failed to open UDP socket"
+                        })
+                    }
+                } else {
+                    out_events.push(.Failed {
+                        generation: machine.config.generation
+                        message: "Invalid voice UDP endpoint address"
+                    })
+                }
+            }
+            .ConfigureTransport { mode, secret_key, .. } => {
+                if dante.dave.TransportMode.from_wire_name(mode) is .Some(tm) {
+                    if (try dante.dave.TransportCipher.new(tm, secret_key)).ok() is .Some(cipher) {
+                        transport_opt = .Some(move cipher)
+                    }
+                }
+            }
+            .DavePrepareTransition { protocol_version, transition_id } => {
+                if (try dave.on_prepare_transition(dante.dave.PrepareTransitionPayload {
+                    protocol_version
+                    transition_id
+                })).ok() is .Some(d_acts) {
+                    flush_dave_actions(mut ws, move d_acts, deadline)
+                }
+            }
+            .DaveExecuteTransition { transition_id } => {
+                let executed = (try dave.on_execute_transition(dante.dave.ExecuteTransitionPayload {
+                    transition_id
+                })).ok() ?? false
+                if executed && (dave.status() is .Active) {
+                    out_events.push(.DaveActive {
+                        generation: machine.config.generation
+                        epoch: dave.current_epoch
+                    })
+                }
+            }
+            .DavePrepareEpoch { protocol_version, epoch } => {
+                if (try dave.on_prepare_epoch(dante.dave.PrepareEpochPayload {
+                    protocol_version
+                    epoch
+                })).ok() is .Some(d_acts) {
+                    flush_dave_actions(mut ws, move d_acts, deadline)
+                }
+            }
+            .DaveBinaryMessage { op, payload } => {
+                let d_acts_res: Result<Vec<dante.dave.DaveOutboundMessage>, dante.ports.CryptoError> = if op == dante.dave.OP_EXTERNAL_SENDER {
+                    let _ = try dave.on_external_sender(payload)
+                    .Ok(Vec.new<dante.dave.DaveOutboundMessage>())
+                } else if op == dante.dave.OP_PROPOSALS {
+                    try dave.on_proposals(payload)
+                } else if op == dante.dave.OP_ANNOUNCE_COMMIT_TRANSITION {
+                    try dave.on_announce_commit_transition(payload)
+                } else if op == dante.dave.OP_WELCOME {
+                    try dave.on_welcome(payload)
+                } else {
+                    .Ok(Vec.new<dante.dave.DaveOutboundMessage>())
+                }
+                if move d_acts_res is .Ok(d_acts) {
+                    flush_dave_actions(mut ws, move d_acts, deadline)
+                }
+            }
+            .DaveClientsConnect { user_ids } => {
+                for uid in user_ids {
+                    if (try std.num.parse_u64(uid)).ok() is .Some(parsed) {
+                        let _ = try dave.add_recognized_user(parsed)
+                    }
+                }
+            }
+            .DaveClientDisconnect { user_id } => {
+                if (try std.num.parse_u64(user_id)).ok() is .Some(parsed) {
+                    dave.remove_recognized_user(parsed)
+                }
+            }
+            .EmitEvent(ev) => {
+                out_events.push(move ev)
+            }
+        }
+    }
+    let _ = now_ms
+}
+
+priv fn flush_dave_actions(
+    mut ws: http.WsConn,
+    move actions: Vec<dante.dave.DaveOutboundMessage>,
+    deadline: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for act in move actions {
+        match move act {
+            .SendKeyPackage(payload) => {
+                let frame = dante.dave.encode_op26_key_package(payload)
+                let _ = try ws.send_binary(frame, deadline)
+            }
+            .SendCommitWelcome(payload) => {
+                let frame = dante.dave.encode_client_binary_frame(dante.dave.OP_COMMIT_WELCOME, payload)
+                let _ = try ws.send_binary(frame, deadline)
+            }
+            .SendTransitionReady(tid) => {
+                let txt = dante.dave.encode_op23_json(tid)
+                let _ = try ws.send_text(txt, deadline)
+            }
+            .SendInvalidCommitWelcome(tid) => {
+                let txt = dante.dave.encode_op31_json(tid)
+                let _ = try ws.send_text(txt, deadline)
+            }
+        }
+    }
+}

@@ -1,0 +1,444 @@
+/// One list for everything Dante can do: join a channel, mute, change a setting.
+///
+/// Idle, it is the panel. In a call, Command-K brings it up over the call. The rows are data, so
+/// what Return does is always what the highlighted row says.
+namespace dante.ui
+
+struct LauncherItem {
+    section: str
+    /// Set on the first row of a server, whose heading can bring it to the top.
+    guild_id: Option<str> = .None
+    glyph: str
+    title: str
+    detail: str = ""
+    /// Extra words that find this row without being shown.
+    words: str = ""
+    keys: str = ""
+    verb: str = "Run"
+    people: u32 = 0
+    live: bool = false
+    danger: bool = false
+    intent: dante.model.UserIntent
+}
+
+/// Enough to browse. Beyond this, typing is faster than scrolling, and the list says so.
+const LAUNCHER_ROWS: u64 = 60
+
+/// Rank `text` against one lowercase word: 0 is no match, higher is better.
+pub fn match_rank(text: str, word: str) -> u32 {
+    if word == "" { return 1 }
+    let hay = ascii_lower(text)
+    if hay.starts_with(word) { return 100 }
+    let from = 0u64
+    let found = false
+    while (try std.text.find_from(hay, word, from)).ok() is .Some(at) {
+        found = true
+        let before = if at == 0 { ' ' } else { hay.byte(at - 1) }
+        if before == ' ' || before == '-' || before == '_' || before == '/' || before == '.' { return 80 }
+        from = at + 1
+        while from < hay.len() && hay.byte(from) >= 128u8 && hay.byte(from) < 192u8 { from += 1 }
+    }
+    if found { return 50 }
+    // Initials and skipped letters, only once there are enough of them to mean something.
+    if word.len() < 2 { return 0 }
+    let at = 0u64
+    for i in 0..hay.len() {
+        if at < word.len() && hay.byte(i) == word.byte(at) { at += 1 }
+    }
+    if at == word.len() { 10 } else { 0 }
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        out.push(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Every word has to match somewhere. A hit in the name outranks one in the server or the hidden words.
+priv fn item_rank(item: LauncherItem, words: [str]) -> u32 {
+    let total: u32 = 0
+    for word in words {
+        let title = match_rank(item.title, word) * 3
+        let detail = match_rank(item.detail, word)
+        let hidden = match_rank(item.words, word)
+        let side = if detail > hidden { detail } else { hidden }
+        // Skipped letters are only meaningful in the visible name.
+        let best = if title >= 30 && title >= side { title } else if side >= 50 { side } else { title }
+        if best == 0 { return 0 }
+        total += best
+    }
+    total
+}
+
+priv fn query_words(query: str) -> Vec<str> {
+    let text = ascii_lower(query)
+    let words: Vec<str> = []
+    let from = 0u64
+    for i in 0..text.len() + 1 {
+        if i < text.len() && text.byte(i) != ' ' { continue }
+        if i > from { words.push(text[from..i].clone()) }
+        from = i + 1
+    }
+    words
+}
+
+priv fn channel_item(s: dante.model.AppSnapshot, ch: dante.model.VoiceChannelInfo, section: str, live: bool) -> LauncherItem {
+    let here = s.call.phase.is_in_call() && s.call.channel_id == .Some(ch.id.clone())
+    let stage = ch.kind is .StageVoice
+    LauncherItem {
+        section: section.clone()
+        guild_id: if live { .None } else { ch.guild_id.clone() }
+        glyph: if stage { "dot.radiowaves.left.and.right" } else { "speaker.wave.2.fill" }
+        title: ch.name.clone()
+        detail: if live { ch.guild_name.clone() } else if stage { "Stage" } else { "" }
+        words: ch.guild_name.clone()
+        verb: if here { "Return" } else { "Join" }
+        people: if here { s.call.participants.len().to_u32() } else { ch.active_user_count }
+        live: ch.active_user_count > 0u32 || here
+        intent: if here { .OpenSheet(.None) } else {
+            .JoinChannel { guild_id: ch.guild_id.clone(), channel_id: ch.id.clone(), channel_name: ch.name.clone() }
+        }
+    }
+}
+
+priv fn call_items(s: dante.model.AppSnapshot, mut out: Vec<LauncherItem>) {
+    let c = s.call
+    out.push(LauncherItem {
+        section: "This call", glyph: if c.self_mute { "mic.slash.fill" } else { "mic.fill" }
+        title: if c.self_mute { "Unmute" } else { "Mute" }, words: "microphone mic silence", keys: "⇧⌘M", intent: .ToggleMute
+    })
+    out.push(LauncherItem {
+        section: "This call", glyph: if c.self_video { "video.fill" } else { "video.slash.fill" }
+        title: if c.self_video { "Turn camera off" } else { "Turn camera on" }, words: "video webcam", keys: "⇧⌘V", intent: .ToggleCamera
+    })
+    if c.self_stream {
+        out.push(LauncherItem {
+            section: "This call", glyph: if c.stream_paused { "play.fill" } else { "pause.fill" }
+            title: if c.stream_paused { "Resume sharing" } else { "Pause sharing" }, words: "screen stream go live", intent: .ToggleScreenSharePause
+        })
+        out.push(LauncherItem { section: "This call", glyph: "stop.fill", title: "Stop sharing", words: "screen stream go live end", intent: .StopScreenShare })
+    } else {
+        out.push(LauncherItem { section: "This call", glyph: "rectangle.on.rectangle", title: "Share screen", words: "stream go live window present", verb: "Choose", intent: .OpenSheet(.ScreenPicker) })
+    }
+    out.push(LauncherItem {
+        section: "This call", glyph: if c.self_deaf { "speaker.slash.fill" } else { "headphones" }
+        title: if c.self_deaf { "Undeafen" } else { "Deafen" }, words: "sound output silence", keys: "⇧⌘E", intent: .ToggleDeafen
+    })
+    let spotlight = s.prefs.layout is .Spotlight
+    out.push(LauncherItem {
+        section: "This call", glyph: if spotlight { "square.grid.2x2" } else { "rectangle.inset.filled.and.person.filled" }
+        title: if spotlight { "Show everyone" } else { "Follow the speaker" }, words: "layout grid spotlight focus"
+        intent: .SetStageLayout(if spotlight { .Grid } else { .Spotlight })
+    })
+    out.push(LauncherItem { section: "This call", glyph: "pip.enter", title: "Float the call", words: "pip pop out picture window", intent: .SetDrawerState(.PopOut) })
+    out.push(LauncherItem { section: "This call", glyph: "phone.down.fill", title: "Leave call", words: "hang up disconnect end quit", danger: true, intent: .LeaveCall })
+}
+
+priv fn app_items(s: dante.model.AppSnapshot, searching: bool, mut out: Vec<LauncherItem>) {
+    if !(s.call.phase is .LocalStudio) {
+        out.push(LauncherItem { section: "Dante", glyph: "waveform", title: "Local Studio", detail: "Test your mic and camera", words: "preview check loopback", verb: "Open", intent: .EnterLocalStudio })
+    }
+    out.push(LauncherItem { section: "Dante", glyph: "gearshape.fill", title: "Settings", words: "preferences options", keys: "⌘,", verb: "Open", intent: .OpenSheet(.General) })
+    if searching {
+        out.push(LauncherItem { section: "Dante", glyph: "mic.fill", title: "Audio settings", words: "microphone speakers headphones input output push to talk threshold echo", verb: "Open", intent: .OpenSheet(.AudioSettings) })
+        out.push(LauncherItem { section: "Dante", glyph: "video.fill", title: "Video settings", words: "camera quality resolution mirror", verb: "Open", intent: .OpenSheet(.VideoSettings) })
+        out.push(LauncherItem { section: "Dante", glyph: "chart.bar.fill", title: "Connection", words: "ping latency jitter loss network diagnostics codec", verb: "Open", intent: .OpenSheet(.Diagnostics) })
+        out.push(LauncherItem { section: "Dante", glyph: "person.crop.circle", title: "Account", words: "sign in sign out discord login logout token", verb: "Open", intent: .OpenSheet(.SignIn) })
+    }
+    out.push(LauncherItem { section: "Dante", glyph: "power", title: "Quit Dante", words: "exit close", keys: "⌘Q", verb: "Quit", intent: .QuitApp })
+}
+
+struct LauncherList {
+    items: Vec<LauncherItem>
+    hidden: u64 = 0
+}
+
+fn launcher_items(s: dante.model.AppSnapshot) -> LauncherList {
+    let words = query_words(s.query)
+    let searching = words.len() > 0
+    let in_call = s.call.phase.is_in_call()
+    let items: Vec<LauncherItem> = []
+    if in_call { call_items(s, mut items) }
+
+    // Where people already are comes first, busiest at the top.
+    let live: Vec<u64> = []
+    for i in 0..s.channels.len() {
+        let ch = s.channels[i]
+        if ch.guild_id.is_some() && !(ch.kind is .Dm | .GroupDm) && ch.active_user_count > 0u32 { live.push(i) }
+    }
+    live.sort_by { (a: u64, b: u64) -> std.Ordering => s.channels[b].active_user_count.cmp(s.channels[a].active_user_count) }
+    for i in live { items.push(channel_item(s, s.channels[i], "Live now", true)) }
+
+    // Then each server, starting with the one Dante last used.
+    for pass in 0..2u64 {
+        for g in s.guilds {
+            let current = s.selected_guild_id == .Some(g.id.clone())
+            if current != (pass == 0) { continue }
+            for ch in s.channels {
+                if ch.guild_id != .Some(g.id.clone()) || (ch.kind is .Dm | .GroupDm) || ch.active_user_count > 0u32 { continue }
+                items.push(channel_item(s, ch, g.name, false))
+            }
+        }
+    }
+    app_items(s, searching, mut items)
+
+    if searching {
+        let ranked: Vec<(u32, u64)> = []
+        for i in 0..items.len() {
+            let rank = item_rank(items[i], words)
+            if rank > 0 { ranked.push((rank, i)) }
+        }
+        ranked.sort_by { (a: (u32, u64), b: (u32, u64)) -> std.Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+        let found: Vec<LauncherItem> = []
+        for (_, i) in ranked {
+            let item = items[i].clone()
+            // A flat result list has no headings, so a channel has to say where it is.
+            if item.guild_id.is_some() { item.detail = item.words.clone() }
+            item.section = ""
+            item.guild_id = .None
+            found.push(move item)
+        }
+        items = move found
+    }
+
+    // Never drop Dante's own commands off the end of a long server list.
+    let hidden = 0u64
+    if items.len() > LAUNCHER_ROWS {
+        let tail = 0u64
+        while tail < items.len() && items[items.len() - 1 - tail].section == "Dante" { tail += 1 }
+        let head = LAUNCHER_ROWS - tail
+        hidden = items.len() - LAUNCHER_ROWS
+        let kept: Vec<LauncherItem> = []
+        for i in 0..items.len() {
+            if i < head || i >= items.len() - tail { kept.push(items[i].clone()) }
+        }
+        items = move kept
+    }
+    LauncherList { items, hidden }
+}
+
+priv fn starts_section(items: [LauncherItem], i: u64) -> bool {
+    items[i].section != "" && (i == 0 || items[i].section != items[i - 1].section)
+}
+
+priv fn list_content_h(list: LauncherList) -> f32 {
+    let h: f32 = 0.0
+    for i in 0..list.items.len() { h += ROW_H + (if starts_section(list.items, i) { SECTION_H } else { 0.0 }) }
+    h + (if list.hidden > 0 { ROW_H } else { 0.0 })
+}
+
+fn launcher_list_h(list: LauncherList) -> f32 {
+    if list.items.len() == 0 { return 96.0 }
+    std.num.min<f32>(list_content_h(list) + 2.0 * GAP, LIST_MAX_H)
+}
+
+priv fn row_top(list: LauncherList, row: u64) -> f32 {
+    let y: f32 = 0.0
+    for i in 0..list.items.len() {
+        if starts_section(list.items, i) { y += SECTION_H }
+        if i == row { break }
+        y += ROW_H
+    }
+    y
+}
+
+fn launcher_cursor(s: dante.model.AppSnapshot, list: LauncherList) -> u64 {
+    if list.items.len() == 0 { 0 } else { std.num.min<u64>(s.cursor.to_u64(), list.items.len() - 1) }
+}
+
+/// Keys can outrun drawing: "lounge", Return may all arrive before one new frame. Whatever is
+/// highlighted now is what runs, whichever list was on screen when the key was bound.
+pub fn resolve_intent(s: dante.model.AppSnapshot, move intent: dante.model.UserIntent) -> dante.model.UserIntent {
+    if !(intent is .MoveCursor(_) | .RunHighlighted) { return move intent }
+    let list = launcher_items(s)
+    let count = list.items.len()
+    if count == 0 || !shows_launcher(s) { return .SetCursor(0) }
+    let at = launcher_cursor(s, list)
+    match move intent {
+        .MoveCursor(step) => .SetCursor((if step < 0 { (at + count - 1) % count } else { (at + 1) % count }).to_u32())
+        _ => list.items[at].intent.clone()
+    }
+}
+
+pub fn shows_launcher(s: dante.model.AppSnapshot) -> bool { surface_of(s) is .Launcher }
+
+pub fn launcher_field_id() -> ui.Id { launcher_id().child("search").child("query") }
+
+pub fn launcher_scroll_id() -> ui.Id { launcher_id().child("frame").child("list") }
+
+priv fn launcher_id() -> ui.Id { content_id().child("launcher") }
+
+/// Scroll offset that keeps the highlighted row in the middle of a list longer than the panel.
+pub fn launcher_scroll_target(s: dante.model.AppSnapshot) -> f32 {
+    let list = launcher_items(s)
+    let view = launcher_list_h(list)
+    let end = std.num.max<f32>(list_content_h(list) + 2.0 * GAP - view, 0.0)
+    clamp_f32(row_top(list, launcher_cursor(s, list)) + GAP + (ROW_H - view) * 0.5, 0.0, end)
+}
+
+fn draw_launcher(s: dante.model.AppSnapshot, width: f32, mut v: ui.View<dante.model.UserIntent>) {
+    let list = launcher_items(s)
+    let cursor = launcher_cursor(s, list)
+    draw_search(s, mut v)
+    rule(mut v, "rule", 0.0)
+    if notice_h(s) > 0.0 { draw_notice(s, width, mut v) }
+    if list.items.len() == 0 {
+        draw_launcher_empty(s, mut v)
+    } else {
+        draw_launcher_rows(s, list, cursor, width, mut v)
+    }
+}
+
+/// Room for a line about signing in or a call that failed.
+fn notice_h(s: dante.model.AppSnapshot) -> f32 {
+    if (s.auth is .SigningIn) || (s.call.phase is .Failed) { 52.0 } else { 0.0 }
+}
+
+priv fn draw_notice(s: dante.model.AppSnapshot, width: f32, mut v: ui.View<dante.model.UserIntent>) {
+    let body = v.style(style_body())
+    v.row("notice", ui.Box { h: .Fixed { pt: 52.0 }, pad: ui.Insets { left: 18.0, right: 14.0 }, gap: 10.0, align: .Center }) { mut v =>
+        if s.call.phase is .Failed {
+            symbol(mut v, "warn", "exclamationmark.triangle.fill", 13.0, red())
+            let why = s.call.error_message.clone() ?? "The connection dropped"
+            let text = if s.call.channel_name == "" { why } else { "Couldn’t join ${s.call.channel_name}: ${why}" }
+            v.text("text", fit_label(mut v, text, style_body().font, width - 160.0), body)
+            v.space()
+            if s.call.channel_id is .Some(id) {
+                text_button(mut v, "retry", "Try again", 28.0, .Neutral, .JoinChannel {
+                    guild_id: s.call.guild_id.clone(), channel_id: id.clone(), channel_name: s.call.channel_name.clone()
+                })
+            }
+        } else {
+            ui.kit.spinner(mut v, "spin", 14.0, ink_2())
+            v.text("text", "Connecting to Discord", body)
+        }
+    }
+    rule(mut v, "notice_rule", 0.0)
+}
+
+priv fn draw_search(s: dante.model.AppSnapshot, mut v: ui.View<dante.model.UserIntent>) {
+    let field = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), border: .Some(ui.Color.clear()), pad: ui.Insets.xy(0.0, 8.0)
+        font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(field_ink(s.query)), caret_ink: .Some(mint())
+    })
+    v.row("search", ui.Box { h: .Fixed { pt: SEARCH_H - 1.0 }, pad: ui.Insets.xy(18.0, 0.0), gap: 10.0, align: .Center }) { mut v =>
+        symbol(mut v, "glass", "magnifyingglass", 14.0, ink_3())
+        v.field("query", if s.call.phase.is_in_call() { "Search commands and channels" } else { "Join a channel or run a command" }, s.query,
+            ui.FieldSpec { style: field, h: .Fixed { pt: 36.0 } }) { move next => dante.model.UserIntent.SetQuery(move next) }
+        // The field owns arrows and Return while it has focus; the window owns them otherwise.
+        v.on_key(.Up, ui.Mods {}, .MoveCursor(-1))
+        v.on_key(.Down, ui.Mods {}, .MoveCursor(1))
+        v.on_key(.Enter, ui.Mods {}, .RunHighlighted)
+        v.key(.Up, ui.Mods {}, .MoveCursor(-1))
+        v.key(.Down, ui.Mods {}, .MoveCursor(1))
+        v.key(.Enter, ui.Mods {}, .RunHighlighted)
+        if s.query != "" {
+            icon_button(mut v, "clear", "Clear search", "xmark.circle.fill", square(24.0), 13.0, .Plain, .SetQuery(""))
+        }
+    }
+}
+
+priv fn draw_launcher_rows(s: dante.model.AppSnapshot, list: LauncherList, cursor: u64, width: f32, mut v: ui.View<dante.model.UserIntent>) {
+    let section = v.style(style_section())
+    let more = v.style(style_detail())
+    let mark = v.style(ui.Style { bg: .Some(rgb(0x1E1E22u32)), radius: 10.0, corners: .Squircle })
+    let long = list_content_h(list) + 2.0 * GAP > LIST_MAX_H
+    let frame = v.open_stack("frame", ui.Box.fill())
+    defer v.end(move frame)
+    defer { if long { fade_bottom(mut v, 28.0) } }
+    v.scroll("list", ui.Box { h: .Fill, pad: ui.Insets.all(GAP) }) { mut v =>
+        v.stack("rows", ui.Box { h: .Fixed { pt: list_content_h(list) } }) { mut v =>
+            // One highlight travels between rows instead of blinking from one to the next.
+            let at = v.spring("mark", row_top(list, cursor), motion.LEAD)
+            v.col("mark_lane", ui.Box { pad: ui.Insets { top: at } }) { mut v =>
+                v.rect("mark", ui.Box { style: mark, h: .Fixed { pt: ROW_H } })
+            }
+            v.col("items", ui.Box {}) { mut v =>
+                for i in 0..list.items.len() {
+                    let item = list.items[i]
+                    if starts_section(list.items, i) { draw_section(s, item, section, mut v) }
+                    draw_launcher_row(item, i, i == cursor, width - 2.0 * GAP, mut v)
+                }
+                if list.hidden > 0 {
+                    v.row("more", ui.Box { h: .Fixed { pt: ROW_H }, pad: ui.Insets.xy(10.0, 0.0), align: .Center }) { mut v =>
+                        v.text("label", "${list.hidden} more channels. Type to find them.", more)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_section(s: dante.model.AppSnapshot, item: LauncherItem, label: ui.StyleId, mut v: ui.View<dante.model.UserIntent>) {
+    let layout = ui.Box { h: .Fixed { pt: SECTION_H }, pad: ui.Insets { left: 10.0, right: 10.0, top: 8.0 }, gap: 4.0, align: .Center }
+    match item.guild_id {
+        .Some(id) => {
+            let first = s.selected_guild_id == .Some(id.clone())
+            v.row("section_${id}", layout) { mut v =>
+                v.on_click(.SelectGuild(.Some(id.clone())))
+                v.describe_label("Show ${item.section} first")
+                v.text("name", item.section, label)
+                if first {
+                    symbol(mut v, "first", "pin.fill", 8.0, ink_3())
+                } else {
+                    let hint = v.style(ui.Style { opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true })
+                    v.system_symbol_styled("pin", "pin", 13.0, 9.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: ink_3() }, hint)
+                    v.decorative()
+                }
+            }
+        }
+        .None => v.row("section_${item.section}", layout) { mut v => v.text("name", item.section, label) }
+    }
+}
+
+priv fn draw_launcher_row(item: LauncherItem, i: u64, current: bool, width: f32, mut v: ui.View<dante.model.UserIntent>) {
+    let row = v.style(ui.Style {
+        hover_bg: .Some(ui.Color.from_rgb(0xFFFFFFu32, 0.012)), pressed_bg: .Some(raised_down()), radius: 10.0, corners: .Squircle
+    })
+    let title = type_style(13.0, ui.FACE_MEDIUM, if item.danger { red() } else { ink() })
+    let title_st = v.style(title)
+    let detail = v.style(style_detail())
+    let count = v.style(type_style(12.0, ui.FACE_TABULAR_MONO, if item.live { mint() } else { ink_3() }))
+    let verb = v.style(type_style(12.0, ui.FACE_MEDIUM, ink_2()))
+    v.row("row_${i}", ui.Box { style: row, h: .Fixed { pt: ROW_H }, gap: 9.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.on_click(item.intent.clone())
+        let spoken = if item.verb == "Join" { "Join ${item.title}" } else { item.title.clone() }
+        v.describe_label(if item.detail == "" { spoken } else { "${spoken}, ${item.detail}" })
+        let tint = if item.danger { red() } else if item.live { mint() } else if current { ink() } else { ink_2() }
+        symbol(mut v, "icon", item.glyph, 13.0, tint)
+        // Titles win over details, and both stop short of whatever sits on the right.
+        let tail = (if current { 86.0 } else if item.keys != "" { 72.0 } else { 0.0 }) + (if item.people > 0u32 { 46.0 } else { 0.0 })
+        let space = width - 48.0 - tail
+        let name = fit_label(mut v, item.title, title.font, space * (if item.detail == "" { 1.0 } else { 0.66 }))
+        v.text("title", name, title_st)
+        if item.detail != "" {
+            let used = v.measure_text(name, title.font)
+            v.text("detail", fit_label(mut v, item.detail, style_detail().font, space - used - 9.0), detail)
+        }
+        v.space()
+        if item.people > 0u32 {
+            v.row("people", ui.Box { w: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                symbol(mut v, "who", "person.2.fill", 10.0, if item.live { mint() } else { ink_3() })
+                v.text("count", "${item.people}", count)
+            }
+        }
+        if item.keys != "" {
+            keycaps(mut v, "keys", item.keys)
+        } else if current {
+            v.text("verb", item.verb, verb)
+            keycaps(mut v, "return", "↩")
+        }
+    }
+}
+
+priv fn draw_launcher_empty(s: dante.model.AppSnapshot, mut v: ui.View<dante.model.UserIntent>) {
+    let title = v.style(style_body())
+    let hint = v.style(style_detail())
+    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 4.0 }) { mut v =>
+        v.text("title", "Nothing called “${s.query}”", title)
+        v.text("hint", "Try a channel, a server or something like “mute”.", hint)
+    }
+}

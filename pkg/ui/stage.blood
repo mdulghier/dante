@@ -1,0 +1,343 @@
+/// The call. Pictures get tiles at their true shape, voices get avatars, and the panel is only as
+/// tall as the people in it need.
+namespace dante.ui
+
+/// Compute aspect-preserving image dimensions for a video tile of `box_size`.
+/// `cover = true` (cameras) fills the entire tile edge-to-edge without distortion;
+/// `cover = false` (screen shares) fits the full frame inside the tile without cropping edges.
+pub fn fit_video_size(box_size: ui.Size, src_w: u32, src_h: u32, cover: bool) -> ui.Size {
+    if box_size.w <= 0.0 || box_size.h <= 0.0 {
+        return box_size
+    }
+    let aspect = if src_w > 0u32 && src_h > 0u32 {
+        src_w.to_f32() / src_h.to_f32()
+    } else {
+        16.0 / 9.0
+    }
+    let box_aspect = box_size.w / box_size.h
+    if cover {
+        if aspect > box_aspect {
+            ui.Size { w: box_size.h * aspect, h: box_size.h }
+        } else {
+            ui.Size { w: box_size.w, h: box_size.w / aspect }
+        }
+    } else if aspect > box_aspect {
+        ui.Size { w: box_size.w, h: box_size.w / aspect }
+    } else {
+        ui.Size { w: box_size.h * aspect, h: box_size.h }
+    }
+}
+
+priv fn is_talking(p: dante.model.VoiceParticipant) -> bool { p.speaking && !p.muted && !p.local_muted }
+
+/// Clicking a person silences them for you, or yourself for everyone.
+priv fn silence_intent(p: dante.model.VoiceParticipant) -> dante.model.UserIntent {
+    if p.is_self { .ToggleMute } else { .ToggleParticipantLocalMute(p.user_id.clone()) }
+}
+
+priv fn silence_label(p: dante.model.VoiceParticipant) -> str {
+    if p.is_self { return if p.muted { "Unmute yourself" } else { "Mute yourself" } }
+    if p.local_muted { "Hear ${p.display_name} again" } else { "Mute ${p.display_name} for you" }
+}
+
+priv fn person_name(p: dante.model.VoiceParticipant) -> str { if p.is_self { "You" } else { p.display_name.clone() } }
+
+priv fn quiet_glyph(p: dante.model.VoiceParticipant) -> str {
+    if p.deafened || p.local_muted { "speaker.slash.fill" } else { "mic.slash.fill" }
+}
+
+fn draw_room(s: dante.model.AppSnapshot, size: ui.Size, mut v: ui.View<dante.model.UserIntent>) {
+    call_band(s, size.w, mut v)
+    let n = s.call.participants.len()
+    let columns = room_columns(std.num.max<u64>(n, 1))
+    v.scroll("seats", ui.Box { h: .Fill, pad: ui.Insets { top: 10.0 } }) { mut v =>
+        for r in 0..(n + columns - 1) / columns {
+            v.row("seat_row_${r}", ui.Box { h: .Fixed { pt: SEAT_H }, justify: .Center }) { mut v =>
+                for i in r * columns..std.num.min<u64>(n, (r + 1) * columns) { draw_seat(s, i, mut v) }
+            }
+        }
+    }
+    draw_dock(s, size.w, mut v)
+}
+
+priv fn draw_seat(s: dante.model.AppSnapshot, i: u64, mut v: ui.View<dante.model.UserIntent>) {
+    let p = s.call.participants[i]
+    let quiet = p.muted || p.local_muted
+    let settled = s.call.phase is .Connected | .LocalStudio
+    let name = type_style(12.0, ui.FACE_MEDIUM, if quiet { ink_3() } else { ink() })
+    let name_st = v.style(name)
+    v.col("seat_${i}", ui.Box { w: .Fixed { pt: SEAT_W }, h: .Fill, align: .Center, gap: 9.0 }) { mut v =>
+        v.on_click(silence_intent(p))
+        v.describe_label(silence_label(p))
+        let hovered = v.hover_within(v.scope_id())
+        avatar(mut v, "face", p.display_name, p.user_id, 60.0, p.audio_level, is_talking(p), quiet || !settled, false)
+        if hovered && !p.is_self {
+            volume_slider(mut v, p, 68.0, false)
+        } else {
+            v.row("name_row", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, gap: 2.0, align: .Center }) { mut v =>
+                if quiet { symbol(mut v, "quiet", quiet_glyph(p), 9.5, red()) }
+                v.text("name", fit_label(mut v, person_name(p), name.font, SEAT_W - (if quiet { 24.0 } else { 6.0 })), name_st)
+            }
+        }
+    }
+}
+
+fn draw_stage(s: dante.model.AppSnapshot, size: ui.Size, mut v: ui.View<dante.model.UserIntent>) {
+    let plan = stage_plan(s)
+    call_band(s, size.w, mut v)
+    v.col("people", ui.Box { h: .Fixed { pt: plan.height }, pad: ui.Insets.xy(PAD, 0.0), gap: GAP }) { mut v =>
+        if plan.hero is .Some(main) {
+            draw_tile(s, main, plan.tile, "hero", mut v)
+            draw_strip(s, main, plan.tile.w, mut v)
+        } else {
+            let n = plan.seats.len()
+            for r in 0..(n + plan.columns - 1) / plan.columns {
+                v.row("tiles_${r}", ui.Box { h: .Fixed { pt: plan.tile.h }, gap: GAP, justify: .Center }) { mut v =>
+                    for at in r * plan.columns..std.num.min<u64>(n, (r + 1) * plan.columns) {
+                        draw_tile(s, plan.seats[at], plan.tile, "tile_${plan.seats[at]}", mut v)
+                    }
+                }
+            }
+            if plan.voices.len() > 0 { draw_voices(s, plan.voices, size.w - 2.0 * PAD, mut v) }
+        }
+    }
+    v.spacer("air", .Fill, .Fixed { pt: GAP - PAD * 0.5 })
+    draw_dock(s, size.w, mut v)
+}
+
+/// People without a camera, in one line under the pictures.
+priv fn draw_voices(s: dante.model.AppSnapshot, voices: [u64], width: f32, mut v: ui.View<dante.model.UserIntent>) {
+    let chip = v.style(ui.Style { hover_bg: .Some(raised_hover()), pressed_bg: .Some(raised_down()), ..card() })
+    let more = v.style(type_style(12.0, ui.FACE_MEDIUM, ink_2()))
+    let used: f32 = 0.0
+    v.row("voices", ui.Box { h: .Fixed { pt: CHIP_H }, gap: GAP, justify: .Center, align: .Center }) { mut v =>
+        for at in 0..voices.len() {
+            let p = s.call.participants[voices[at]]
+            let quiet = p.muted || p.local_muted
+            let name = type_style(12.0, ui.FACE_MEDIUM, if quiet { ink_3() } else { ink() })
+            let label = fit_label(mut v, person_name(p), name.font, 120.0)
+            // Wide enough for the volume slider that replaces the name under the pointer.
+            let text_w = std.num.max<f32>(v.measure_text(label, name.font), 44.0)
+            let full = text_w + 50.0 + (if quiet { 17.0 } else { 0.0 })
+            if used + full + 44.0 > width && at > 0 {
+                v.text("more", "+${voices.len() - at}", more)
+                break
+            }
+            used += full + GAP
+            let name_st = v.style(name)
+            v.row("voice_${voices[at]}", ui.Box { style: chip, w: .Hug, h: .Fill, gap: 7.0, align: .Center, pad: ui.Insets { left: 7.0, right: 12.0 } }) { mut v =>
+                v.on_click(silence_intent(p))
+                v.describe_label(silence_label(p))
+                let hovered = v.hover_within(v.scope_id())
+                avatar(mut v, "face", p.display_name, p.user_id, 24.0, p.audio_level, is_talking(p), quiet, false)
+                v.row("label", ui.Box { w: .Fixed { pt: text_w }, h: .Fill, align: .Center }) { mut v =>
+                    if hovered && !p.is_self { volume_slider(mut v, p, text_w, false) } else { v.text("name", label, name_st) }
+                }
+                if quiet { symbol(mut v, "quiet", quiet_glyph(p), 10.0, red()) }
+            }
+        }
+    }
+}
+
+/// Everyone who is not in the large picture.
+priv fn draw_strip(s: dante.model.AppSnapshot, main: u64, width: f32, mut v: ui.View<dante.model.UserIntent>) {
+    let n = s.call.participants.len()
+    let others = (n - 1).to_f32()
+    let w = std.num.min<f32>(135.0, std.f32.floor((width + GAP) / others - GAP))
+    v.row("strip", ui.Box { h: .Fixed { pt: STRIP_H }, gap: GAP, justify: .Center }) { mut v =>
+        for i in 0..n {
+            if i != main { draw_tile(s, i, ui.Size { w, h: STRIP_H }, "small_${i}", mut v) }
+        }
+    }
+}
+
+/// Controls that wait for the pointer. Fully transparent ones leave the accessibility tree, which
+/// would strand anyone using VoiceOver, so they rest at an opacity nobody can see.
+const UNSEEN: f32 = 0.01
+
+/// Overlay chips draw over live pixels, which sit above ordinary boxes.
+priv fn chip_style() -> ui.Style {
+    ui.Style { bg: .Some(smoke(0.62)), radius: 8.0, corners: .Squircle, overlay: true, blocks_input: false, frost: 0.9 }
+}
+
+priv fn draw_tile(s: dante.model.AppSnapshot, i: u64, size: ui.Size, key: str, mut v: ui.View<dante.model.UserIntent>) {
+    let p = s.call.participants[i]
+    let pinned = s.call.pinned_user_id == .Some(p.user_id.clone())
+    let large = size.w >= 200.0
+    let talking = is_talking(p)
+    let radius: f32 = if large { 14.0 } else { 11.0 }
+    // Metal clips images with circular arcs, so the tile and its ring use the same corners.
+    let tile = v.style(ui.Style { bg: .Some(raised()), radius, clip_children: true })
+    let glow = v.spring("${key}_glow", if talking { 1.0 } else { 0.0 }, motion.SNAP)
+    v.stack(key, ui.Box { style: tile, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
+        v.on_click(if pinned { .PinParticipant(.None) } else { .PinParticipant(.Some(p.user_id.clone())) })
+        v.describe_label(if pinned { "Show everyone" } else { "Focus on ${p.display_name}" })
+        let slot: Option<ui.ExternalSlot> = if p.has_live_video && p.video_slot > 0u32 { ui.ExternalSlot.new(p.video_slot) } else { .None }
+        match slot {
+            .Some(video) => {
+                let at = p.video_slot.to_u64()
+                let (src_w, src_h) = if at < 16u64 { (s.video_slot_w[at], s.video_slot_h[at]) } else { (0u32, 0u32) }
+                v.col("video_fit", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, align: .Center, justify: .Center }) { mut v =>
+                    v.image("video_frame", fit_video_size(size, src_w, src_h, !p.self_stream), ui.ImageId.external(video))
+                    v.describe_image("${p.display_name} video")
+                }
+            }
+            .None => {
+                v.col("face_wrap", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    avatar(mut v, "face", p.display_name, p.user_id, if large { 72.0 } else { 32.0 }, p.audio_level, false, p.muted, false)
+                    // Keep the face clear of the name beneath it.
+                    if !large { v.spacer("under", .Fill, .Fixed { pt: 16.0 }) }
+                }
+            }
+        }
+        if glow > 0.01 {
+            let ring = v.style(ui.Style { border: .Some(mint().with_alpha(glow)), border_w: 2.0, radius, overlay: true, blocks_input: false })
+            v.rect("ring", ui.Box { style: ring, h: .Fill })
+        }
+        if size.w >= 90.0 { draw_tile_labels(p, size, large, mut v) }
+    }
+}
+
+priv fn draw_tile_labels(p: dante.model.VoiceParticipant, size: ui.Size, large: bool, mut v: ui.View<dante.model.UserIntent>) {
+    let quiet = p.muted || p.local_muted
+    let chip = v.style(chip_style())
+    let label = type_style(if large { 12.0 } else { 10.5 }, ui.FACE_MEDIUM, ink())
+    let label_st = v.style(label)
+    let hidden = v.style(ui.Style { opacity: UNSEEN, hover_opacity: .Some(1.0), inherit_hover: true, group_opacity: false, ..chip_style() })
+    let edge: f32 = if large { 10.0 } else { 6.0 }
+    let chip_h: f32 = if large { 24.0 } else { 19.0 }
+    v.col("labels", ui.Box { h: .Fill, pad: ui.Insets.all(edge) }) { mut v =>
+        v.row("top", ui.Box { align: .Center }) { mut v =>
+            if p.self_stream && large {
+                v.row("sharing", ui.Box { style: chip, w: .Hug, h: .Fixed { pt: chip_h }, pad: ui.Insets { left: 6.0, right: 9.0 }, gap: 2.0, align: .Center }) { mut v =>
+                    symbol(mut v, "icon", "rectangle.on.rectangle", 10.0, mint())
+                    v.text("label", "Screen", label_st)
+                }
+            }
+            v.space()
+            if large && !p.is_self {
+                v.row("volume_chip", ui.Box { style: hidden, w: .Hug, h: .Fixed { pt: chip_h }, pad: ui.Insets { left: 4.0, right: 10.0 }, gap: 4.0, align: .Center }) { mut v =>
+                    icon_button(mut v, "silence", silence_label(p), if p.local_muted { "speaker.slash.fill" } else { "speaker.wave.2.fill" },
+                        square(20.0), 10.0, if p.local_muted { .Muted } else { .Plain }, .ToggleParticipantLocalMute(p.user_id.clone()))
+                    volume_slider(mut v, p, 80.0, true)
+                }
+            }
+        }
+        v.space()
+        v.row("bottom", ui.Box { align: .Center }) { mut v =>
+            v.row("name_chip", ui.Box { style: chip, w: .Hug, h: .Fixed { pt: chip_h }, pad: ui.Insets.xy(if large { 9.0 } else { 6.0 }, 0.0), gap: 3.0, align: .Center }) { mut v =>
+                let free = size.w - 2.0 * edge - 36.0
+                if quiet { symbol(mut v, "quiet", quiet_glyph(p), if large { 10.0 } else { 8.5 }, red()) }
+                v.text("name", fit_label(mut v, person_name(p), label.font, free), label_st)
+            }
+        }
+    }
+}
+
+/// Microphone, camera, screen and, with room for it, sound.
+fn media_controls(s: dante.model.AppSnapshot, with_sound: bool, mut v: ui.View<dante.model.UserIntent>) {
+    let c = s.call
+    let key = ui.Size { w: 44.0, h: 36.0 }
+    draw_mic_button(s, mut v)
+    icon_button(mut v, "camera", if c.self_video { "Turn camera off" } else { "Turn camera on" },
+        if c.self_video { "video.fill" } else { "video.slash.fill" }, key, 14.0, .Neutral, .ToggleCamera)
+    icon_button(mut v, "screen", if c.self_stream { "Sharing your screen" } else { "Share screen" }, "rectangle.on.rectangle", key, 14.0,
+        if c.self_stream { .Live } else { .Neutral }, .OpenSheet(.ScreenPicker))
+    if with_sound {
+        icon_button(mut v, "deafen", if c.self_deaf { "Undeafen" } else { "Deafen" },
+            if c.self_deaf { "speaker.slash.fill" } else { "headphones" }, key, 14.0, if c.self_deaf { .Muted } else { .Neutral }, .ToggleDeafen)
+    }
+}
+
+/// The microphone button is its own meter, so "can they hear me?" never needs a settings page.
+priv fn draw_mic_button(s: dante.model.AppSnapshot, mut v: ui.View<dante.model.UserIntent>) {
+    let muted = s.call.self_mute
+    let sending = s.call.is_transmitting(s.prefs)
+    let st = v.style(control(if muted { .Muted } else { .Neutral }, 11.0))
+    let level = ui.clamp01(s.call.local_mic_level)
+    v.row("mic", ui.Box { style: st, w: .Fixed { pt: 62.0 }, h: .Fixed { pt: 36.0 }, gap: 5.0, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(.ToggleMute)
+        v.describe_label(if muted { "Unmute" } else { "Mute" })
+        symbol(mut v, "sym", if muted { "mic.slash.fill" } else { "mic.fill" }, 14.0, if muted { red() } else { ink() })
+        if !muted {
+            v.canvas("level", ui.Size { w: 18.0, h: 14.0 }) { mut c, _ =>
+                for i in 0..4u64 {
+                    let x = 1.5 + i.to_f32() * 5.0
+                    let lit = level > 0.04 + i.to_f32() * 0.2
+                    let half = 1.0 + i.to_f32() * 1.5
+                    c.line(ui.canvas.Pt.new(x, 7.0 - half), ui.canvas.Pt.new(x, 7.0 + half), ui.canvas.StrokeStyle {
+                        width: 3.0, caps: ui.CAP_ROUND, ink: if lit && sending { mint() } else if lit { ink_2() } else { rgb(0x44444Cu32) }
+                    })
+                }
+            }
+            v.decorative()
+        }
+    }
+}
+
+/// Tools on the left, the call in the middle under the camera, the way out on the right.
+fn draw_dock(s: dante.model.AppSnapshot, width: f32, mut v: ui.View<dante.model.UserIntent>) {
+    let flank: ui.Sizing = .Fixed { pt: (width - 2.0 * PAD - 212.0) * 0.5 }
+    let sheet = s.active_sheet
+    v.row("dock", ui.Box { h: .Fixed { pt: DOCK_H }, pad: ui.Insets.xy(PAD, 0.0), align: .Center }) { mut v =>
+        v.row("tools", ui.Box { w: flank, gap: 2.0, align: .Center }) { mut v =>
+            icon_button(mut v, "command", "Commands and channels", "command", square(32.0), 13.0, .Plain, .OpenSheet(.Launcher))
+            icon_button(mut v, "settings", "Settings", "gearshape.fill", square(32.0), 13.0, if surface_of(s) is .Settings { .Neutral } else { .Plain },
+                .OpenSheet(if surface_of(s) is .Settings { sheet } else { .General }))
+            icon_button(mut v, "float", "Float the call", "pip.enter", square(32.0), 13.0, .Plain, .SetDrawerState(.PopOut))
+            if (surface_of(s) is .Stage) && s.call.participants.len() > 1 {
+                let spotlight = s.prefs.layout is .Spotlight
+                icon_button(mut v, "layout", if spotlight { "Show everyone" } else { "Follow the speaker" },
+                    if spotlight { "square.grid.2x2.fill" } else { "rectangle.inset.filled.and.person.filled" }, square(32.0), 13.0, .Plain,
+                    .SetStageLayout(if spotlight { .Grid } else { .Spotlight }))
+            }
+        }
+        v.row("media", ui.Box { w: .Fixed { pt: 212.0 }, gap: 6.0, align: .Center, justify: .Center }) { mut v => media_controls(s, true, mut v) }
+        v.row("exit", ui.Box { w: flank, align: .Center, justify: .End }) { mut v => text_button(mut v, "leave", "Leave", 36.0, .Danger, .LeaveCall) }
+    }
+}
+
+/// The call in a corner of the screen. Controls stay out of the picture until the pointer arrives.
+fn draw_floating(s: dante.model.AppSnapshot, size: ui.Size, mut v: ui.View<dante.model.UserIntent>) {
+    let pictures = video_seats(s).len() > 0
+    let reveal = ui.Style { opacity: if pictures { UNSEEN } else { 1.0 }, hover_opacity: .Some(1.0), inherit_hover: true, overlay: true, blocks_input: false }
+    let bar = v.style(ui.Style { bg: .Some(if pictures { smoke(0.72) } else { ui.Color.clear() }), radius: 14.0, corners: .Squircle, frost: if pictures { 0.9 } else { 0.0 }, ..reveal })
+    let corner = v.style(ui.Style { bg: .Some(if pictures { smoke(0.72) } else { ui.Color.clear() }), radius: 9.0, corners: .Squircle, ..reveal })
+    v.stack("floating_call", ui.Box.fill()) { mut v =>
+        v.on_click(.SetDrawerState(.Expanded))
+        v.describe_label("Open the call")
+        if pictures {
+            draw_tile_picture(s, spotlight_index(s), size, mut v)
+        } else {
+            v.row("faces", ui.Box { h: .Fixed { pt: 92.0 }, gap: 12.0, align: .Center, justify: .Center }) { mut v =>
+                for i in 0..std.num.min<u64>(s.call.participants.len(), 5) {
+                    let p = s.call.participants[i]
+                    avatar(mut v, "face_${i}", p.display_name, p.user_id, 44.0, p.audio_level, is_talking(p), p.muted || p.local_muted, false)
+                }
+            }
+        }
+        v.col("floating_controls", ui.Box { h: .Fill, pad: ui.Insets.all(10.0), align: .Center }) { mut v =>
+            v.row("top", ui.Box { justify: .End }) { mut v =>
+                v.row("dock_back", ui.Box { style: corner, w: .Hug }) { mut v =>
+                    icon_button(mut v, "expand", "Back to the menu bar", "pip.exit", square(28.0), 12.0, .Plain, .SetDrawerState(.Expanded))
+                }
+            }
+            v.space()
+            v.row("bar", ui.Box { style: bar, w: .Hug, pad: ui.Insets.all(4.0), gap: 6.0, align: .Center }) { mut v =>
+                media_controls(s, false, mut v)
+                icon_button(mut v, "leave", "Leave call", "phone.down.fill", ui.Size { w: 44.0, h: 36.0 }, 14.0, .Danger, .LeaveCall)
+            }
+        }
+    }
+}
+
+priv fn draw_tile_picture(s: dante.model.AppSnapshot, i: u64, size: ui.Size, mut v: ui.View<dante.model.UserIntent>) {
+    let p = s.call.participants[i]
+    let .Some(video) = ui.ExternalSlot.new(p.video_slot) else { return }
+    let at = p.video_slot.to_u64()
+    let (src_w, src_h) = if at < 16u64 { (s.video_slot_w[at], s.video_slot_h[at]) } else { (0u32, 0u32) }
+    v.col("picture", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, align: .Center, justify: .Center }) { mut v =>
+        v.image("video_frame", fit_video_size(size, src_w, src_h, !p.self_stream), ui.ImageId.external(video))
+        v.describe_image("${p.display_name} video")
+    }
+}

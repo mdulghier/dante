@@ -1,0 +1,168 @@
+namespace dante.mac
+
+/// Half-width of the notch hover activation strip around `notch.center_x` (logical points).
+pub const HOVER_ZONE_HALF_WIDTH: f32 = 140.0
+
+/// Height of the top-of-screen hover activation strip (logical points).
+pub const HOVER_ZONE_TOP_HEIGHT: f32 = 14.0
+
+/// Extra margin around the expanded panel rect before exit hysteresis starts (logical points).
+pub const HOVER_EXIT_MARGIN: f32 = 24.0
+
+/// Dwell time inside the notch activation strip before triggering `.Reveal` (milliseconds).
+pub const HOVER_DWELL_MS: u64 = 140u64
+
+/// Hysteresis time outside the panel + margin before triggering `.Collapse` (milliseconds).
+pub const HOVER_EXIT_HYSTERESIS_MS: u64 = 340u64
+
+/// Transition emitted by `HoverDetector.update`.
+@derive(Copy, Eq, Show)
+pub enum HoverAction {
+    None
+    Reveal
+    Collapse
+}
+
+/// Pure dwell + exit-hysteresis state machine for notch hover-reveal.
+@derive(Copy, Eq, Show)
+pub struct HoverDetector {
+    pub dwell_ms: u64 = HOVER_DWELL_MS
+    pub exit_hysteresis_ms: u64 = HOVER_EXIT_HYSTERESIS_MS
+    pub zone_half_w: f32 = HOVER_ZONE_HALF_WIDTH
+    pub zone_top_h: f32 = HOVER_ZONE_TOP_HEIGHT
+    pub exit_margin: f32 = HOVER_EXIT_MARGIN
+    priv dwell_start_ms: Option<u64> = .None
+    priv exit_start_ms: Option<u64> = .None
+}
+
+pub fn HoverDetector.new() -> HoverDetector {
+    HoverDetector {}
+}
+
+pub fn HoverDetector.reset(mut d: HoverDetector) {
+    d.dwell_start_ms = .None
+    d.exit_start_ms = .None
+}
+
+/// Top-edge hover activation strip (`notch.center_x +/- zone_half_w`, top `zone_top_h` of screen).
+pub fn HoverDetector.activation_zone(d: HoverDetector, notch: NotchMetrics) -> ScreenRect {
+    let frame_top = notch.frame.y + notch.frame.h
+    ScreenRect {
+        x: notch.center_x - d.zone_half_w
+        y: frame_top - d.zone_top_h
+        w: d.zone_half_w * 2.0
+        h: d.zone_top_h
+    }
+}
+
+priv fn inside_keep_open_zone(
+    d: HoverDetector,
+    px: f32,
+    py: f32,
+    notch: NotchMetrics,
+    panel_rect: ScreenRect,
+) -> bool {
+    let padded = panel_rect.inflated(d.exit_margin)
+    if padded.contains(px, py) {
+        return true
+    }
+    let zone = d.activation_zone(notch)
+    if zone.contains(px, py) {
+        return true
+    }
+    // Bridge the strip between the top of the panel and the very top of the screen so moving
+    // straight down from the notch into the drawer never starts an exit timer.
+    let frame_top = notch.frame.y + notch.frame.h
+    px >= padded.x && px <= padded.x + padded.w && py >= padded.y && py <= frame_top
+}
+
+/// Step the hover state machine with current pointer coordinates and timestamp in milliseconds.
+/// When `interaction_locked` is true (e.g., an active sheet or text input), never emits `.Collapse`.
+pub fn HoverDetector.update(
+    mut d: HoverDetector,
+    mouse_x: f32,
+    mouse_y: f32,
+    notch: NotchMetrics,
+    panel_rect: ScreenRect,
+    drawer_open: bool,
+    hover_enabled: bool,
+    interaction_locked: bool,
+    now_ms: u64,
+) -> HoverAction {
+    if !hover_enabled {
+        d.reset()
+        return .None
+    }
+
+    if !drawer_open {
+        d.exit_start_ms = .None
+        let zone = d.activation_zone(notch)
+        if zone.contains(mouse_x, mouse_y) {
+            match d.dwell_start_ms {
+                .None => {
+                    if d.dwell_ms == 0u64 {
+                        return .Reveal
+                    }
+                    d.dwell_start_ms = .Some(now_ms)
+                    return .None
+                }
+                .Some(t0) => {
+                    if now_ms >= t0 && (now_ms - t0) >= d.dwell_ms {
+                        d.dwell_start_ms = .None
+                        return .Reveal
+                    }
+                    return .None
+                }
+            }
+        } else {
+            d.dwell_start_ms = .None
+            return .None
+        }
+    }
+
+    // Drawer is currently open.
+    d.dwell_start_ms = .None
+    if interaction_locked {
+        d.exit_start_ms = .None
+        return .None
+    }
+
+    if inside_keep_open_zone(d, mouse_x, mouse_y, notch, panel_rect) {
+        d.exit_start_ms = .None
+        return .None
+    }
+
+    match d.exit_start_ms {
+        .None => {
+            if d.exit_hysteresis_ms == 0u64 {
+                return .Collapse
+            }
+            d.exit_start_ms = .Some(now_ms)
+            .None
+        }
+        .Some(t0) => {
+            if now_ms >= t0 && (now_ms - t0) >= d.exit_hysteresis_ms {
+                d.exit_start_ms = .None
+                .Collapse
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+pub extern service NsEventSys {
+    @objc_class("NSEvent")
+    fn nsevent_cls() -> objc.ObjcClass
+    @objc("mouseLocation")
+    fn mouse_location(cls: objc.ObjcClass) -> objc.CgPoint
+}
+
+/// Query the global macOS pointer position in AppKit screen coordinates (`NSEvent.mouseLocation`).
+pub fn mouse_location() -> (f32, f32) needs { NsEventSys } {
+    if std.os.target_os() != 1u8 {
+        return (0.0, 0.0)
+    }
+    let pt: objc.CgPoint = NsEventSys.mouse_location(NsEventSys.nsevent_cls())
+    (pt.x.to_f32(), pt.y.to_f32())
+}

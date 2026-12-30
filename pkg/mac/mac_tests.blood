@@ -1,0 +1,490 @@
+namespace dante.mac
+
+priv fn approx(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn make_mbp_notch_display() -> ui.DisplayMetrics {
+    ui.DisplayMetrics {
+        frame: std.simd.f32x4.from_array([0.0, 0.0, 1512.0, 982.0])
+        visible: std.simd.f32x4.from_array([0.0, 48.0, 1512.0, 896.0])
+        safe_insets: std.simd.f32x4.from_array([0.0, 38.0, 0.0, 0.0])
+        aux_top_left_w: 640.0
+        aux_top_right_w: 640.0
+        scale: 2.0
+        flags: ui.DISPLAY_HAS_NOTCH | ui.DISPLAY_IS_PRIMARY
+    }
+}
+
+priv fn make_4k_display() -> ui.DisplayMetrics {
+    ui.DisplayMetrics {
+        frame: std.simd.f32x4.from_array([0.0, 0.0, 2560.0, 1440.0])
+        visible: std.simd.f32x4.from_array([0.0, 0.0, 2560.0, 1415.0])
+        safe_insets: std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+        aux_top_left_w: 0.0
+        aux_top_right_w: 0.0
+        scale: 2.0
+        flags: ui.DISPLAY_IS_PRIMARY
+    }
+}
+
+priv fn make_negative_secondary_display() -> ui.DisplayMetrics {
+    ui.DisplayMetrics {
+        frame: std.simd.f32x4.from_array([-1920.0, 0.0, 1920.0, 1080.0])
+        visible: std.simd.f32x4.from_array([-1920.0, 0.0, 1920.0, 1055.0])
+        safe_insets: std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+        aux_top_left_w: 0.0
+        aux_top_right_w: 0.0
+        scale: 1.0
+        flags: 0u32
+    }
+}
+
+priv const COMPACT: ui.Size = ui.Size { w: 440.0, h: 148.0 }
+priv const EXPANDED: ui.Size = ui.Size { w: 720.0, h: 540.0 }
+priv const FLOATING: ui.Size = ui.Size { w: 540.0, h: 380.0 }
+
+test "geometry: notched MacBook Pro metrics and drawer target rects" {
+    let notch = notch_from_display(make_mbp_notch_display())
+    assert notch.has_notch
+    assert approx(notch.notch_left, 640.0, 0.001)
+    assert approx(notch.notch_right, 872.0, 0.001)
+    assert approx(notch.notch_w, 232.0, 0.001)
+    assert approx(notch.notch_h, 38.0, 0.001)
+    assert approx(notch.center_x, 756.0, 0.001)
+    assert approx(notch.top_edge, 982.0, 0.001)
+    assert approx(notch.scale, 2.0, 0.001)
+
+    // Collapsed while in call: sleek pill wrapping the notch at physical top_edge.
+    let pill = target_rect(notch, .Collapsed, ui.Size { w: 412.0, h: 38.0 })
+    assert pill.visible
+    assert pill.pinned_top
+    assert approx(pill.w, 412.0, 0.001)
+    assert approx(pill.h, 38.0, 0.001)
+    assert approx(pill.x + pill.w * 0.5, 756.0, 0.001)
+    assert approx(pill.y + pill.h, notch.top_edge, 0.001)
+
+    // Collapsed while idle: stays visible as a sleek hardware-notch pill with content_alpha = 1.0.
+    let idle = target_rect(notch, .Collapsed, ui.Size { w: 328.0, h: 38.0 })
+    assert idle.visible
+    assert idle.pinned_top
+    assert approx(idle.w, 328.0, 0.001)
+    assert approx(idle.h, 38.0, 0.001)
+    assert approx(idle.content_alpha, 1.0, 0.001)
+    assert approx(idle.x + idle.w * 0.5, 756.0, 0.001)
+    assert approx(idle.y + idle.h, notch.top_edge, 0.001)
+
+    // Compact: 440x148 centered on notch and pinned to physical top edge.
+    let compact = target_rect(notch, .Compact, COMPACT)
+    assert compact.visible && compact.pinned_top
+    assert approx(compact.w, 440.0, 0.001) && approx(compact.h, 148.0, 0.001)
+    assert approx(compact.x + compact.w * 0.5, 756.0, 0.001)
+    assert approx(compact.y + compact.h, notch.top_edge, 0.001)
+
+    // Expanded: 720x540 centered on notch and top-pinned.
+    let expanded = target_rect(notch, .Expanded, EXPANDED)
+    assert expanded.visible && expanded.pinned_top
+    assert approx(expanded.w, 720.0, 0.001) && approx(expanded.h, 540.0, 0.001)
+    assert approx(expanded.x + expanded.w * 0.5, 756.0, 0.001)
+    assert approx(expanded.y + expanded.h, notch.top_edge, 0.001)
+
+    // PopOut: 540x380 inset at top-right of visible frame (below menu bar).
+    let popout = target_rect(notch, .PopOut, FLOATING)
+    assert popout.visible && !popout.pinned_top
+    assert approx(popout.w, 540.0, 0.001) && approx(popout.h, 380.0, 0.001)
+    assert approx(popout.x, 1512.0 - 540.0 - POPOUT_INSET, 0.001)
+    assert approx(popout.y, 944.0 - 380.0 - POPOUT_INSET, 0.001)
+}
+
+test "geometry: non-notch 4K display sits inside the macOS menu bar band" {
+    let notch = notch_from_display(make_4k_display())
+    assert !notch.has_notch
+    assert approx(notch.notch_w, 0.0, 0.001)
+    // 1440 - 1415 = 25pt macOS menu bar height
+    assert approx(notch.notch_h, 25.0, 0.001)
+    assert approx(notch.center_x, 1280.0, 0.001)
+    assert approx(notch.top_edge, 1440.0, 0.001)
+
+    // In-call collapsed pill sits vertically centered inside the 25pt menu bar (23pt tall: y=1416..1439).
+    let pill = target_rect(notch, .Collapsed, ui.Size { w: 320.0, h: 23.0 })
+    assert pill.visible
+    assert pill.pinned_top
+    assert approx(pill.w, 320.0, 0.001)
+    assert approx(pill.h, 23.0, 0.001)
+    assert approx(pill.content_alpha, 1.0, 0.001)
+    assert approx(pill.x + pill.w * 0.5, 1280.0, 0.001)
+    assert pill.y >= 1415.0 && pill.y + pill.h <= 1440.0
+
+    // Non-notch collapsed while idle: compact 164x23 pill centered inside the menu bar.
+    let idle = target_rect(notch, .Collapsed, ui.Size { w: 196.0, h: 23.0 })
+    assert idle.visible
+    assert idle.pinned_top
+    assert approx(idle.w, 196.0, 0.001)
+    assert approx(idle.h, 23.0, 0.001)
+    assert approx(idle.content_alpha, 1.0, 0.001)
+    assert approx(idle.x + idle.w * 0.5, 1280.0, 0.001)
+    assert idle.y >= 1415.0 && idle.y + idle.h <= 1440.0
+
+    let expanded = target_rect(notch, .Expanded, EXPANDED)
+    assert approx(expanded.x, 1280.0 - 360.0, 0.001)
+    // An open panel floats below the 25pt menu bar instead of covering it.
+    assert approx(expanded.y + expanded.h, 1440.0 - 25.0 - ISLAND_GAP, 0.001)
+}
+
+test "geometry: secondary monitor with negative frame_x=-1920 centers and pins cleanly" {
+    let notch = notch_from_display(make_negative_secondary_display())
+    assert !notch.has_notch
+    assert approx(notch.center_x, -960.0, 0.001)
+    assert approx(notch.top_edge, 1080.0, 0.001)
+
+    let compact = target_rect(notch, .Compact, COMPACT)
+    assert compact.visible
+    assert approx(compact.x, -960.0 - 220.0, 0.001)
+    assert approx(compact.y, 1080.0 - 25.0 - ISLAND_GAP - 148.0, 0.001)
+    assert approx(compact.x + compact.w * 0.5, -960.0, 0.001)
+    assert approx(compact.y + compact.h, 1080.0 - 25.0 - ISLAND_GAP, 0.001)
+    assert compact.x >= -1920.0 && compact.x + compact.w <= 0.0
+
+    let popout = target_rect(notch, .PopOut, FLOATING)
+    assert popout.visible
+    assert approx(popout.x, 0.0 - 540.0 - POPOUT_INSET, 0.001)
+    assert approx(popout.y, 1055.0 - 380.0 - POPOUT_INSET, 0.001)
+    assert popout.x >= -1920.0 && popout.x + popout.w <= 0.0
+}
+
+test "spring: Compact -> Expanded converges cleanly and preserves top edge on every step" {
+    let notch = notch_from_display(make_mbp_notch_display())
+    let compact = target_rect(notch, .Compact, COMPACT)
+    let expanded = target_rect(notch, .Expanded, EXPANDED)
+
+    let anim = NotchAnimator.new(compact, 0u64)
+    let f0 = anim.sample(0u64)
+    assert !f0.animating && f0.visible
+    assert approx(f0.w, 440.0, 0.001) && approx(f0.h, 148.0, 0.001)
+    assert approx(f0.y + f0.h, notch.top_edge, 0.001)
+
+    anim.set_target(expanded, 0u64, false)
+    assert anim.is_animating()
+
+    let saw_intermediate = false
+    let step_ns: u64 = 8_333_333u64
+    let settled_frame = f0
+    for i in 1u64..180u64 {
+        let now = i * step_ns
+        let f = anim.sample(now)
+        assert f.visible
+        // Exact top-edge pinning on every intermediate step.
+        assert approx(f.y + f.h, notch.top_edge, 0.001)
+        // Exact horizontal notch centering on every intermediate step.
+        assert approx(f.x + f.w * 0.5, notch.center_x, 0.001)
+        if f.animating && f.h > 160.0 && f.h < 520.0 {
+            saw_intermediate = true
+        }
+        settled_frame = f
+    }
+
+    assert saw_intermediate
+    assert !settled_frame.animating
+    assert approx(settled_frame.w, expanded.w, 0.001)
+    assert approx(settled_frame.h, expanded.h, 0.001)
+    assert approx(settled_frame.x, expanded.x, 0.001)
+    assert approx(settled_frame.y, expanded.y, 0.001)
+}
+
+test "spring: mid-flight retargeting preserves continuity without jumping" {
+    let notch = notch_from_display(make_mbp_notch_display())
+    let compact = target_rect(notch, .Compact, COMPACT)
+    let expanded = target_rect(notch, .Expanded, EXPANDED)
+
+    let anim = NotchAnimator.new(compact, 0u64)
+    anim.set_target(expanded, 0u64, false)
+
+    // Advance 90 ms into expansion.
+    let t_turn: u64 = 90_000_000u64
+    let before = anim.sample(t_turn)
+    assert before.animating
+    assert before.h > compact.h && before.h < expanded.h
+
+    // Retarget back to Compact mid-flight.
+    anim.set_target(compact, t_turn, false)
+    let right_after = anim.sample(t_turn)
+    // Position must be continuous at the retarget instant.
+    assert approx(right_after.h, before.h, 0.01)
+    assert approx(right_after.w, before.w, 0.01)
+    assert approx(right_after.y + right_after.h, notch.top_edge, 0.001)
+
+    // Eventually settles cleanly back to Compact.
+    let done = anim.sample(t_turn + 2_000_000_000u64)
+    assert !done.animating
+    assert approx(done.w, compact.w, 0.001)
+    assert approx(done.h, compact.h, 0.001)
+    assert approx(done.y + done.h, notch.top_edge, 0.001)
+}
+
+test "spring: Expanded -> Collapsed (!in_call) stays visible as a pill and hidden targets settle cleanly" {
+    let notch = notch_from_display(make_mbp_notch_display())
+    let expanded = target_rect(notch, .Expanded, EXPANDED)
+    let collapsed = target_rect(notch, .Collapsed, ui.Size { w: 328.0, h: 38.0 })
+    assert collapsed.visible
+    assert approx(collapsed.content_alpha, 1.0, 0.001)
+
+    let anim = NotchAnimator.new(expanded, 0u64)
+    anim.set_target(collapsed, 0u64, false)
+    assert anim.is_animating()
+    assert anim.is_visible()
+
+    // Early and mid-collapse frames stay visible and pinned to top edge.
+    let f_early = anim.sample(50_000_000u64)
+    assert f_early.animating
+    assert f_early.visible
+    assert approx(f_early.y + f_early.h, notch.top_edge, 0.001)
+    assert f_early.h < expanded.h && f_early.h >= collapsed.h
+
+    // Settled collapsed idle state remains visible with full alpha.
+    let f_pill = anim.sample(2_000_000_000u64)
+    assert !f_pill.animating
+    assert f_pill.visible
+    assert approx(f_pill.w, collapsed.w, 0.001)
+    assert approx(f_pill.h, collapsed.h, 0.001)
+    assert approx(f_pill.content_alpha, 1.0, 0.001)
+    assert approx(f_pill.y + f_pill.h, notch.top_edge, 0.001)
+
+    // Explicit hidden target still stays visible until settled, then flips visible = false.
+    let hidden = PanelTarget {
+        x: collapsed.x
+        y: collapsed.y
+        w: collapsed.w
+        h: collapsed.h
+        top_edge: collapsed.top_edge
+        pinned_top: true
+        visible: false
+        content_alpha: 0.0
+    }
+    anim.set_target(expanded, 2_100_000_000u64, true)
+    anim.set_target(hidden, 2_100_000_000u64, false)
+    let f_mid = anim.sample(2_200_000_000u64)
+    assert f_mid.animating
+    assert f_mid.visible
+    assert approx(f_mid.y + f_mid.h, notch.top_edge, 0.001)
+
+    let f_done = anim.sample(4_100_000_000u64)
+    assert !f_done.animating
+    assert !f_done.visible
+    assert approx(f_done.h, hidden.h, 0.001)
+    assert approx(f_done.content_alpha, 0.0, 0.001)
+    assert approx(f_done.y + f_done.h, notch.top_edge, 0.001)
+
+    // reduce_motion snaps immediately.
+    anim.set_target(expanded, 4_200_000_000u64, true)
+    let f_snap = anim.sample(4_200_000_000u64)
+    assert !f_snap.animating && f_snap.visible
+    assert approx(f_snap.w, expanded.w, 0.001) && approx(f_snap.h, expanded.h, 0.001)
+}
+
+test "hover: dwell threshold (<140ms vs >=140ms) and exit hysteresis (<340ms vs >=340ms)" {
+    let notch = notch_from_display(make_mbp_notch_display())
+    let panel = target_rect(notch, .Expanded, EXPANDED).rect()
+    let hd = HoverDetector.new()
+
+    // Pointer inside notch activation zone (center_x = 756, top 14pt of 982 = 968..982).
+    let in_x = notch.center_x
+    let in_y = 975.0
+    let out_x = 100.0
+    let out_y = 100.0
+
+    // Brief pass (<140ms) must NOT reveal.
+    assert hd.update(in_x, in_y, notch, panel, false, true, false, 1000u64) == .None
+    assert hd.update(in_x, in_y, notch, panel, false, true, false, 1100u64) == .None
+    assert hd.update(out_x, out_y, notch, panel, false, true, false, 1130u64) == .None
+    assert hd.update(in_x, in_y, notch, panel, false, true, false, 1200u64) == .None
+
+    // Sustained hover (>=140ms) reveals.
+    assert hd.update(in_x, in_y, notch, panel, false, true, false, 1339u64) == .None
+    assert hd.update(in_x, in_y, notch, panel, false, true, false, 1340u64) == .Reveal
+
+    // While drawer is open, brief dip outside (<340ms) stays open.
+    assert hd.update(out_x, out_y, notch, panel, true, true, false, 2000u64) == .None
+    assert hd.update(out_x, out_y, notch, panel, true, true, false, 2300u64) == .None
+    // Moving back inside the 24pt margin cancels the exit timer.
+    assert hd.update(panel.x - 12.0, panel.y + 100.0, notch, panel, true, true, false, 2330u64) == .None
+    // Moving outside again starts a fresh 340ms hysteresis timer.
+    assert hd.update(out_x, out_y, notch, panel, true, true, false, 2400u64) == .None
+    assert hd.update(out_x, out_y, notch, panel, true, true, false, 2739u64) == .None
+    assert hd.update(out_x, out_y, notch, panel, true, true, false, 2740u64) == .Collapse
+
+    // Never collapses while user is interacting with a sheet/input.
+    assert hd.update(out_x, out_y, notch, panel, true, true, true, 3000u64) == .None
+    assert hd.update(out_x, out_y, notch, panel, true, true, true, 5000u64) == .None
+
+    // Hover disabled emits nothing.
+    assert hd.update(in_x, in_y, notch, panel, false, false, false, 6000u64) == .None
+    assert hd.update(in_x, in_y, notch, panel, false, false, false, 7000u64) == .None
+}
+
+test "status badge spec and PTT hotkey mapping" {
+    let idle = status_badge_spec(false, false, false, 0u32)
+    assert idle.symbol_name == "waveform.circle.fill"
+    assert idle.title == ""
+    assert idle.tooltip == "Dante — Discord Voice & Video"
+
+    let active = status_badge_spec(true, false, false, 3u32)
+    assert active.symbol_name == "waveform"
+    assert active.title == " 3"
+
+    let muted = status_badge_spec(true, true, false, 2u32)
+    assert muted.symbol_name == "mic.slash.fill"
+    assert muted.title == " 2"
+
+    let video = status_badge_spec(true, false, true, 4u32)
+    assert video.symbol_name == "video.fill"
+    assert video.title == " 4"
+
+    let chord = PttChord.default()
+    assert chord.key_code == KVK_SPACE
+    assert chord.modifiers == CARBON_OPTION_KEY
+    assert ptt_wake_code_for_event_kind(K_EVENT_HOT_KEY_PRESSED) == .Some(WAKE_PTT_PRESSED)
+    assert ptt_wake_code_for_event_kind(K_EVENT_HOT_KEY_RELEASED) == .Some(WAKE_PTT_RELEASED)
+    assert ptt_wake_code_for_event_kind(99u32) is Option.None
+    assert pack_hotkey_id(DANTE_HOTKEY_SIGNATURE, 1u32) == (0x444E5445u64 | (1u64 << 32u64))
+}
+
+test "macOS mouse_location returns finite coordinates" {
+    provide { NsEventSys } {
+        let (mx, my) = mouse_location()
+        assert std.f32.is_finite(mx) && std.f32.is_finite(my)
+    }
+}
+
+test "geometry: asymmetric notch ears and tiny display clamping" {
+    let asym = ui.DisplayMetrics {
+        frame: std.simd.f32x4.from_array([0.0, 0.0, 1600.0, 1000.0])
+        visible: std.simd.f32x4.from_array([0.0, 40.0, 1600.0, 920.0])
+        safe_insets: std.simd.f32x4.from_array([0.0, 40.0, 0.0, 0.0])
+        aux_top_left_w: 600.0
+        aux_top_right_w: 760.0
+        scale: 2.0
+        flags: ui.DISPLAY_HAS_NOTCH
+    }
+    let notch = notch_from_display(asym)
+    assert notch.has_notch
+    assert approx(notch.notch_left, 600.0, 0.001)
+    assert approx(notch.notch_right, 840.0, 0.001)
+    assert approx(notch.notch_w, 240.0, 0.001)
+    assert approx(notch.center_x, 720.0, 0.001)
+    assert approx(notch.top_edge, 1000.0, 0.001)
+
+    // Tiny display smaller than Expanded (720x540) clamps cleanly inside display frame bounds.
+    let tiny = ui.DisplayMetrics {
+        frame: std.simd.f32x4.from_array([0.0, 0.0, 640.0, 480.0])
+        visible: std.simd.f32x4.from_array([0.0, 0.0, 640.0, 456.0])
+        safe_insets: std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+        aux_top_left_w: 0.0
+        aux_top_right_w: 0.0
+        scale: 1.0
+        flags: 0u32
+    }
+    let tiny_notch = notch_from_display(tiny)
+    let exp = target_rect(tiny_notch, .Expanded, EXPANDED)
+    assert exp.visible
+    assert exp.x >= 0.0 && exp.x + exp.w <= 640.0
+    assert exp.y >= 0.0 && exp.y + exp.h <= 480.0
+    assert approx(exp.w, 640.0, 0.001)
+    assert approx(exp.h, 480.0, 0.001)
+}
+
+test "spring: PopOut glide and rapid 3-way mid-flight retargeting" {
+    let notch = notch_from_display(make_mbp_notch_display())
+    let compact = target_rect(notch, .Compact, COMPACT)
+    let expanded = target_rect(notch, .Expanded, EXPANDED)
+    let popout = target_rect(notch, .PopOut, FLOATING)
+
+    let anim = NotchAnimator.new(compact, 0u64)
+    anim.set_target(expanded, 0u64, false)
+    let t1: u64 = 60_000_000u64
+    let f1 = anim.sample(t1)
+    anim.set_target(compact, t1, false)
+    let t2: u64 = 120_000_000u64
+    let f2 = anim.sample(t2)
+    assert approx(f1.y + f1.h, notch.top_edge, 0.001)
+    assert approx(f2.y + f2.h, notch.top_edge, 0.001)
+
+    // Now glide out to PopOut.
+    anim.set_target(popout, t2, false)
+    let mid = anim.sample(t2 + 120_000_000u64)
+    assert mid.animating && mid.visible
+    assert mid.x > f2.x && mid.x < popout.x + 20.0
+    let done = anim.sample(t2 + 2_500_000_000u64)
+    assert !done.animating && done.visible
+    assert approx(done.x, popout.x, 0.001) && approx(done.y, popout.y, 0.001)
+    assert approx(done.w, popout.w, 0.001) && approx(done.h, popout.h, 0.001)
+}
+
+test "hover: sliding straight down from notch into panel does not collapse" {
+    let notch = notch_from_display(make_mbp_notch_display())
+    let panel = target_rect(notch, .Compact, COMPACT).rect()
+    let hd = HoverDetector.new()
+
+    // Cursor sits in the menu-bar/notch bridge between panel top (944) and screen top (982).
+    assert hd.update(notch.center_x, 960.0, notch, panel, true, true, false, 1000u64) == .None
+    assert hd.update(notch.center_x, 960.0, notch, panel, true, true, false, 2000u64) == .None
+    // And inside the panel itself.
+    assert hd.update(notch.center_x, panel.y + 40.0, notch, panel, true, true, false, 3000u64) == .None
+}
+
+test "macOS DanteStatusTarget class registration and PTT callback safety" {
+    if std.os.target_os() == 1u8 {
+        assert dante_ptt_hotkey_cb(.None, .None, .None) == -9874i32
+        // Dropped std.hot handle must safely return eventNotHandledErr without trapping.
+        let dropped_box = std.hot.box_new_shared<i32>(-1i32)
+        assert std.hot.try_box_drop<i32>(dropped_box)
+        provide { std.Unsafe } {
+            let fake_ev = Option.Some(std.ffi.Ptr.from_raw<u8>(1u64))
+            let stale_ud = Option.Some(std.ffi.Ptr.from_raw<u8>(dropped_box))
+            assert dante_ptt_hotkey_cb(.None, fake_ev, stale_ud) == -9874i32
+        }
+
+        provide {
+            objc.Runtime,
+            objc.TryRuntime,
+            objc.ArcRuntime,
+            objc.DarwinArc,
+            objc.DarwinAutoreleasePool,
+            objc.ClassRuntime,
+            StatusBarSys,
+            std.Unsafe,
+        } {
+            let sel = objc.Runtime.sel_register(std.ffi.cstr_static("onStatusClick:"))
+            dante_status_item_click(std.ffi.Ptr.null<u8>(), sel, .None)
+            let cls_opt = ensure_status_target_class()
+            match cls_opt {
+                .Some(cls) => {
+                    assert objc.class_name(cls) == "DanteStatusTarget"
+                    let obj = StatusBarSys.new_obj(cls)
+                    let iv_ok = match objc.class_ivar(cls, "_wakeFd") {
+                        .Some(iv) => objc.with_id<objc.AnyObj, bool>(obj, |tid: objc.Id<objc.AnyObj>| -> bool {
+                            objc.ivar_set<i32, objc.AnyObj>(tid, iv, 42i32)
+                            objc.ivar_get<i32, objc.AnyObj>(tid, iv) == 42i32
+                        })
+                        .None => false
+                    }
+                    assert iv_ok
+                    objc.release<objc.AnyObj>(move obj)
+                }
+                .None => assert false
+            }
+        }
+    }
+}
+
+test "geometry: a notch of unknown width still gets room" {
+    let dm = make_mbp_notch_display()
+    dm.aux_top_left_w = 0.0
+    dm.aux_top_right_w = 0.0
+    let notch = notch_from_display(dm)
+    assert notch.has_notch
+    assert approx(notch.notch_w, DEFAULT_NOTCH_WIDTH, 0.001)
+    assert approx(notch.center_x, 756.0, 0.001)
+    assert approx(notch.notch_left, 656.0, 0.001) && approx(notch.notch_right, 856.0, 0.001)
+    // Without a notch there is nothing to leave room for.
+    assert notch_from_display(make_4k_display()).notch_w == 0.0
+}

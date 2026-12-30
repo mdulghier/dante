@@ -1,0 +1,72 @@
+namespace dante.ports
+
+/// Error raised by persistent token storage (macOS Keychain or memory mock).
+@derive(Eq, Show)
+pub struct StoreError {
+    pub message: str
+}
+
+/// Error raised by Discord REST or Gateway networking.
+@derive(Eq, Show)
+pub struct NetError {
+    pub status: u16 = 0
+    pub message: str
+}
+
+/// Error raised by audio or video media subsystems.
+@derive(Eq, Show)
+pub struct MediaError {
+    pub message: str
+}
+
+/// Error raised by DAVE / transport cryptographic operations.
+@derive(Eq, Show)
+pub struct CryptoError {
+    pub message: str
+}
+
+/// Stored credential bundle (token kept redacted in logs/debug).
+pub struct StoredCredential {
+    pub token: std.Redacted<str>
+    pub kind: dante.model.TokenKind
+}
+
+/// Secure credential persistence seam (backed by macOS Keychain via `ui.desktop.CredentialHost`).
+pub service TokenStore {
+    fn save(cred: StoredCredential) fails { StoreError }
+    fn load() -> Option<StoredCredential> fails { StoreError }
+    fn clear() fails { StoreError }
+}
+
+/// Discord REST v10 query seam for voice/video discovery.
+pub service DiscordRest {
+    fn fetch_me(token: str, kind: dante.model.TokenKind) -> dante.model.AccountUser fails { NetError }
+    fn fetch_guilds(token: str, kind: dante.model.TokenKind) -> Vec<dante.model.GuildInfo> fails { NetError }
+    fn fetch_guild_voice_channels(token: str, kind: dante.model.TokenKind, guild_id: str, guild_name: str) -> Vec<dante.model.VoiceChannelInfo> fails { NetError }
+    fn fetch_dm_channels(token: str, kind: dante.model.TokenKind) -> Vec<dante.model.VoiceChannelInfo> fails { NetError }
+}
+
+/// Audio engine control seam (VoiceProcessingIO + Opus + mixer + SFX chimes).
+pub service AudioControl {
+    fn list_devices() -> (Vec<dante.model.AudioDeviceInfo>, Vec<dante.model.AudioDeviceInfo>) fails { MediaError }
+    fn play_chime(kind: dante.model.ChimeKind) fails { MediaError }
+}
+
+/// Video capture/codec discovery seam (AVFoundation + ScreenCaptureKit + VideoToolbox).
+pub service VideoControl {
+    fn list_cameras() -> Vec<dante.model.CameraDeviceInfo> fails { MediaError }
+    fn list_capture_sources() -> Vec<dante.model.CaptureSourceInfo> fails { MediaError }
+}
+
+/// Media kind for DAVE end-to-end frame encryption.
+@derive(Copy, Eq, Show)
+pub enum DaveMediaType {
+    OpusAudio
+    H264Video
+}
+
+/// DAVE end-to-end encryption service contract.
+pub service DaveCrypto {
+    fn encrypt_frame(media: DaveMediaType, plain: [u8]) -> Vec<u8> fails { CryptoError }
+    fn decrypt_frame(sender_user_id: u64, media: DaveMediaType, encrypted: [u8]) -> Vec<u8> fails { CryptoError }
+}

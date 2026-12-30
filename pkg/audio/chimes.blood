@@ -1,0 +1,126 @@
+namespace dante.audio
+
+/// 48 kHz interleaved stereo PCM for all 7 call chimes: one felt marimba note, played as seven gestures.
+pub struct ChimeBank {
+    pub join_pcm: Vec<f32>
+    pub leave_pcm: Vec<f32>
+    pub mute_pcm: Vec<f32>
+    pub unmute_pcm: Vec<f32>
+    pub deafen_pcm: Vec<f32>
+    pub undeafen_pcm: Vec<f32>
+    pub ring_pcm: Vec<f32>
+}
+
+/// Decode one of the recordings in `recordings.blood`. They are mastered to match each other, so
+/// their level is left alone.
+priv fn recorded(wav: str) -> Vec<f32> {
+    let .Ok(bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(wav), .Standard) else { return [] }
+    let .Ok(clip) = try audio.decode_wav(bytes) else { return [] }
+    move clip.samples
+}
+
+/// Prepare all 7 call chimes at 48 kHz interleaved stereo.
+pub fn ChimeBank.new() -> ChimeBank {
+    ChimeBank {
+        join_pcm: recorded(JOIN_WAV)
+        leave_pcm: recorded(LEAVE_WAV)
+        mute_pcm: recorded(MUTE_WAV)
+        unmute_pcm: recorded(UNMUTE_WAV)
+        deafen_pcm: recorded(DEAFEN_WAV)
+        undeafen_pcm: recorded(UNDEAFEN_WAV)
+        ring_pcm: recorded(RING_WAV)
+    }
+}
+
+/// Borrow the interleaved stereo float32 samples for `kind`.
+pub fn ChimeBank.samples_for(bank: ChimeBank, kind: dante.model.ChimeKind) -> [f32] from { bank } {
+    match kind {
+        .Join => bank.join_pcm.view_of()
+        .Leave => bank.leave_pcm.view_of()
+        .Mute => bank.mute_pcm.view_of()
+        .Unmute => bank.unmute_pcm.view_of()
+        .Deafen => bank.deafen_pcm.view_of()
+        .Undeafen => bank.undeafen_pcm.view_of()
+        .Ring => bank.ring_pcm.view_of()
+    }
+}
+
+/// Cursor-based chime player mixing an active chime smoothly into stereo output buffers.
+pub struct ChimePlayer {
+    pub active: Option<dante.model.ChimeKind>
+    pub cursor: u64
+    pub gain: f32
+    /// The chime the current one cut off, fading so the cut does not click.
+    priv fading: Option<dante.model.ChimeKind> = .None
+    priv fade_cursor: u64 = 0u64
+    priv fade_left: u64 = 0u64
+}
+
+/// 10 ms of interleaved stereo.
+const CUT_FADE_SAMPLES: u64 = 960u64
+
+/// Create an idle `ChimePlayer` with default gain `0.85`.
+pub fn ChimePlayer.new() -> ChimePlayer {
+    ChimePlayer { active: .None, cursor: 0u64, gain: 0.85f32 }
+}
+
+/// Start playback of `kind` from sample 0 (preempting any previous chime).
+pub fn ChimePlayer.trigger(mut p: ChimePlayer, kind: dante.model.ChimeKind) {
+    if p.active is .Some(cut) && p.cursor > 0u64 {
+        p.fading = .Some(cut)
+        p.fade_cursor = p.cursor
+        p.fade_left = CUT_FADE_SAMPLES
+    }
+    p.active = .Some(kind)
+    p.cursor = 0u64
+}
+
+/// Stop any active chime playback.
+pub fn ChimePlayer.stop(mut p: ChimePlayer) {
+    p.active = .None
+    p.fading = .None
+    p.cursor = 0u64
+}
+
+/// Whether a chime is currently playing.
+pub fn ChimePlayer.is_playing(p: ChimePlayer) -> bool {
+    p.active is .Some(_)
+}
+
+priv fn ChimePlayer.mix_cut(mut p: ChimePlayer, bank: ChimeBank, mut out: [f32]) {
+    let .Some(kind) = p.fading else { return }
+    let src = bank.samples_for(kind)
+    let n = std.num.min<u64>(out.len(), std.num.min<u64>(p.fade_left, src.len() - std.num.min<u64>(p.fade_cursor, src.len())))
+    for i in 0u64..n {
+        out[i] = out[i] + src[p.fade_cursor + i] * p.gain * ((p.fade_left - i).to_f32() / CUT_FADE_SAMPLES.to_f32())
+    }
+    p.fade_cursor += n
+    p.fade_left -= n
+    if n == 0u64 || p.fade_left == 0u64 { p.fading = .None }
+}
+
+/// Additively mix the active chime into interleaved stereo slice `out` and advance the cursor.
+pub fn ChimePlayer.mix_into(mut p: ChimePlayer, bank: ChimeBank, mut out: [f32]) {
+    p.mix_cut(bank, mut out)
+    let .Some(kind) = p.active else { return }
+    let src = bank.samples_for(kind)
+    let src_len = src.len()
+    if p.cursor >= src_len {
+        p.active = .None
+        p.cursor = 0u64
+        return
+    }
+    let avail = src_len - p.cursor
+    let n = if out.len() < avail { out.len() } else { avail }
+    let g = p.gain
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = out[i] + src[p.cursor + i] * g
+        i += 1u64
+    }
+    p.cursor = p.cursor + n
+    if p.cursor >= src_len {
+        p.active = .None
+        p.cursor = 0u64
+    }
+}

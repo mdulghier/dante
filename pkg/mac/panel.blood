@@ -1,0 +1,85 @@
+namespace dante.mac
+
+/// `NSStatusWindowLevel` (25) — strictly above `NSMainMenuWindowLevel` (24) so Dante's
+/// collapsed pill and notch drawer render cleanly inside the macOS menu bar.
+pub const NS_STATUS_WINDOW_LEVEL: i64 = 25i64
+
+/// `NSWindowCollectionBehaviorCanJoinAllSpaces | Stationary | IgnoresCycle | FullScreenAuxiliary`.
+pub const DANTE_PANEL_COLLECTION_BEHAVIOR: u64 = 1u64 | 16u64 | 64u64 | 256u64
+
+pub extern service PanelPosSys {
+    @objc_class("NSApplication")
+    fn nsapp_cls() -> objc.ObjcClass
+
+    @objc("sharedApplication")
+    fn shared_app(cls: objc.ObjcClass) -> Option<objc.Id<objc.AnyObj>>
+    @objc("windows")
+    fn app_windows(app: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>
+    @objc("count")
+    fn array_count(arr: objc.Id<objc.AnyObj>) -> u64
+    @objc("objectAtIndex:")
+    fn array_at(arr: objc.Id<objc.AnyObj>, idx: u64) -> objc.Id<objc.AnyObj>
+    @objc("title")
+    fn win_title(win: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>
+    @objc("UTF8String")
+    fn nsstring_utf8(s: objc.Id<objc.AnyObj>) -> Option<str>
+    @objc("setLevel:")
+    fn win_set_level(win: objc.Id<objc.AnyObj>, level: i64)
+    @objc("setCollectionBehavior:")
+    fn win_set_collection_behavior(win: objc.Id<objc.AnyObj>, behavior: u64)
+    @objc("setFrameTopLeftPoint:")
+    fn win_set_frame_top_left(win: objc.Id<objc.AnyObj>, point: objc.CgPoint)
+}
+
+/// Hang Dante's borderless `NSPanel` from its top-left corner in AppKit screen coordinates,
+/// bypassing `ui`'s `visibleFrame`-only guard so it can sit inside the menu bar at
+/// `NSStatusWindowLevel` (above `NSMainMenuWindowLevel`).
+///
+/// Anchoring the top rather than the origin matters while a spring runs: the window's height and
+/// the frame being placed are then a step apart, and an origin computed from one but applied to
+/// the other makes the top edge jump.
+pub fn position_dante_panel(left: f32, top: f32) -> bool needs {
+    PanelPosSys,
+    objc.AutoreleasePool,
+} {
+    if std.os.target_os() != 1u8 {
+        return false
+    }
+    if !std.f32.is_finite(left) || !std.f32.is_finite(top) {
+        return false
+    }
+    objc.with_autorelease_pool<bool>(|| -> bool {
+        let .Some(app) = PanelPosSys.shared_app(PanelPosSys.nsapp_cls()) else {
+            return false
+        }
+        defer objc.end_autoreleased<objc.AnyObj>(move app)
+        let .Some(wins) = PanelPosSys.app_windows(app) else {
+            return false
+        }
+        defer objc.end_autoreleased<objc.AnyObj>(move wins)
+
+        let n = PanelPosSys.array_count(wins)
+        let i: u64 = 0u64
+        while i < n {
+            let win = PanelPosSys.array_at(wins, i)
+            let is_dante = match PanelPosSys.win_title(win) {
+                .Some(ts) => {
+                    let t = PanelPosSys.nsstring_utf8(ts) ?? ""
+                    objc.end_autoreleased<objc.AnyObj>(move ts)
+                    t == "Dante"
+                }
+                .None => false
+            }
+            if is_dante {
+                PanelPosSys.win_set_level(win, NS_STATUS_WINDOW_LEVEL)
+                PanelPosSys.win_set_collection_behavior(win, DANTE_PANEL_COLLECTION_BEHAVIOR)
+                PanelPosSys.win_set_frame_top_left(win, objc.CgPoint { x: left.to_f64(), y: top.to_f64() })
+                objc.end_autoreleased<objc.AnyObj>(move win)
+                return true
+            }
+            objc.end_autoreleased<objc.AnyObj>(move win)
+            i += 1u64
+        }
+        false
+    })
+}

@@ -1,0 +1,221 @@
+namespace dante.mac
+
+/// Fallback notch / menu-bar height in logical points when `safe_insets.top` is unavailable.
+pub const DEFAULT_NOTCH_HEIGHT: f32 = 32.0
+
+/// Camera housing width in logical points when macOS reports a notch but not the areas beside it.
+pub const DEFAULT_NOTCH_WIDTH: f32 = 200.0
+
+/// Air between the menu bar and an open panel on a display without a notch.
+pub const ISLAND_GAP: f32 = 6.0
+
+/// Inset of the floating call window from the visible top-right corner.
+pub const POPOUT_INSET: f32 = 16.0
+
+/// Display-space rectangle in logical points (macOS AppKit bottom-left origin: `y` is bottom edge, `y + h` is top edge).
+@derive(Copy, Eq, Show)
+pub struct ScreenRect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+pub fn ScreenRect.new(x: f32, y: f32, w: f32, h: f32) -> ScreenRect {
+    ScreenRect { x, y, w, h }
+}
+
+pub fn ScreenRect.right(r: ScreenRect) -> f32 { r.x + r.w }
+
+pub fn ScreenRect.top(r: ScreenRect) -> f32 { r.y + r.h }
+
+pub fn ScreenRect.center_x(r: ScreenRect) -> f32 { r.x + r.w * 0.5 }
+
+pub fn ScreenRect.contains(r: ScreenRect, px: f32, py: f32) -> bool {
+    px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
+}
+
+pub fn ScreenRect.inflated(r: ScreenRect, margin: f32) -> ScreenRect {
+    let m = if margin > 0.0 { margin } else { 0.0 }
+    ScreenRect {
+        x: r.x - m
+        y: r.y - m
+        w: r.w + m * 2.0
+        h: r.h + m * 2.0
+    }
+}
+
+/// Computed hardware notch and display anchor geometry for a macOS screen.
+@derive(Copy, Eq, Show)
+pub struct NotchMetrics {
+    pub frame: ScreenRect
+    pub visible: ScreenRect
+    pub has_notch: bool
+    pub notch_left: f32
+    pub notch_right: f32
+    pub notch_w: f32
+    pub notch_h: f32
+    pub center_x: f32
+    pub top_edge: f32
+    pub scale: f32
+}
+
+/// Target frame and presentation flags for the notch / menu-bar panel.
+@derive(Copy, Eq, Show)
+pub struct PanelTarget {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub top_edge: f32
+    pub pinned_top: bool
+    pub visible: bool
+    pub content_alpha: f32
+}
+
+pub fn PanelTarget.rect(t: PanelTarget) -> ScreenRect {
+    ScreenRect { x: t.x, y: t.y, w: t.w, h: t.h }
+}
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if a >= b { a } else { b }
+}
+
+priv fn min_f32(a: f32, b: f32) -> f32 {
+    if a <= b { a } else { b }
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if hi < lo {
+        lo
+    } else if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn sanitize_f32(v: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { fallback }
+}
+
+/// Extract notch bounds, top anchor edge, and display rects from `ui.DisplayMetrics`.
+pub fn notch_from_display(dm: ui.DisplayMetrics) -> NotchMetrics {
+    let fr = std.simd.f32x4.to_array(dm.frame)
+    let vr = std.simd.f32x4.to_array(dm.visible)
+    let si = std.simd.f32x4.to_array(dm.safe_insets)
+
+    let fx = sanitize_f32(fr[0u64], 0.0)
+    let fy = sanitize_f32(fr[1u64], 0.0)
+    let fw = max_f32(sanitize_f32(fr[2u64], 0.0), 0.0)
+    let fh = max_f32(sanitize_f32(fr[3u64], 0.0), 0.0)
+    let frame = ScreenRect { x: fx, y: fy, w: fw, h: fh }
+
+    let raw_vw = max_f32(sanitize_f32(vr[2u64], 0.0), 0.0)
+    let raw_vh = max_f32(sanitize_f32(vr[3u64], 0.0), 0.0)
+    let visible = if raw_vw > 0.0 && raw_vh > 0.0 {
+        ScreenRect {
+            x: sanitize_f32(vr[0u64], fx)
+            y: sanitize_f32(vr[1u64], fy)
+            w: raw_vw
+            h: raw_vh
+        }
+    } else {
+        frame
+    }
+
+    let safe_top = max_f32(sanitize_f32(si[1u64], 0.0), 0.0)
+    let aux_l = max_f32(sanitize_f32(dm.aux_top_left_w, 0.0), 0.0)
+    let aux_r = max_f32(sanitize_f32(dm.aux_top_right_w, 0.0), 0.0)
+    let has_notch = dm.has_notch() || safe_top > 0.0
+
+    let frame_top = frame.y + frame.h
+    let vis_top = visible.y + visible.h
+    let menubar_h = frame_top - vis_top
+    let frame_center_x = fx + fw * 0.5
+    let notch_h = if safe_top > 0.0 {
+        safe_top
+    } else if menubar_h >= 18.0 && menubar_h <= 64.0 {
+        menubar_h
+    } else {
+        DEFAULT_NOTCH_HEIGHT
+    }
+
+    let raw_left = fx + aux_l
+    let raw_right = fx + fw - aux_r
+    let valid_ears = has_notch && (aux_l > 0.0 || aux_r > 0.0) && raw_right > raw_left
+
+    // A notch of unknown width still covers things: assume a typical one rather than none.
+    let assumed = if has_notch { min_f32(DEFAULT_NOTCH_WIDTH, fw) } else { 0.0 }
+    let notch_left = if valid_ears { raw_left } else { frame_center_x - assumed * 0.5 }
+    let notch_right = if valid_ears { raw_right } else { frame_center_x + assumed * 0.5 }
+    let notch_w = notch_right - notch_left
+    let center_x = if valid_ears { (notch_left + notch_right) * 0.5 } else { frame_center_x }
+
+    // Anchor to the physical top edge of the display (`frame.y + frame.h`) so the collapsed pill
+    // sits directly inside the macOS menu bar / notch band and drawers drop straight down from it.
+    let top_edge = frame_top
+    let raw_scale = sanitize_f32(dm.scale, 1.0)
+    let scale = if raw_scale > 0.0 { raw_scale } else { 1.0 }
+
+    NotchMetrics {
+        frame
+        visible
+        has_notch
+        notch_left
+        notch_right
+        notch_w
+        notch_h
+        center_x
+        top_edge
+        scale
+    }
+}
+
+/// Clamp `(x, y, w, h)` to fit within `bounds` so macOS `set_panel_origin` never rejects it.
+pub fn clamp_rect_to_bounds(x: f32, y: f32, w: f32, h: f32, bounds: ScreenRect) -> ScreenRect {
+    let cw = if bounds.w > 0.0 { clamp_f32(w, 1.0, bounds.w) } else { max_f32(w, 1.0) }
+    let ch = if bounds.h > 0.0 { clamp_f32(h, 1.0, bounds.h) } else { max_f32(h, 1.0) }
+    let cx = if bounds.w > 0.0 {
+        clamp_f32(x, bounds.x, bounds.x + bounds.w - cw)
+    } else {
+        x
+    }
+    let cy = if bounds.h > 0.0 {
+        clamp_f32(y, bounds.y, bounds.y + bounds.h - ch)
+    } else {
+        y
+    }
+    ScreenRect { x: cx, y: cy, w: cw, h: ch }
+}
+
+/// Place a panel of `size` for `drawer`.
+///
+/// With a notch, every docked state hangs from the physical top edge so it reads as one shape with
+/// the housing. Without one, the collapsed pill sits centred in the menu bar and an open panel
+/// floats just below it, leaving the menus usable.
+pub fn target_rect(notch: NotchMetrics, drawer: dante.model.DrawerState, size: ui.Size) -> PanelTarget {
+    let screen = if notch.frame.w > 0.0 && notch.frame.h > 0.0 { notch.frame } else { notch.visible }
+    let visible = if notch.visible.w > 0.0 && notch.visible.h > 0.0 { notch.visible } else { screen }
+    if drawer is .PopOut {
+        let inset_x = min_f32(POPOUT_INSET, max_f32((visible.w - size.w) * 0.5, 0.0))
+        let inset_y = min_f32(POPOUT_INSET, max_f32((visible.h - size.h) * 0.5, 0.0))
+        let x = visible.x + visible.w - size.w - inset_x
+        let y = visible.y + visible.h - size.h - inset_y
+        return panel_at(clamp_rect_to_bounds(x, y, size.w, size.h, visible), false)
+    }
+    let top = if notch.has_notch {
+        notch.top_edge
+    } else if drawer is .Collapsed {
+        notch.top_edge - (notch.notch_h - size.h) * 0.5
+    } else {
+        notch.top_edge - notch.notch_h - ISLAND_GAP
+    }
+    panel_at(clamp_rect_to_bounds(notch.center_x - size.w * 0.5, top - size.h, size.w, size.h, screen), true)
+}
+
+priv fn panel_at(r: ScreenRect, pinned_top: bool) -> PanelTarget {
+    PanelTarget { x: r.x, y: r.y, w: r.w, h: r.h, top_edge: r.y + r.h, pinned_top, visible: true, content_alpha: 1.0 }
+}

@@ -1,0 +1,213 @@
+namespace dante.mac
+
+/// Sampled panel geometry and animation state for one display frame.
+@derive(Copy, Eq, Show)
+pub struct PanelFrame {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub visible: bool
+    pub animating: bool
+    pub content_alpha: f32
+}
+
+pub fn PanelFrame.rect(f: PanelFrame) -> ScreenRect {
+    ScreenRect { x: f.x, y: f.y, w: f.w, h: f.h }
+}
+
+/// Spring-driven slide-down animator for the macOS notch / menu-bar drawer.
+///
+/// Tracks `(center_x, top_edge, width, height, content_alpha)` using Blood's closed-form
+/// `motion.Segment` springs so:
+/// - `y = top_edge - h` preserves the exact top edge (`y + h == top_edge`) on every frame when
+///   opening, expanding, or collapsing under the notch;
+/// - rapid toggles retarget mid-flight from exact `(pos, vel)` without snapping;
+/// - collapsing to an invisible target keeps `visible = true` until the spring settles to rest.
+@derive(Copy)
+pub struct NotchAnimator {
+    priv cx_seg: motion.Segment
+    priv top_seg: motion.Segment
+    priv w_seg: motion.Segment
+    priv h_seg: motion.Segment
+    priv alpha_seg: motion.Segment
+    priv start_ns: u64
+    priv settle_s: f32
+    priv visible: bool
+    priv target_visible: bool
+    priv settled: bool
+}
+
+priv const EXPAND_SIZE_SPRING: motion.Spring = motion.Spring { duration: 0.30, bounce: 0.12 }
+priv const COLLAPSE_SIZE_SPRING: motion.Spring = motion.Spring { duration: 0.23, bounce: 0.0 }
+priv const ANCHOR_SPRING: motion.Spring = motion.Spring { duration: 0.28, bounce: 0.0 }
+priv const ALPHA_ENTER_SPRING: motion.Spring = motion.Spring { duration: 0.20, bounce: 0.0 }
+priv const ALPHA_EXIT_SPRING: motion.Spring = motion.Spring { duration: 0.16, bounce: 0.0 }
+
+priv const POS_SETTLE_EPS: f32 = 0.25
+priv const ALPHA_SETTLE_EPS: f32 = 0.01
+
+priv fn rest_seg(v: f32) -> motion.Segment {
+    motion.segment(motion.GLIDE.enter, v, 0.0, v)
+}
+
+priv fn elapsed_secs(start_ns: u64, now_ns: u64) -> f32 {
+    if now_ns <= start_ns {
+        0.0
+    } else {
+        (now_ns - start_ns).to_f64().to_f32() * 1.0e-9
+    }
+}
+
+priv fn max5_f32(a: f32, b: f32, c: f32, d: f32, e: f32) -> f32 {
+    let m1 = if a >= b { a } else { b }
+    let m2 = if c >= d { c } else { d }
+    let m12 = if m1 >= m2 { m1 } else { m2 }
+    if m12 >= e { m12 } else { e }
+}
+
+priv fn clamp_unit(v: f32) -> f32 {
+    if !(v == v) || v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+priv fn clamp_dim(v: f32) -> f32 {
+    if !(v == v) || v < 1.0 { 1.0 } else { v }
+}
+
+/// Create a `NotchAnimator` at rest at `initial`.
+pub fn NotchAnimator.new(initial: PanelTarget, now_ns: u64) -> NotchAnimator {
+    let cx = initial.x + initial.w * 0.5
+    let top = initial.y + initial.h
+    let alpha = clamp_unit(initial.content_alpha)
+    NotchAnimator {
+        cx_seg: rest_seg(cx)
+        top_seg: rest_seg(top)
+        w_seg: rest_seg(clamp_dim(initial.w))
+        h_seg: rest_seg(clamp_dim(initial.h))
+        alpha_seg: rest_seg(alpha)
+        start_ns: now_ns
+        settle_s: 0.0
+        visible: initial.visible
+        target_visible: initial.visible
+        settled: true
+    }
+}
+
+pub fn NotchAnimator.is_animating(a: NotchAnimator) -> bool { !a.settled }
+
+pub fn NotchAnimator.is_visible(a: NotchAnimator) -> bool { a.visible }
+
+/// Retarget the animator to `target` at timestamp `now_ns`, preserving current `(pos, vel)`.
+/// When `reduce_motion` is true, snaps immediately to `target` without animating.
+pub fn NotchAnimator.set_target(
+    mut a: NotchAnimator,
+    target: PanelTarget,
+    now_ns: u64,
+    reduce_motion: bool,
+) {
+    let dst_w = clamp_dim(target.w)
+    let dst_h = clamp_dim(target.h)
+    let dst_cx = target.x + dst_w * 0.5
+    let dst_top = target.y + dst_h
+    let dst_alpha = clamp_unit(target.content_alpha)
+
+    if reduce_motion {
+        a.cx_seg = rest_seg(dst_cx)
+        a.top_seg = rest_seg(dst_top)
+        a.w_seg = rest_seg(dst_w)
+        a.h_seg = rest_seg(dst_h)
+        a.alpha_seg = rest_seg(dst_alpha)
+        a.start_ns = now_ns
+        a.settle_s = 0.0
+        a.visible = target.visible
+        a.target_visible = target.visible
+        a.settled = true
+        return
+    }
+
+    let t = if a.settled { motion.MAX_SETTLE } else { elapsed_secs(a.start_ns, now_ns) }
+    let cur_h = motion.pose(a.h_seg, t).x
+    let expanding = dst_h > cur_h || (target.visible && !a.visible)
+    let size_spring = if expanding { EXPAND_SIZE_SPRING } else { COLLAPSE_SIZE_SPRING }
+    let alpha_spring = if dst_alpha >= motion.pose(a.alpha_seg, t).x {
+        ALPHA_ENTER_SPRING
+    } else {
+        ALPHA_EXIT_SPRING
+    }
+
+    a.cx_seg = motion.retarget_at(ANCHOR_SPRING, a.cx_seg, t, dst_cx)
+    a.top_seg = motion.retarget_at(ANCHOR_SPRING, a.top_seg, t, dst_top)
+    a.w_seg = motion.retarget_at(size_spring, a.w_seg, t, dst_w)
+    a.h_seg = motion.retarget_at(size_spring, a.h_seg, t, dst_h)
+    a.alpha_seg = motion.retarget_at(alpha_spring, a.alpha_seg, t, dst_alpha)
+    a.start_ns = now_ns
+
+    let s_cx = motion.settle_after(a.cx_seg, POS_SETTLE_EPS)
+    let s_top = motion.settle_after(a.top_seg, POS_SETTLE_EPS)
+    let s_w = motion.settle_after(a.w_seg, POS_SETTLE_EPS)
+    let s_h = motion.settle_after(a.h_seg, POS_SETTLE_EPS)
+    let s_a = motion.settle_after(a.alpha_seg, ALPHA_SETTLE_EPS)
+    a.settle_s = max5_f32(s_cx, s_top, s_w, s_h, s_a)
+
+    a.target_visible = target.visible
+    if target.visible {
+        a.visible = true
+    }
+    if a.settle_s <= 0.0 {
+        a.settled = true
+        a.visible = target.visible
+    } else {
+        a.settled = false
+    }
+}
+
+/// Sample the panel frame at `now_ns`. Flips `visible = false` only after a collapse animation settles.
+pub fn NotchAnimator.sample(mut a: NotchAnimator, now_ns: u64) -> PanelFrame {
+    let t = elapsed_secs(a.start_ns, now_ns)
+    if a.settled || t >= a.settle_s {
+        a.settled = true
+        a.visible = a.target_visible
+        let w = clamp_dim(a.w_seg.target)
+        let h = clamp_dim(a.h_seg.target)
+        let cx = a.cx_seg.target
+        let top = a.top_seg.target
+        let alpha = clamp_unit(a.alpha_seg.target)
+        a.cx_seg = rest_seg(cx)
+        a.top_seg = rest_seg(top)
+        a.w_seg = rest_seg(w)
+        a.h_seg = rest_seg(h)
+        a.alpha_seg = rest_seg(alpha)
+        a.settle_s = 0.0
+        return PanelFrame {
+            x: cx - w * 0.5
+            y: top - h
+            w
+            h
+            visible: a.visible
+            animating: false
+            content_alpha: alpha
+        }
+    }
+
+    let cx = motion.pose(a.cx_seg, t).x
+    let top = motion.pose(a.top_seg, t).x
+    let w = clamp_dim(motion.pose(a.w_seg, t).x)
+    let h = clamp_dim(motion.pose(a.h_seg, t).x)
+    let alpha = clamp_unit(motion.pose(a.alpha_seg, t).x)
+
+    PanelFrame {
+        x: cx - w * 0.5
+        y: top - h
+        w
+        h
+        visible: a.visible
+        animating: true
+        content_alpha: alpha
+    }
+}

@@ -1,0 +1,477 @@
+/// Unit tests for Discord Main Gateway v10 encoders, frame decoders, and `GatewayMachine`.
+namespace dante.gateway_tests
+
+test "encode_heartbeat builds OP 1 with null or integer seq" {
+    assert dante.gateway.encode_heartbeat(.None) == r#"{"op":1,"d":null}"#
+    assert dante.gateway.encode_heartbeat(.Some(42u64)) == r#"{"op":1,"d":42}"#
+}
+
+test "encode_identify includes intents for Bot and omits intents for User" {
+    let user_json: str = dante.gateway.encode_identify("user-secret", .User)
+    let ucur: std.json.Cursor = std.json.Cursor.new(user_json)
+    assert ucur.field("op")?.as_u64()? == 2u64
+    let ud: std.json.Cursor = ucur.field("d")?
+    assert ud.field("token")?.as_str()? == "user-secret"
+    assert ud.opt_u64("intents")? is .None
+    let uprops: std.json.Cursor = ud.field("properties")?
+    assert uprops.field("os")?.as_str()? == "macos"
+    assert uprops.field("browser")?.as_str()? == "dante"
+    assert uprops.field("device")?.as_str()? == "dante"
+
+    let bot_json: str = dante.gateway.encode_identify("bot-secret", .Bot)
+    let bcur: std.json.Cursor = std.json.Cursor.new(bot_json)
+    assert bcur.field("op")?.as_u64()? == 2u64
+    let bd: std.json.Cursor = bcur.field("d")?
+    assert bd.field("token")?.as_str()? == "bot-secret"
+    assert bd.field("intents")?.as_u64()? == dante.gateway.DEFAULT_BOT_INTENTS
+}
+
+test "encode_resume builds OP 6 payload" {
+    let raw: str = dante.gateway.encode_resume("tok", "sess-99", 107u64)
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    assert c.field("op")?.as_u64()? == 6u64
+    let d: std.json.Cursor = c.field("d")?
+    assert d.field("token")?.as_str()? == "tok"
+    assert d.field("session_id")?.as_str()? == "sess-99"
+    assert d.field("seq")?.as_u64()? == 107u64
+}
+
+test "encode_voice_state_update handles guild join, DM join, and leave" {
+    let join_guild: str = dante.gateway.encode_voice_state_update(.Some("g1"), .Some("c1"), true, false, true)
+    let c1: std.json.Cursor = std.json.Cursor.new(join_guild)
+    assert c1.field("op")?.as_u64()? == 4u64
+    let d1: std.json.Cursor = c1.field("d")?
+    assert d1.opt_str("guild_id")? == .Some("g1")
+    assert d1.opt_str("channel_id")? == .Some("c1")
+    assert d1.field("self_mute")?.as_bool()? == true
+    assert d1.field("self_deaf")?.as_bool()? == false
+    assert d1.field("self_video")?.as_bool()? == true
+
+    let leave_dm: str = dante.gateway.encode_voice_state_update(.None, .None, false, false, false)
+    let c2: std.json.Cursor = std.json.Cursor.new(leave_dm)
+    let d2: std.json.Cursor = c2.field("d")?
+    assert d2.field("guild_id")?.kind()? is .Null
+    assert d2.field("channel_id")?.kind()? is .Null
+}
+
+test "encode_stream_* builds OP 18, 19, 20, 22 payloads" {
+    let s18_guild: str = dante.gateway.encode_stream_create(.Some("g1"), "c1")
+    let c18: std.json.Cursor = std.json.Cursor.new(s18_guild)
+    assert c18.field("op")?.as_u64()? == 18u64
+    assert c18.field("d")?.field("type")?.as_str()? == "guild"
+    assert c18.field("d")?.field("guild_id")?.as_str()? == "g1"
+    assert c18.field("d")?.field("channel_id")?.as_str()? == "c1"
+
+    let s18_dm: str = dante.gateway.encode_stream_create(.None, "dm1")
+    let c18d: std.json.Cursor = std.json.Cursor.new(s18_dm)
+    assert c18d.field("d")?.field("type")?.as_str()? == "call"
+    assert c18d.field("d")?.field("guild_id")?.kind()? is .Null
+
+    let s19: str = dante.gateway.encode_stream_delete("guild:g1:c1:u1")
+    assert std.json.Cursor.new(s19).field("op")?.as_u64()? == 19u64
+    assert std.json.Cursor.new(s19).field("d")?.field("stream_key")?.as_str()? == "guild:g1:c1:u1"
+
+    let s20: str = dante.gateway.encode_stream_watch("guild:g1:c1:u1")
+    assert std.json.Cursor.new(s20).field("op")?.as_u64()? == 20u64
+    assert std.json.Cursor.new(s20).field("d")?.field("stream_key")?.as_str()? == "guild:g1:c1:u1"
+
+    let s22: str = dante.gateway.encode_stream_set_paused("guild:g1:c1:u1", true)
+    let c22: std.json.Cursor = std.json.Cursor.new(s22)
+    assert c22.field("op")?.as_u64()? == 22u64
+    assert c22.field("d")?.field("stream_key")?.as_str()? == "guild:g1:c1:u1"
+    assert c22.field("d")?.field("paused")?.as_bool()? == true
+}
+
+test "parse_gateway_payload decodes control opcodes 10, 11, 1, 7, 9" {
+    let f10: dante.gateway.GatewayFrame = dante.gateway.parse_gateway_payload(r#"{"op":10,"d":{"heartbeat_interval":41250}}"#)?
+    match f10 {
+        .Hello { heartbeat_interval_ms } => assert heartbeat_interval_ms == 41_250u64
+        _ => assert false
+    }
+
+    assert dante.gateway.parse_gateway_payload(r#"{"op":11,"d":null}"#)? is .HeartbeatAck
+    assert dante.gateway.parse_gateway_payload(r#"{"op":1,"d":null}"#)? is .HeartbeatRequest
+    assert dante.gateway.parse_gateway_payload(r#"{"op":7,"d":null}"#)? is .Reconnect
+
+    let f9t: dante.gateway.GatewayFrame = dante.gateway.parse_gateway_payload(r#"{"op":9,"d":true}"#)?
+    match f9t {
+        .InvalidSession { resumable } => assert resumable == true
+        _ => assert false
+    }
+    let f9f: dante.gateway.GatewayFrame = dante.gateway.parse_gateway_payload(r#"{"op":9,"d":false}"#)?
+    match f9f {
+        .InvalidSession { resumable } => assert resumable == false
+        _ => assert false
+    }
+}
+
+test "parse_gateway_payload decodes READY, GUILD_CREATE, VOICE_*, CALL_*, STREAM_*" {
+    // READY
+    let ready_raw: str = r#"{"op":0,"s":1,"t":"READY","d":{"session_id":"sid-1","resume_gateway_url":"wss://gateway-us-east1.discord.gg","user":{"id":"u1","username":"dante","global_name":"Dante","avatar":"av1"},"guilds":[{"id":"g1","name":"Inferno","icon":"ic1"},{"id":"g2","unavailable":true}]}}"#
+    match dante.gateway.parse_gateway_payload(ready_raw)? {
+        .Ready { seq, session_id, resume_url, user, guilds, .. } => {
+            assert seq == .Some(1u64)
+            assert session_id == "sid-1"
+            assert resume_url == .Some("wss://gateway-us-east1.discord.gg")
+            assert user.id == "u1"
+            assert user.display_name == "Dante"
+            assert guilds.len() == 1u64
+            assert guilds[0].name == "Inferno"
+        }
+        _ => assert false
+    }
+
+    // GUILD_CREATE
+    let gc_raw: str = r#"{"op":0,"s":2,"t":"GUILD_CREATE","d":{"id":"g2","name":"Purgatorio","icon":null,"channels":[{"id":"vc1","type":2,"name":"Voice"},{"id":"txt1","type":0,"name":"chat"},{"id":"st1","type":13,"name":"Stage"}],"voice_states":[{"channel_id":"vc1","user_id":"u9"}]}}"#
+    match dante.gateway.parse_gateway_payload(gc_raw)? {
+        .GuildCreate { seq, guild, voice_channels, .. } => {
+            assert seq == .Some(2u64)
+            assert guild.id == "g2"
+            assert voice_channels.len() == 2u64
+            assert voice_channels[0].id == "vc1"
+            assert voice_channels[0].active_user_count == 1u32
+            assert voice_channels[0].has_active_call == true
+            assert voice_channels[1].kind == .StageVoice
+        }
+        _ => assert false
+    }
+
+    // VOICE_STATE_UPDATE
+    let vsu_raw: str = r#"{"op":0,"s":3,"t":"VOICE_STATE_UPDATE","d":{"guild_id":"g1","channel_id":"vc1","user_id":"u2","session_id":"vs-1","self_mute":true,"self_deaf":false,"self_video":true,"self_stream":true,"member":{"nick":"Virgil Nick","user":{"username":"virgil"}}}}"#
+    match dante.gateway.parse_gateway_payload(vsu_raw)? {
+        .Dispatch { seq, event_name, event } => {
+            assert seq == .Some(3u64)
+            assert event_name == "VOICE_STATE_UPDATE"
+            match event {
+                .VoiceStateUpdate { guild_id, channel_id, user_id, display_name, session_id, self_mute, self_deaf, self_video, self_stream } => {
+                    assert guild_id == .Some("g1")
+                    assert channel_id == .Some("vc1")
+                    assert user_id == "u2"
+                    assert display_name == "Virgil Nick"
+                    assert session_id == "vs-1"
+                    assert self_mute && !self_deaf && self_video && self_stream
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    // VOICE_SERVER_UPDATE
+    let vsrv_raw: str = r#"{"op":0,"s":4,"t":"VOICE_SERVER_UPDATE","d":{"guild_id":"g1","endpoint":"us-east123.discord.media:443","token":"vtok-123"}}"#
+    match dante.gateway.parse_gateway_payload(vsrv_raw)? {
+        .Dispatch { event, .. } => match event {
+            .VoiceServerUpdate { guild_id, channel_id, endpoint, token } => {
+                assert guild_id == .Some("g1")
+                assert channel_id is .None
+                assert endpoint == "us-east123.discord.media:443"
+                assert token == "vtok-123"
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+
+    // CALL_CREATE & CALL_DELETE
+    let call_create: str = r#"{"op":0,"s":5,"t":"CALL_CREATE","d":{"channel_id":"dm1","ringing":["u1","u2"]}}"#
+    match dante.gateway.parse_gateway_payload(call_create)? {
+        .CallState { channel_id, active, ringing_count, .. } => {
+            assert channel_id == "dm1"
+            assert active == true
+            assert ringing_count == 2u32
+        }
+        _ => assert false
+    }
+    let call_del: str = r#"{"op":0,"s":6,"t":"CALL_DELETE","d":{"channel_id":"dm1"}}"#
+    match dante.gateway.parse_gateway_payload(call_del)? {
+        .CallState { channel_id, active, ringing_count, .. } => {
+            assert channel_id == "dm1"
+            assert active == false
+            assert ringing_count == 0u32
+        }
+        _ => assert false
+    }
+
+    // STREAM_CREATE, STREAM_SERVER_UPDATE, STREAM_DELETE
+    let sc_raw: str = r#"{"op":0,"s":7,"t":"STREAM_CREATE","d":{"stream_key":"guild:g1:vc1:u1","rtc_server_id":"rs1","rtc_channel_id":"rc1","paused":false}}"#
+    match dante.gateway.parse_gateway_payload(sc_raw)? {
+        .Dispatch { event, .. } => match event {
+            .StreamCreated { stream_key, rtc_server_id, rtc_channel_id, paused } => {
+                assert stream_key == "guild:g1:vc1:u1"
+                assert rtc_server_id == "rs1"
+                assert rtc_channel_id == "rc1"
+                assert paused == false
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+
+    let ssu_raw: str = r#"{"op":0,"s":8,"t":"STREAM_SERVER_UPDATE","d":{"stream_key":"guild:g1:vc1:u1","endpoint":"stream.discord.media:443","token":"stok"}}"#
+    match dante.gateway.parse_gateway_payload(ssu_raw)? {
+        .Dispatch { event, .. } => match event {
+            .StreamServerUpdate { stream_key, endpoint, token } => {
+                assert stream_key == "guild:g1:vc1:u1"
+                assert endpoint == "stream.discord.media:443"
+                assert token == "stok"
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+
+    let sd_raw: str = r#"{"op":0,"s":9,"t":"STREAM_DELETE","d":{"stream_key":"guild:g1:vc1:u1"}}"#
+    match dante.gateway.parse_gateway_payload(sd_raw)? {
+        .Dispatch { event, .. } => match event {
+            .StreamDeleted { stream_key } => assert stream_key == "guild:g1:vc1:u1"
+            _ => assert false
+        }
+        _ => assert false
+    }
+}
+
+test "GatewayMachine runs Hello -> Identify -> Ready -> Heartbeat -> ACK -> Resume lifecycle" {
+    let m: dante.gateway.GatewayMachine = dante.gateway.GatewayMachine.new("tok-abc", .User)
+    assert m.phase() == .Disconnected
+    assert !m.can_resume()
+
+    // Buffer an outbound voice join before Ready
+    m.enqueue_command(.SendVoiceState {
+        guild_id: .Some("g1"),
+        channel_id: .Some("vc1"),
+        self_mute: false,
+        self_deaf: false,
+        self_video: false,
+    })
+    assert m.pending_outbound_count() == 1u64
+
+    // Socket opens -> AwaitingHello
+    m.on_socket_open(1_000u64)
+    assert m.phase() == .AwaitingHello
+
+    // Hello arrives -> Identifying + sends OP 2 Identify
+    m.on_text_frame(r#"{"op":10,"d":{"heartbeat_interval":40000}}"#, 1_050u64)?
+    assert m.phase() == .Identifying
+    assert m.heartbeat_interval_ms() == 40_000u64
+    let a1: Vec<dante.gateway.GatewayAction> = m.drain_actions()
+    assert a1.len() == 1u64
+    match a1[0] {
+        .SendText(txt) => {
+            assert std.json.Cursor.new(txt).field("op")?.as_u64()? == 2u64
+            assert std.json.Cursor.new(txt).field("d")?.opt_u64("intents")? is .None
+        }
+        _ => assert false
+    }
+
+    // READY arrives -> Ready, emits Connected, flushes buffered OP 4 VoiceStateUpdate
+    m.on_text_frame(
+        r#"{"op":0,"s":10,"t":"READY","d":{"session_id":"sess-42","resume_gateway_url":"wss://resume.discord.gg","user":{"id":"u1","username":"dante"},"guilds":[]}}"#,
+        1_200u64,
+    )?
+    assert m.phase() == .Ready
+    assert m.can_resume()
+    assert m.seq() == .Some(10u64)
+    assert m.session_id() == .Some("sess-42")
+    assert m.pending_outbound_count() == 0u64
+
+    let evs1: Vec<dante.model.GatewayEvent> = m.drain_events()
+    assert evs1.len() == 1u64
+    assert evs1[0] is .Connected { .. }
+
+    let a2: Vec<dante.gateway.GatewayAction> = m.drain_actions()
+    assert a2.len() == 1u64
+    match a2[0] {
+        .SendText(txt) => assert std.json.Cursor.new(txt).field("op")?.as_u64()? == 4u64
+        _ => assert false
+    }
+
+    // Tick before heartbeat interval does nothing
+    m.on_tick(20_000u64)
+    assert m.drain_actions().is_empty()
+    assert !m.awaiting_heartbeat_ack()
+
+    // Tick at 1_050 + 40_000 = 41_050 emits OP 1 Heartbeat with seq 10
+    m.on_tick(41_050u64)
+    assert m.awaiting_heartbeat_ack()
+    let hb_actions: Vec<dante.gateway.GatewayAction> = m.drain_actions()
+    assert hb_actions.len() == 1u64
+    assert hb_actions[0] == .SendText(r#"{"op":1,"d":10}"#)
+
+    // OP 11 Heartbeat ACK clears awaiting flag
+    m.on_text_frame(r#"{"op":11,"d":null}"#, 41_120u64)?
+    assert !m.awaiting_heartbeat_ack()
+
+    // OP 7 Reconnect -> schedules reconnect with resume_url
+    m.on_text_frame(r#"{"op":7,"d":null}"#, 42_000u64, 12345u64)?
+    assert m.phase() == .Reconnecting
+    let rec_actions: Vec<dante.gateway.GatewayAction> = m.drain_actions()
+    assert rec_actions.len() == 1u64
+    match rec_actions[0] {
+        .Reconnect { url, delay_ms, resume } => {
+            assert url == "wss://resume.discord.gg/?v=10&encoding=json"
+            assert delay_ms >= 250u64
+            assert resume == true
+        }
+        _ => assert false
+    }
+    let _ = m.drain_events()
+
+    // Reconnect socket opens -> Hello -> sends OP 6 Resume instead of OP 2 Identify!
+    m.on_socket_open(43_000u64)
+    m.on_text_frame(r#"{"op":10,"d":{"heartbeat_interval":40000}}"#, 43_050u64)?
+    assert m.phase() == .Resuming
+    let res_actions: Vec<dante.gateway.GatewayAction> = m.drain_actions()
+    assert res_actions.len() == 1u64
+    match res_actions[0] {
+        .SendText(txt) => {
+            let c: std.json.Cursor = std.json.Cursor.new(txt)
+            assert c.field("op")?.as_u64()? == 6u64
+            assert c.field("d")?.field("session_id")?.as_str()? == "sess-42"
+            assert c.field("d")?.field("seq")?.as_u64()? == 10u64
+        }
+        _ => assert false
+    }
+
+    // RESUMED restores Ready phase
+    m.on_text_frame(r#"{"op":0,"s":11,"t":"RESUMED","d":{}}"#, 43_100u64)?
+    assert m.phase() == .Ready
+    assert m.seq() == .Some(11u64)
+}
+
+test "GatewayMachine detects heartbeat ACK timeout and triggers resumable reconnect" {
+    let m: dante.gateway.GatewayMachine = dante.gateway.GatewayMachine.new("tok", .Bot)
+    m.on_socket_open(0u64)
+    m.on_text_frame(r#"{"op":10,"d":{"heartbeat_interval":10000}}"#, 0u64)?
+    let _ = m.drain_actions()
+    m.on_text_frame(
+        r#"{"op":0,"s":5,"t":"READY","d":{"session_id":"s5","user":{"id":"u1","username":"bot"},"guilds":[]}}"#,
+        100u64,
+    )?
+    let _ = m.drain_events()
+
+    // First heartbeat at t=10_000
+    m.on_tick(10_000u64)
+    assert m.awaiting_heartbeat_ack()
+    let _ = m.drain_actions()
+
+    // No ACK received by t=20_000 -> zombie connection detected -> Reconnect!
+    m.on_tick(20_000u64, 99u64)
+    assert m.phase() == .Reconnecting
+    let actions: Vec<dante.gateway.GatewayAction> = m.drain_actions()
+    assert actions.len() == 1u64
+    assert actions[0] is .Reconnect { resume: true, .. }
+}
+
+test "GatewayMachine handles non-resumable InvalidSession and fatal close 4004" {
+    let m: dante.gateway.GatewayMachine = dante.gateway.GatewayMachine.new("bad-tok", .User)
+    m.on_socket_open(0u64)
+    m.on_text_frame(r#"{"op":10,"d":{"heartbeat_interval":30000}}"#, 0u64)?
+    m.on_text_frame(
+        r#"{"op":0,"s":9,"t":"READY","d":{"session_id":"s9","user":{"id":"u1","username":"u"},"guilds":[]}}"#,
+        50u64,
+    )?
+    let _ = m.drain_actions()
+    let _ = m.drain_events()
+
+    // Non-resumable InvalidSession clears session state
+    m.on_text_frame(r#"{"op":9,"d":false}"#, 100u64, 7u64)?
+    assert !m.can_resume()
+    assert m.session_id() is .None
+    assert m.seq() is .None
+    let acts: Vec<dante.gateway.GatewayAction> = m.drain_actions()
+    assert acts.len() == 1u64
+    assert acts[0] is .Reconnect { resume: false, .. }
+    let _ = m.drain_events()
+
+    // Fatal close 4004 emits AuthFailed and enters ClosedFatal
+    m.on_disconnect(.Some(4004u16), "Authentication failed", 500u64, 11u64)
+    assert m.phase() == .ClosedFatal
+    let evs: Vec<dante.model.GatewayEvent> = m.drain_events()
+    assert evs.len() == 1u64
+    assert evs[0] is .AuthFailed(_)
+    let fatal_acts: Vec<dante.gateway.GatewayAction> = m.drain_actions()
+    assert fatal_acts.len() == 1u64
+    assert fatal_acts[0] is .CloseFatal { .. }
+}
+
+test "GatewayMachine handles OP 1 HeartbeatRequest, resumable OP 9, stream commands, backoff, and Shutdown" {
+    let m: dante.gateway.GatewayMachine = dante.gateway.GatewayMachine.new("tok-2", .Bot)
+    m.on_socket_open(0u64)
+    m.on_text_frame(r#"{"op":10,"d":{"heartbeat_interval":45000}}"#, 0u64)?
+    let _ = m.drain_actions()
+    m.on_text_frame(
+        r#"{"op":0,"s":77,"t":"READY","d":{"session_id":"s77","resume_gateway_url":"wss://r.discord.gg","user":{"id":"u1","username":"bot"},"guilds":[]}}"#,
+        10u64,
+    )?
+    let _ = m.drain_events()
+
+    // OP 1 HeartbeatRequest triggers immediate OP 1 with seq 77
+    m.on_text_frame(r#"{"op":1,"d":null}"#, 50u64)?
+    assert m.awaiting_heartbeat_ack()
+    let hb: Vec<dante.gateway.GatewayAction> = m.drain_actions()
+    assert hb.len() == 1u64
+    assert hb[0] == .SendText(r#"{"op":1,"d":77}"#)
+
+    // Ready stream commands emit immediately
+    m.enqueue_command(.SendStreamCreate { guild_id: .Some("g1"), channel_id: "vc1" })
+    m.enqueue_command(.SendStreamWatch { stream_key: "guild:g1:vc1:u2" })
+    m.enqueue_command(.SendStreamSetPaused { stream_key: "guild:g1:vc1:u1", paused: true })
+    m.enqueue_command(.SendStreamDelete { stream_key: "guild:g1:vc1:u1" })
+    let stream_acts: Vec<dante.gateway.GatewayAction> = m.drain_actions()
+    assert stream_acts.len() == 4u64
+
+    // Resumable OP 9 preserves session and uses exponential backoff across consecutive failures
+    m.on_text_frame(r#"{"op":9,"d":true}"#, 1_000u64, 0u64)?
+    assert m.can_resume()
+    let r1: Vec<dante.gateway.GatewayAction> = m.drain_actions()
+    let d1: u64 = match r1[0] {
+        .Reconnect { delay_ms, resume, .. } => {
+            assert resume == true
+            delay_ms
+        }
+        _ => { assert false; 0u64 }
+    }
+    m.on_disconnect(.None, "network drop", 3_000u64, 0u64)
+    let r2: Vec<dante.gateway.GatewayAction> = m.drain_actions()
+    let d2: u64 = match r2[0] {
+        .Reconnect { delay_ms, resume, .. } => {
+            assert resume == true
+            delay_ms
+        }
+        _ => { assert false; 0u64 }
+    }
+    assert d2 > d1
+
+    // Shutdown transitions to ClosedFatal
+    m.enqueue_command(.Shutdown)
+    assert m.phase() == .ClosedFatal
+    let shut: Vec<dante.gateway.GatewayAction> = m.drain_actions()
+    assert shut.len() == 1u64
+    assert shut[0] is .CloseFatal { .. }
+}
+
+test "voice members arrive with their names, from READY and GUILD_CREATE alike" {
+    let guild = r#"{"id":"g1","name":"Inferno","members":[{"nick":"Vee","user":{"id":"u1","username":"virgil"}},{"nick":null,"user":{"id":"u2","username":"bea","global_name":"Beatrice"}}],"voice_states":[{"user_id":"u1","channel_id":"vc1","self_mute":true},{"user_id":"u2","channel_id":"vc1"},{"user_id":"u3","channel_id":"vc2"},{"user_id":"u4","channel_id":null}]}"#
+    let m: dante.gateway.GatewayMachine = dante.gateway.GatewayMachine.new("tok", .User)
+    let ready: str = r#"{"op":0,"s":1,"t":"READY","d":{"session_id":"s","user":{"id":"me","username":"me"},"guilds":["#
+    ready.push(guild)
+    ready.push(r#",{"id":"g2","unavailable":true}]}}"#)
+    let create: str = r#"{"op":0,"s":2,"t":"GUILD_CREATE","d":"#
+    create.push(guild)
+    create.push("}")
+    m.on_text_frame(ready, 1u64)?
+    m.on_text_frame(create, 2u64)?
+    let seen = 0u64
+    for ev in m.drain_events() {
+        if ev is .VoiceRosterLoaded { guild_ids, members } {
+            seen += 1u64
+            // A server that said nothing about voice is left out, not treated as empty.
+            assert guild_ids.len() == 1u64 && guild_ids[0] == "g1"
+            assert members.len() == 3u64
+            assert members[0].display_name == "Vee" && members[0].self_mute && members[0].channel_id == "vc1"
+            assert members[1].display_name == "Beatrice" && members[1].guild_id == .Some("g1")
+            assert members[2].display_name == "" && members[2].channel_id == "vc2"
+        }
+    }
+    assert seen == 2u64
+}

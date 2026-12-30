@@ -1,0 +1,225 @@
+/// Which surface the panel shows and exactly how large that makes it.
+///
+/// The panel has no fixed sizes. Everything here is a pure function of the snapshot, so the window
+/// can spring to the size of whatever it is about to show.
+namespace dante.ui
+
+@derive(Copy, Eq, Show)
+pub enum Surface {
+    Pill
+    /// A hover during a call: who is here, and the controls.
+    Peek
+    Launcher
+    SignIn
+    /// A call nobody has their camera on in.
+    Room
+    Stage
+    Floating
+    Settings
+    Share
+}
+
+pub fn surface_of(s: dante.model.AppSnapshot) -> Surface {
+    let in_call = s.call.phase.is_in_call()
+    if s.drawer is .Collapsed { return .Pill }
+    if (s.drawer is .PopOut) && in_call { return .Floating }
+    match s.active_sheet {
+        .General | .AudioSettings | .VideoSettings | .Diagnostics => return .Settings
+        .SignIn => return if s.auth is .SignedIn { .. } { .Settings } else { .SignIn }
+        .ScreenPicker => return .Share
+        .Launcher => return .Launcher
+        .None => ()
+    }
+    if !in_call {
+        return if s.auth is .SignedOut | .AuthError { .. } { .SignIn } else { .Launcher }
+    }
+    if s.drawer is .Compact { return .Peek }
+    if video_seats(s).len() > 0 { .Stage } else { .Room }
+}
+
+/// Docked panels with a notch hang from the screen edge and flare into it.
+pub fn is_attached(s: dante.model.AppSnapshot) -> bool {
+    s.has_hardware_notch && !(s.drawer is .PopOut)
+}
+
+/// Radius of the concave curve on each side where an attached panel meets the screen edge.
+pub const SHOULDER: f32 = 10.0
+
+const PAD: f32 = 12.0
+const PANEL_RADIUS: f32 = 26.0
+const DOCK_H: f32 = 60.0
+const GAP: f32 = 8.0
+const ROW_H: f32 = 36.0
+const SECTION_H: f32 = 28.0
+const SEARCH_H: f32 = 46.0
+const LIST_MAX_H: f32 = 440.0
+const SEAT_W: f32 = 88.0
+const SEAT_H: f32 = 98.0
+const CHIP_H: f32 = 36.0
+const STRIP_H: f32 = 76.0
+const RAIL_W: f32 = 156.0
+
+/// Air between the camera housing and whatever is below or beside it.
+const HOUSING_GAP: f32 = 8.0
+
+/// The header beside the camera housing and the air under it, or a plain title row without one.
+pub fn band_h(s: dante.model.AppSnapshot) -> f32 {
+    if is_attached(s) { std.num.max<f32>(s.notch_h, 30.0) + HOUSING_GAP } else { 44.0 }
+}
+
+fn shoulder_of(s: dante.model.AppSnapshot) -> f32 { if is_attached(s) { SHOULDER } else { 0.0 } }
+
+/// The window size for the current state, shoulders included.
+pub fn panel_size(s: dante.model.AppSnapshot) -> ui.Size {
+    let body = body_size(s)
+    ui.Size { w: body.w + 2.0 * shoulder_of(s), h: body.h }
+}
+
+pub fn body_size(s: dante.model.AppSnapshot) -> ui.Size {
+    let band = band_h(s)
+    match surface_of(s) {
+        .Pill => pill_size(s)
+        .Peek => ui.Size { w: call_width(s, 480.0), h: band + DOCK_H - (if is_attached(s) { 0.0 } else { 4.0 }) }
+        .Launcher => ui.Size { w: 500.0, h: band + SEARCH_H + notice_h(s) + (if notice_h(s) > 0.0 { 1.0 } else { 0.0 }) + launcher_list_h(launcher_items(s)) }
+        .SignIn => ui.Size { w: 540.0, h: band + 212.0 + 2.0 * PAD }
+        .Room => {
+            let n = std.num.max<u64>(s.call.participants.len(), 1)
+            let rows = std.num.min<u64>((n + room_columns(n) - 1) / room_columns(n), 3)
+            ui.Size { w: call_width(s, 520.0), h: band + 10.0 + rows.to_f32() * SEAT_H + DOCK_H }
+        }
+        .Stage => {
+            let plan = stage_plan(s)
+            ui.Size { w: plan.width, h: band + plan.height + GAP + DOCK_H - PAD * 0.5 }
+        }
+        .Floating => if video_seats(s).len() > 0 { ui.Size { w: 400.0, h: 225.0 } } else { ui.Size { w: 340.0, h: 150.0 } }
+        .Settings => ui.Size { w: 680.0, h: band + 450.0 + (if s.call.phase.is_in_call() { DOCK_H } else { 0.0 }) }
+        .Share => {
+            let rows = std.num.clamp<u64>(s.capture_sources.len(), 1, 7)
+            let heads = if s.capture_sources.len() == 0 { 0.0 } else { 2.0 * SECTION_H }
+            ui.Size { w: 520.0, h: band + rows.to_f32() * 40.0 + heads + 54.0 + (if s.call.self_stream { 60.0 } else { 0.0 }) }
+        }
+    }
+}
+
+/// `base`, or wider when the housing would crowd the signal, timer and close button beside it.
+priv fn call_width(s: dante.model.AppSnapshot, base: f32) -> f32 {
+    if !is_attached(s) { return base }
+    let beside = 98.0 + 7.5 * dante.model.format_duration(s.call.elapsed_secs).len().to_f32()
+    std.num.max<f32>(base, std.f32.ceil(s.notch_w + 2.0 * beside))
+}
+
+priv fn pill_size(s: dante.model.AppSnapshot) -> ui.Size {
+    let in_call = s.call.phase.is_in_call()
+    if s.has_hardware_notch {
+        // Exactly the housing's height, so the pill and the housing are one silhouette.
+        ui.Size { w: s.notch_w + 2.0 * pill_wing(s), h: s.notch_h }
+    } else {
+        ui.Size { w: if in_call { 236.0 } else { 184.0 }, h: clamp_f32(s.notch_h - 6.0, 20.0, 28.0) }
+    }
+}
+
+/// People in voice across every server.
+fn people_live(s: dante.model.AppSnapshot) -> u32 {
+    let people: u32 = 0
+    for ch in s.channels { if !(ch.kind is .Dm | .GroupDm) { people += ch.active_user_count } }
+    people
+}
+
+/// What the pill shows on each side of the housing: as wide as the timer or the head count needs,
+/// so neither ever slides under the camera.
+fn pill_wing(s: dante.model.AppSnapshot) -> f32 {
+    if s.call.phase.is_in_call() {
+        return std.num.max<f32>(88.0, 52.0 + 7.5 * dante.model.format_duration(s.call.elapsed_secs).len().to_f32())
+    }
+    let people = people_live(s)
+    if people == 0u32 { 40.0 } else { 36.0 + 7.5 * "${people}".len().to_f32() }
+}
+
+pub fn panel_radius(s: dante.model.AppSnapshot) -> f32 {
+    match surface_of(s) {
+        .Pill => if s.has_hardware_notch { 11.0 } else { body_size(s).h * 0.5 }
+        .Floating => 20.0
+        .Peek => 24.0
+        _ => PANEL_RADIUS
+    }
+}
+
+fn room_columns(n: u64) -> u64 { if n <= 5 { n } else if n == 6 { 3 } else if n <= 8 { 4 } else { 5 } }
+
+/// Participants with a picture to show, in call order.
+fn video_seats(s: dante.model.AppSnapshot) -> Vec<u64> {
+    let seats: Vec<u64> = []
+    for i in 0..s.call.participants.len() {
+        let p = s.call.participants[i]
+        if p.has_live_video && p.video_slot > 0u32 { seats.push(i) }
+    }
+    seats
+}
+
+/// Where every participant goes. Pictures get true 16:9 tiles; voices never take a tile.
+struct StagePlan {
+    width: f32
+    height: f32
+    tile: ui.Size
+    columns: u64
+    seats: Vec<u64>
+    voices: Vec<u64>
+    /// One large picture with everyone else in a strip beneath it.
+    hero: Option<u64> = .None
+}
+
+fn wide(w: f32) -> ui.Size { ui.Size { w, h: std.f32.round(w * 9.0 / 16.0) } }
+
+fn stage_plan(s: dante.model.AppSnapshot) -> StagePlan {
+    let seats = video_seats(s)
+    let voices: Vec<u64> = []
+    for i in 0..s.call.participants.len() {
+        let p = s.call.participants[i]
+        if !(p.has_live_video && p.video_slot > 0u32) { voices.push(i) }
+    }
+    if (s.prefs.layout is .Spotlight) && s.call.participants.len() > 1 {
+        let main = spotlight_index(s)
+        let tile = wide(720.0)
+        return StagePlan {
+            width: 720.0 + 2.0 * PAD, height: tile.h + GAP + STRIP_H, tile, columns: 1, seats, voices, hero: .Some(main)
+        }
+    }
+    let n = seats.len()
+    let columns: u64 = if n <= 1 { 1 } else if n <= 4 { 2 } else if n <= 9 { 3 } else { 4 }
+    let inner: f32 = if n <= 1 { 616.0 } else { 736.0 }
+    let tile = wide(std.f32.floor((inner - GAP * (columns - 1).to_f32()) / columns.to_f32()))
+    let rows = (n + columns - 1) / columns
+    let grid = rows.to_f32() * tile.h + (rows - 1).to_f32() * GAP
+    let chips = if voices.len() > 0 { GAP + CHIP_H } else { 0.0 }
+    StagePlan { width: inner + 2.0 * PAD, height: grid + chips, tile, columns, seats, voices }
+}
+
+/// The pin, else a shared screen, else whoever is talking, else the first picture.
+pub fn spotlight_index(s: dante.model.AppSnapshot) -> u64 {
+    let people = s.call.participants
+    if s.call.pinned_user_id is .Some(pinned) {
+        for i in 0..people.len() { if people[i].user_id == pinned { return i } }
+    }
+    for i in 0..people.len() { if people[i].self_stream && people[i].has_live_video { return i } }
+    for i in 0..people.len() { if people[i].speaking && !people[i].muted && people[i].has_live_video { return i } }
+    for i in 0..people.len() { if people[i].has_live_video { return i } }
+    0u64
+}
+
+/// Whoever is talking, others before yourself.
+fn active_speaker(s: dante.model.AppSnapshot) -> Option<u64> {
+    let me: Option<u64> = .None
+    for i in 0..s.call.participants.len() {
+        let p = s.call.participants[i]
+        if !p.speaking || p.muted || p.local_muted { continue }
+        if p.is_self { me = .Some(i) } else { return .Some(i) }
+    }
+    me
+}
+
+/// 3 is good, 2 is worth knowing about, 1 is why the call sounds bad.
+pub fn signal_strength(t: dante.model.CallTelemetry) -> u32 {
+    if t.packet_loss_pct >= 5.0 || t.ping_ms >= 300u32 { return 1 }
+    if t.packet_loss_pct >= 1.5 || t.ping_ms >= 150u32 || t.jitter_ms >= 30.0 { return 2 }
+    3
+}

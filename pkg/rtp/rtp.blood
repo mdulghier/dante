@@ -1,0 +1,312 @@
+namespace dante.rtp
+
+/// Error raised while parsing or encoding RTP / IP Discovery / extension frames.
+@derive(Eq, Show)
+pub enum RtpError {
+    Truncated { expected: u64, got: u64 }
+    InvalidType { expected: u16, got: u16 }
+    InvalidLength { expected: u16, got: u16 }
+    InvalidIp
+    InvalidVersion(u8)
+    InvalidExtension(str)
+}
+
+/// Decoded Discord 74-byte UDP IP Discovery response.
+@derive(Eq, Show)
+pub struct IpDiscoveryResult {
+    pub ssrc: u32
+    pub ip: str
+    pub port: u16
+}
+
+/// Constant RTP one-byte header extension profile identifier (RFC 5285).
+pub const ONE_BYTE_EXT_PROFILE: u16 = 0xBEDE
+
+/// Standard Discord/WebRTC one-byte RTP extension IDs.
+pub const EXT_ID_AUDIO_LEVEL: u8 = 1
+pub const EXT_ID_PLAYOUT_DELAY: u8 = 5
+pub const EXT_ID_VIDEO_CONTENT_TYPE: u8 = 7
+
+pub const IP_DISCOVERY_PACKET_LEN: u64 = 74
+pub const IP_DISCOVERY_TYPE_REQUEST: u16 = 0x0001
+pub const IP_DISCOVERY_TYPE_RESPONSE: u16 = 0x0002
+pub const IP_DISCOVERY_BODY_LEN: u16 = 70
+
+pub fn stub_ready() -> bool { true }
+
+/// Encode a Discord 74-byte UDP IP Discovery request packet.
+/// Layout: [u16_be type=0x0001][u16_be len=70][u32_be ssrc][64 zero bytes][u16_be port=0]
+pub fn encode_ip_discovery_request(ssrc: u32) -> [u8; 74] {
+    let out: [u8; 74] = [0u8; 74]
+    out[0] = ((IP_DISCOVERY_TYPE_REQUEST >> 8) & 0xFF).to_u8()
+    out[1] = (IP_DISCOVERY_TYPE_REQUEST & 0xFF).to_u8()
+    out[2] = ((IP_DISCOVERY_BODY_LEN >> 8) & 0xFF).to_u8()
+    out[3] = (IP_DISCOVERY_BODY_LEN & 0xFF).to_u8()
+    out[4] = ((ssrc >> 24) & 0xFF).to_u8()
+    out[5] = ((ssrc >> 16) & 0xFF).to_u8()
+    out[6] = ((ssrc >> 8) & 0xFF).to_u8()
+    out[7] = (ssrc & 0xFF).to_u8()
+    out
+}
+
+/// Encode a Discord 74-byte UDP IP Discovery response packet (useful for testing & loopback).
+pub fn encode_ip_discovery_response(ssrc: u32, ip: str, port: u16) -> [u8; 74] {
+    let out: [u8; 74] = [0u8; 74]
+    out[0] = ((IP_DISCOVERY_TYPE_RESPONSE >> 8) & 0xFF).to_u8()
+    out[1] = (IP_DISCOVERY_TYPE_RESPONSE & 0xFF).to_u8()
+    out[2] = ((IP_DISCOVERY_BODY_LEN >> 8) & 0xFF).to_u8()
+    out[3] = (IP_DISCOVERY_BODY_LEN & 0xFF).to_u8()
+    out[4] = ((ssrc >> 24) & 0xFF).to_u8()
+    out[5] = ((ssrc >> 16) & 0xFF).to_u8()
+    out[6] = ((ssrc >> 8) & 0xFF).to_u8()
+    out[7] = (ssrc & 0xFF).to_u8()
+
+    let max_copy: u64 = if ip.len() < 63 { ip.len() } else { 63 }
+    let i: u64 = 0
+    while i < max_copy {
+        out[8 + i] = ip.byte(i)
+        i += 1
+    }
+    out[72] = ((port >> 8) & 0xFF).to_u8()
+    out[73] = (port & 0xFF).to_u8()
+    out
+}
+
+/// Decode a Discord 74-byte UDP IP Discovery response packet.
+pub fn decode_ip_discovery_response(pkt: [u8]) -> IpDiscoveryResult fails { RtpError } {
+    if pkt.len() < IP_DISCOVERY_PACKET_LEN {
+        fail .Truncated { expected: IP_DISCOVERY_PACKET_LEN, got: pkt.len() }
+    }
+    let pkt_type = std.bytes.load_u16_be(pkt, 0)
+    if pkt_type != IP_DISCOVERY_TYPE_RESPONSE {
+        fail .InvalidType { expected: IP_DISCOVERY_TYPE_RESPONSE, got: pkt_type }
+    }
+    let body_len = std.bytes.load_u16_be(pkt, 2)
+    if body_len != IP_DISCOVERY_BODY_LEN {
+        fail .InvalidLength { expected: IP_DISCOVERY_BODY_LEN, got: body_len }
+    }
+    let ssrc = std.bytes.load_u32_be(pkt, 4)
+
+    // Null-terminated ASCII IP string in bytes 8..72.
+    let nul_pos = std.bytes.find_byte(pkt, 8, 72, 0u8)
+    if nul_pos == 8 || nul_pos == 72 {
+        fail .InvalidIp
+    }
+    let ip_slice = pkt[8..nul_pos]
+    let ip_str = match try std.bytes.to_str_ascii(ip_slice) {
+        .Ok(s) => s
+        .Err(_) => { fail .InvalidIp }
+    }
+    match try std.sys.IpAddr.parse(ip_str) {
+        .Ok(_) => {}
+        .Err(_) => { fail .InvalidIp }
+    }
+    let port = std.bytes.load_u16_be(pkt, 72)
+    IpDiscoveryResult { ssrc: ssrc, ip: ip_str, port: port }
+}
+
+/// Parsed RTP header (RFC 3550 + RFC 5285 extension header prefix).
+@derive(Eq, Show)
+pub struct RtpHeader {
+    pub version: u8 = 2
+    pub padding: bool = false
+    pub extension: bool = false
+    pub csrc_count: u8 = 0
+    pub marker: bool = false
+    pub payload_type: u8 = 0
+    pub seq: u16 = 0
+    pub timestamp: u32 = 0
+    pub ssrc: u32 = 0
+    pub csrcs: Vec<u32> = []
+    pub ext_profile: u16 = 0
+    pub ext_words: u16 = 0
+}
+
+/// Exact Discord `aead_*_rtpsize` AAD length (unencrypted RTP prefix):
+/// `12 + 4 * csrc_count + (if extension { 4 } else { 0 })`.
+pub fn RtpHeader.aad_len(h: RtpHeader) -> u64 {
+    let ext_hdr: u64 = if h.extension { 4 } else { 0 }
+    12u64 + 4u64 * h.csrc_count.to_u64() + ext_hdr
+}
+
+/// Total unencrypted RTP header length including any extension payload body.
+pub fn RtpHeader.header_total_len(h: RtpHeader) -> u64 {
+    let ext_body: u64 = if h.extension { 4u64 * h.ext_words.to_u64() } else { 0 }
+    h.aad_len() + ext_body
+}
+
+/// Parse an RTP header from `pkt` (validates version 2, CSRC list, and extension header bounds).
+pub fn parse_rtp_header(pkt: [u8]) -> RtpHeader fails { RtpError } {
+    if pkt.len() < 12 {
+        fail .Truncated { expected: 12, got: pkt.len() }
+    }
+    let b0 = pkt[0]
+    let b1 = pkt[1]
+    let version = (b0 >> 6) & 0x03
+    if version != 2 {
+        fail .InvalidVersion(version)
+    }
+    let padding = ((b0 >> 5) & 0x01) != 0
+    let extension = ((b0 >> 4) & 0x01) != 0
+    let csrc_count = b0 & 0x0F
+    let marker = ((b1 >> 7) & 0x01) != 0
+    let payload_type = b1 & 0x7F
+    let seq = std.bytes.load_u16_be(pkt, 2)
+    let timestamp = std.bytes.load_u32_be(pkt, 4)
+    let ssrc = std.bytes.load_u32_be(pkt, 8)
+
+    let after_csrcs: u64 = 12 + 4u64 * csrc_count.to_u64()
+    if pkt.len() < after_csrcs {
+        fail .Truncated { expected: after_csrcs, got: pkt.len() }
+    }
+    let csrcs: Vec<u32> = Vec.with_capacity<u32>(csrc_count.to_u64())
+    let i: u64 = 0
+    while i < csrc_count.to_u64() {
+        csrcs.push(std.bytes.load_u32_be(pkt, 12 + i * 4))
+        i += 1
+    }
+
+    let ext_profile: u16 = 0
+    let ext_words: u16 = 0
+    if extension {
+        let ext_hdr_end = after_csrcs + 4
+        if pkt.len() < ext_hdr_end {
+            fail .Truncated { expected: ext_hdr_end, got: pkt.len() }
+        }
+        ext_profile = std.bytes.load_u16_be(pkt, after_csrcs)
+        ext_words = std.bytes.load_u16_be(pkt, after_csrcs + 2)
+        let ext_total_end = ext_hdr_end + 4u64 * ext_words.to_u64()
+        if pkt.len() < ext_total_end {
+            fail .Truncated { expected: ext_total_end, got: pkt.len() }
+        }
+    }
+
+    RtpHeader {
+        version: version
+        padding: padding
+        extension: extension
+        csrc_count: csrc_count
+        marker: marker
+        payload_type: payload_type
+        seq: seq
+        timestamp: timestamp
+        ssrc: ssrc
+        csrcs: move csrcs
+        ext_profile: ext_profile
+        ext_words: ext_words
+    }
+}
+
+/// Serialize an `RtpHeader` (fixed 12 bytes + CSRCs + optional 4-byte extension prefix) into `out`.
+pub fn write_rtp_header(h: RtpHeader, mut out: std.bytes.Bytes) {
+    let cc_u64: u64 = if !h.csrcs.is_empty() {
+        if h.csrcs.len() > 15 { 15 } else { h.csrcs.len() }
+    } else {
+        (h.csrc_count & 0x0F).to_u64()
+    }
+    let cc = cc_u64.to_u8()
+    let b0: u8 = ((h.version & 0x03) << 6)
+        | (if h.padding { 0x20u8 } else { 0u8 })
+        | (if h.extension { 0x10u8 } else { 0u8 })
+        | (cc & 0x0F)
+    let b1: u8 = (if h.marker { 0x80u8 } else { 0u8 }) | (h.payload_type & 0x7F)
+    out.push_byte(b0)
+    out.push_byte(b1)
+    out.push_u16_be(h.seq)
+    out.push_u32_be(h.timestamp)
+    out.push_u32_be(h.ssrc)
+
+    let i: u64 = 0
+    while i < cc_u64 {
+        let csrc_val: u32 = if i < h.csrcs.len() { h.csrcs[i] } else { 0 }
+        out.push_u32_be(csrc_val)
+        i += 1
+    }
+
+    if h.extension {
+        out.push_u16_be(h.ext_profile)
+        out.push_u16_be(h.ext_words)
+    }
+}
+
+/// A single RFC 5285 one-byte RTP header extension entry (`id` in 1..14, `data.len()` in 1..16).
+@derive(Eq, Show)
+pub struct OneByteExt {
+    pub id: u8
+    pub data: Vec<u8>
+}
+
+/// Encode a slice of RFC 5285 one-byte extensions, zero-padded to a 32-bit word boundary.
+pub fn encode_one_byte_extensions(exts: [OneByteExt]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for ext in exts {
+        if ext.id >= 1 && ext.id <= 14 && !ext.data.is_empty() && ext.data.len() <= 16 {
+            let len_minus_1 = (ext.data.len() - 1).to_u8()
+            out.push(((ext.id & 0x0F) << 4) | (len_minus_1 & 0x0F))
+            out.push_bytes(ext.data.view_of())
+        }
+    }
+    while out.len() % 4 != 0 {
+        out.push(0u8)
+    }
+    out
+}
+
+/// Parse RFC 5285 one-byte extension entries from the extension body bytes (after `0xBEDE` + `ext_words`).
+pub fn parse_one_byte_extensions(ext_data: [u8]) -> Vec<OneByteExt> fails { RtpError } {
+    let out: Vec<OneByteExt> = []
+    let pos: u64 = 0
+    while pos < ext_data.len() {
+        let hdr = ext_data[pos]
+        if hdr == 0u8 {
+            pos += 1
+            continue
+        }
+        let id = (hdr >> 4) & 0x0F
+        if id == 15u8 {
+            // RFC 5285 §4.2: ID 15 terminates one-byte extension parsing.
+            break
+        }
+        if id == 0u8 {
+            fail .InvalidExtension("non-zero length with padding id 0")
+        }
+        let elem_len: u64 = ((hdr & 0x0F).to_u64()) + 1
+        pos += 1
+        if pos + elem_len > ext_data.len() {
+            fail .Truncated { expected: pos + elem_len, got: ext_data.len() }
+        }
+        let data: Vec<u8> = Vec.with_capacity_u8(elem_len)
+        data.push_bytes(ext_data[pos..(pos + elem_len)])
+        out.push(OneByteExt { id: id, data: move data })
+        pos += elem_len
+    }
+    out
+}
+
+/// Build an RFC 6464 client-to-mixer audio level one-byte extension (ID 1, 4-byte padded).
+/// `dbov` is 0..=127 (dBov below overload); `vad` sets bit 7.
+pub fn build_audio_level_ext(vad: bool, dbov: u8) -> Vec<u8> {
+    let val: u8 = (if vad { 0x80u8 } else { 0u8 }) | (dbov & 0x7F)
+    let exts: Vec<OneByteExt> = [OneByteExt { id: EXT_ID_AUDIO_LEVEL, data: [val] }]
+    encode_one_byte_extensions(exts.view_of())
+}
+
+/// Build a WebRTC playout-delay one-byte extension (ID 5, 3-byte value -> 4-byte padded).
+/// `min_10ms` and `max_10ms` are 12-bit unsigned counts in 10ms units (clamped to 0..4095).
+pub fn build_playout_delay_ext(min_10ms: u16, max_10ms: u16) -> Vec<u8> {
+    let lo: u16 = if min_10ms > 4095u16 { 4095u16 } else { min_10ms }
+    let hi: u16 = if max_10ms > 4095u16 { 4095u16 } else { max_10ms }
+    let b0: u8 = ((lo >> 4) & 0xFF).to_u8()
+    let b1: u8 = (((lo & 0x0F) << 4) | ((hi >> 8) & 0x0F)).to_u8()
+    let b2: u8 = (hi & 0xFF).to_u8()
+    let exts: Vec<OneByteExt> = [OneByteExt { id: EXT_ID_PLAYOUT_DELAY, data: [b0, b1, b2] }]
+    encode_one_byte_extensions(exts.view_of())
+}
+
+/// Build a WebRTC video-content-type one-byte extension (ID 7, 4-byte padded).
+/// `is_screen` encodes `0x01` (screenshare) vs `0x00` (camera/unspecified).
+pub fn build_video_content_type_ext(is_screen: bool) -> Vec<u8> {
+    let val: u8 = if is_screen { 0x01u8 } else { 0x00u8 }
+    let exts: Vec<OneByteExt> = [OneByteExt { id: EXT_ID_VIDEO_CONTENT_TYPE, data: [val] }]
+    encode_one_byte_extensions(exts.view_of())
+}

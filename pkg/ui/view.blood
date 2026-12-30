@@ -1,0 +1,289 @@
+/// The panel itself: its silhouette, the header around the camera housing, and the two smallest
+/// forms it takes.
+namespace dante.ui
+
+pub fn draw_dante(s: dante.model.AppSnapshot, mut v: ui.View<dante.model.UserIntent>) {
+    let size = v.vp()
+    draw_panel(s, size, mut v)
+}
+
+fn content_id() -> ui.Id { ui.key("panel").child("inset").child("body").child("content") }
+
+priv fn surface_key(surface: Surface) -> str {
+    match surface {
+        .Pill => "pill"
+        .Peek => "peek"
+        .Launcher => "launcher"
+        .SignIn => "sign_in"
+        .Room => "room"
+        .Stage => "stage"
+        .Floating => "floating"
+        .Settings => "settings"
+        .Share => "share"
+    }
+}
+
+/// `size` is where the window is right now. The content is laid out for where it is going, so
+/// nothing reflows while the panel springs open around it.
+pub fn draw_panel(s: dante.model.AppSnapshot, size: ui.Size, mut v: ui.View<dante.model.UserIntent>) {
+    let cmd = ui.Mods { cmd: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+    v.key(.Char { ch: 'm' }, cmd_shift, .ToggleMute)
+    v.key(.Char { ch: 'e' }, cmd_shift, .ToggleDeafen)
+    v.key(.Char { ch: 'v' }, cmd_shift, .ToggleCamera)
+    v.key(.Char { ch: 'k' }, cmd, .OpenSheet(.Launcher))
+    v.key(.Char { ch: ',' }, cmd, .OpenSheet(.General))
+    v.key(.Char { ch: 'q' }, cmd, .QuitApp)
+    v.key(.Escape, ui.Mods {}, .Dismiss)
+
+    let surface = surface_of(s)
+    let attached = is_attached(s)
+    let shoulder = shoulder_of(s)
+    let body = body_size(s)
+    let radius = std.num.min<f32>(v.spring("radius", panel_radius(s), motion.GLIDE), size.h * 0.5)
+    let shape = if attached {
+        ui.Style { radii: .Some(ui.CornerRadii.new(0.0, 0.0, radius, radius)), corners: .Squircle }
+    } else {
+        // Metal clips video with circular arcs, so the floating window uses them for its own corners.
+        ui.Style { radius, corners: match surface { .Pill => .Capsule, .Floating => .Rounded, _ => .Squircle } }
+    }
+    // Against a dark desktop, only this line separates an island from what is behind it.
+    let edge: ui.Style = if attached { shape } else { ui.Style { border: .Some(rgb(0x2C2C31u32)), border_w: 1.0, ..shape } }
+    let fill = v.style(ui.Style { bg: .Some(black()), clip_children: true, ..edge })
+    let enter = v.style(ui.Style { fade_enter: true })
+    v.stack("panel", ui.Box.fill()) { mut v =>
+        if attached { draw_shoulders(size.w, shoulder, mut v) }
+        v.row("inset", ui.Box { h: .Fill, pad: ui.Insets.xy(shoulder, 0.0) }) { mut v =>
+            v.stack("body", ui.Box { style: fill, h: .Fill }) { mut v =>
+                v.col("content", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                    v.col(surface_key(surface), ui.Box { style: enter, w: .Fixed { pt: body.w }, h: .Fixed { pt: body.h } }) { mut v =>
+                        match surface {
+                            .Pill => draw_pill(s, body, mut v)
+                            .Peek => draw_peek(s, body, mut v)
+                            .Launcher => {
+                                draw_home_band(s, body.w, mut v)
+                                draw_launcher(s, body.w, mut v)
+                            }
+                            .SignIn => draw_sign_in(s, body, mut v)
+                            .Room => draw_room(s, body, mut v)
+                            .Stage => draw_stage(s, body, mut v)
+                            .Floating => draw_floating(s, body, mut v)
+                            .Settings => draw_settings(s, body, mut v)
+                            .Share => draw_share(s, body, mut v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The two concave curves that make a panel look poured out of the screen edge.
+priv fn draw_shoulders(width: f32, r: f32, mut v: ui.View<dante.model.UserIntent>) {
+    v.canvas("shoulders", ui.Size { w: width, h: r }) { mut c, _ =>
+        shoulder(mut c, ui.canvas.Pt.new(r, 0.0), ui.canvas.Pt.new(0.0, r), r, -1.5707964)
+        shoulder(mut c, ui.canvas.Pt.new(width - r, 0.0), ui.canvas.Pt.new(width, r), r, 3.1415927)
+    }
+    v.decorative()
+}
+
+priv fn shoulder(mut c: ui.canvas.Ctx, corner: ui.canvas.Pt, center: ui.canvas.Pt, r: f32, from: f32) {
+    let last = ui.canvas.Pt.new(center.x + r * std.f32.cos(from), center.y + r * std.f32.sin(from))
+    for i in 1..15u64 {
+        let a = from + i.to_f32() * 1.5707964 / 14.0
+        let next = ui.canvas.Pt.new(center.x + r * std.f32.cos(a), center.y + r * std.f32.sin(a))
+        // Only the outer edge of the fan is antialiased, so its spokes leave no seams.
+        c.tri_solid(corner, last, next, black(), ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+        last = next
+    }
+}
+
+/// How much of the header each side has to itself.
+fn wing_w(s: dante.model.AppSnapshot, width: f32) -> f32 {
+    if is_attached(s) { (width - s.notch_w) * 0.5 } else { width * 0.5 }
+}
+
+/// Header content on either side of the camera housing, which stays empty.
+fn band(
+    s: dante.model.AppSnapshot, width: f32, mut v: ui.View<dante.model.UserIntent>,
+    left: (mut ui.View<dante.model.UserIntent>) -> (), right: (mut ui.View<dante.model.UserIntent>) -> (),
+) {
+    let wing: ui.Sizing = .Fixed { pt: wing_w(s, width) }
+    v.row("band", ui.Box { h: .Fixed { pt: band_h(s) }, pad: ui.Insets { bottom: if is_attached(s) { HOUSING_GAP } else { 0.0 } }, align: .Center }) { mut v =>
+        v.row("left", ui.Box { w: wing, h: .Fill, pad: ui.Insets { left: 16.0 }, gap: 8.0, align: .Center }) { mut v => left(mut v) }
+        if is_attached(s) { v.spacer("housing", .Fixed { pt: s.notch_w }, .Fill) }
+        v.row("right", ui.Box { w: wing, h: .Fill, pad: ui.Insets { right: 10.0 }, gap: 6.0, align: .Center, justify: .End }) { mut v => right(mut v) }
+    }
+}
+
+priv fn draw_home_band(s: dante.model.AppSnapshot, width: f32, mut v: ui.View<dante.model.UserIntent>) {
+    let title = v.style(style_title())
+    let in_call = s.call.phase.is_in_call()
+    band(s, width, mut v, { mut v =>
+        if in_call {
+            icon_button(mut v, "back", "Back to the call", "chevron.left", square(24.0), 11.0, .Plain, .OpenSheet(.None))
+            v.text("title", fit_label(mut v, call_title(s), style_title().font, wing_w(s, width) - 60.0), title)
+        } else {
+            match s.auth {
+                .SignedIn { display_name, user_id, .. } => {
+                    avatar(mut v, "me", display_name, user_id, 20.0, 0.0, false, false, false)
+                    v.text("title", fit_label(mut v, display_name, style_title().font, wing_w(s, width) - 56.0), title)
+                }
+                _ => v.text("title", "Dante", title)
+            }
+        }
+    }, { mut v =>
+        if !in_call { icon_button(mut v, "settings", "Settings", "gearshape.fill", square(26.0), 12.0, .Plain, .OpenSheet(.General)) }
+        icon_button(mut v, "close", "Close", "chevron.up", square(26.0), 11.0, .Plain, .SetDrawerState(.Collapsed))
+    })
+}
+
+fn call_title(s: dante.model.AppSnapshot) -> str {
+    if s.call.phase is .LocalStudio { return "Local Studio" }
+    if s.call.channel_name == "" { phase_label(s.call.phase) } else { s.call.channel_name.clone() }
+}
+
+/// Active server icon slot (`SLOT_GUILD_ICON` = 13).
+const GUILD_ICON_SLOT: u32 = 13u32
+
+fn guild_logo(mut v: ui.View<dante.model.UserIntent>, s: dante.model.AppSnapshot, size: f32) {
+    let guild = s.active_guild()
+    let label = match guild { .Some(g) => initials_of(g.name), .None => "D" }
+    let radius = size * 0.28
+    let tile = v.style(ui.Style { bg: .Some(rgb(0x34343Bu32)), radius, corners: .Rounded, clip_children: true })
+    let mono = v.style(ui.Style { font: ui.Font.aligned(size * 0.5, ui.FACE_SEMIBOLD, .Center), text_trim: .Cap, color: .Some(ink()) })
+    v.stack("guild_logo", ui.Box { style: tile, w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
+        if s.guild_icon_slot_ready && guild.is_some() {
+            if ui.ExternalSlot.new(GUILD_ICON_SLOT) is .Some(slot) {
+                v.image("guild_icon", square(size), ui.ImageId.external(slot))
+                v.decorative()
+            }
+        } else {
+            v.col("mono_wrap", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("monogram", label, mono) }
+        }
+    }
+}
+
+/// Header of every in-call surface: where you are, how it is going, how long.
+fn call_band(s: dante.model.AppSnapshot, width: f32, mut v: ui.View<dante.model.UserIntent>) {
+    let title = v.style(style_title())
+    let time = v.style(style_number())
+    let wing = wing_w(s, width)
+    let studio = s.call.phase is .LocalStudio
+    band(s, width, mut v, { mut v =>
+        if studio { symbol(mut v, "studio", "waveform", 13.0, mint()) } else { guild_logo(mut v, s, 18.0) }
+        v.text("title", fit_label(mut v, call_title(s), style_title().font, wing - 54.0), title)
+    }, { mut v =>
+        if s.call.phase is .Connected | .LocalStudio {
+            if !studio { signal_button(s, mut v) }
+            v.text("time", dante.model.format_duration(s.call.elapsed_secs), time)
+        } else {
+            ui.kit.spinner(mut v, "spin", 12.0, ink_2())
+            v.text("phase", phase_label(s.call.phase), time)
+        }
+        icon_button(mut v, "close", "Close", "chevron.up", square(26.0), 11.0, .Plain, .SetDrawerState(.Collapsed))
+    })
+}
+
+/// Three bars that stay quiet until the connection gives them something to say.
+priv fn signal_button(s: dante.model.AppSnapshot, mut v: ui.View<dante.model.UserIntent>) {
+    let strength = signal_strength(s.call.telemetry)
+    let color = match strength { 3u32 => ink_2(), 2u32 => amber(), _ => red() }
+    let st = v.style(control(.Plain, 7.0))
+    let secured = s.call.telemetry.dave_status is .Active
+    v.row("signal", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 24.0 }, pad: ui.Insets.xy(5.0, 0.0), gap: 4.0, align: .Center }) { mut v =>
+        v.on_click(.OpenSheet(.Diagnostics))
+        v.describe_label("Connection details, ${s.call.telemetry.ping_ms} milliseconds")
+        if secured { symbol(mut v, "lock", "lock.fill", 9.0, ink_3()) }
+        v.canvas("bars", ui.Size { w: 13.0, h: 11.0 }) { mut c, _ =>
+            for i in 0..3u64 {
+                let x = 1.5 + i.to_f32() * 5.0
+                let top = 7.5 - i.to_f32() * 3.0
+                c.line(ui.canvas.Pt.new(x, top), ui.canvas.Pt.new(x, 9.5), ui.canvas.StrokeStyle {
+                    width: 3.0, caps: ui.CAP_ROUND, ink: if i < strength.to_u64() { color } else { rgb(0x3A3A41u32) }
+                })
+            }
+        }
+        v.decorative()
+    }
+}
+
+/// Collapsed: who is talking on one side, whether you are heard on the other.
+priv fn draw_pill(s: dante.model.AppSnapshot, size: ui.Size, mut v: ui.View<dante.model.UserIntent>) {
+    let in_call = s.call.phase.is_in_call()
+    let speaker = active_speaker(s)
+    let logo = clamp_f32(size.h - 12.0, 14.0, 20.0)
+    let hardware = s.has_hardware_notch
+    let small = type_style(12.0, ui.FACE_MEDIUM, ink())
+    let name_st = v.style(small)
+    let time_st = v.style(type_style(12.0, ui.FACE_TABULAR_MONO, ink_2()))
+    let live = v.style(type_style(11.0, ui.FACE_TABULAR_MONO, mint()))
+    let time = dante.model.format_duration(s.call.elapsed_secs)
+    let people = people_live(s)
+    let title = match speaker {
+        .Some(i) => s.call.participants[i].display_name.clone()
+        .None => if in_call { call_title(s) } else { match s.active_guild() { .Some(g) => g.name, .None => "Dante" } }
+    }
+    let wing: ui.Sizing = if hardware { .Fixed { pt: pill_wing(s) } } else { .Hug }
+    v.row("notch_pill", ui.Box {
+        h: .Fill, align: .Center, justify: if hardware || in_call { .Start } else { .Center }
+        pad: if hardware { ui.Insets.all(0.0) } else { ui.Insets { left: 6.0, right: 10.0 } }, gap: if hardware { 0.0 } else { 7.0 }
+    }) { mut v =>
+        v.on_click(.ToggleDrawer)
+        v.describe_label(if in_call { "Open Dante, in ${call_title(s)}${if s.call.self_mute { ", muted" } else { "" }}" } else { "Open Dante" })
+        v.row("identity", ui.Box { w: wing, align: .Center, gap: 7.0, pad: ui.Insets { left: if hardware { 12.0 } else { 0.0 } } }) { mut v =>
+            match speaker {
+                .Some(i) => {
+                    let p = s.call.participants[i]
+                    avatar(mut v, "speaker", p.display_name, p.user_id, logo, p.audio_level, true, false, false)
+                }
+                .None => guild_logo(mut v, s, logo)
+            }
+            if hardware {
+                if in_call { v.text("timer", time, time_st) }
+            } else {
+                let room = if in_call { size.w - logo - 104.0 } else { size.w - logo - 70.0 }
+                v.text("title", fit_label(mut v, title, small.font, room), name_st)
+            }
+        }
+        if hardware { v.spacer("housing", .Fixed { pt: s.notch_w }, .Fill) } else if in_call { v.space() }
+        v.row("details", ui.Box { w: wing, align: .Center, justify: .End, gap: 6.0, pad: ui.Insets { right: if hardware { 14.0 } else { 0.0 } } }) { mut v =>
+            if in_call {
+                if !hardware { v.text("timer", time, time_st) }
+                if s.call.self_stream { symbol(mut v, "sharing", "rectangle.on.rectangle", 10.0, mint()) }
+                if s.call.self_mute {
+                    symbol(mut v, "muted", if s.call.self_deaf { "speaker.slash.fill" } else { "mic.slash.fill" }, 11.0, red())
+                } else {
+                    let level = match speaker { .Some(i) => s.call.participants[i].audio_level, .None => 0.0 }
+                    waveform(mut v, "wave", 5, 14.0, level, speaker.is_some(), if speaker.is_some() { mint() } else { ink_3() })
+                }
+            } else if people > 0u32 {
+                dot(mut v, "live", 5.0, mint())
+                v.text("people", "${people}", live)
+            }
+        }
+    }
+}
+
+/// A hover during a call: enough to answer "who's here, am I muted" without covering the screen.
+priv fn draw_peek(s: dante.model.AppSnapshot, size: ui.Size, mut v: ui.View<dante.model.UserIntent>) {
+    let more = v.style(type_style(12.0, ui.FACE_MEDIUM, ink_2()))
+    call_band(s, size.w, mut v)
+    v.row("peek_row", ui.Box { h: .Fill, pad: ui.Insets { left: 16.0, right: PAD, bottom: 8.0 }, gap: 6.0, align: .Center }) { mut v =>
+        let n = s.call.participants.len()
+        let shown = if n > 5 { 4u64 } else { n }
+        v.row("people", ui.Box { w: .Hug, h: .Fixed { pt: 36.0 }, gap: 6.0, align: .Center }) { mut v =>
+            v.on_click(.SetDrawerState(.Expanded))
+            v.describe_label("Open the call, ${n} people")
+            for i in 0..shown {
+                let p = s.call.participants[i]
+                let talking = p.speaking && !p.muted && !p.local_muted
+                avatar(mut v, "face_${i}", p.display_name, p.user_id, 28.0, p.audio_level, talking, p.muted, false)
+            }
+            if shown < n { v.text("more", "+${n - shown}", more) }
+        }
+        v.space()
+        media_controls(s, false, mut v)
+        icon_button(mut v, "leave", "Leave call", "phone.down.fill", ui.Size { w: 44.0, h: 36.0 }, 14.0, .Danger, .LeaveCall)
+    }
+}

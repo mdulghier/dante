@@ -1,0 +1,287 @@
+namespace dante.audio
+
+/// C11/Clang memory ordering constants for `__atomic_load_8` / `__atomic_store_8`.
+pub const ATOMIC_RELAXED: i32 = 0i32
+pub const ATOMIC_ACQUIRE: i32 = 2i32
+pub const ATOMIC_RELEASE: i32 = 3i32
+
+/// Byte offsets inside the native heap-allocated single-producer single-consumer ring block.
+/// `write_idx` and `read_idx` sit on separate 64-byte cache lines to avoid false sharing
+/// between CoreAudio realtime threads and Blood worker threads.
+priv const RING_OFF_WRITE_IDX: u64 = 0u64
+priv const RING_OFF_READ_IDX: u64 = 64u64
+priv const RING_OFF_OVERRUNS: u64 = 128u64
+priv const RING_OFF_UNDERRUNS: u64 = 136u64
+priv const RING_OFF_CAPACITY: u64 = 144u64
+priv const RING_OFF_MASK: u64 = 152u64
+priv const RING_HEADER_BYTES: u64 = 192u64
+
+priv const RING_MIN_CAPACITY: u64 = 16u64
+priv const RING_MAX_CAPACITY: u64 = 16_777_216u64
+
+/// Low-level C heap and 64-bit atomic load/store bindings for lock-free PCM rings.
+pub shareable extern service RingSys {
+    fn calloc(count: std.ffi.CSize, size: std.ffi.CSize) -> Option<std.ffi.MutPtr<u8>> = "calloc"
+    fn free(ptr: std.ffi.MutPtr<u8>) = "free"
+    fn atomic_load_8(ptr: std.ffi.Ptr<u64>, order: i32) -> u64 = "__atomic_load_8"
+    fn atomic_store_8(ptr: std.ffi.MutPtr<u64>, val: u64, order: i32) = "__atomic_store_8"
+}
+
+/// Round `requested` up to a power of two within `[RING_MIN_CAPACITY, RING_MAX_CAPACITY]`.
+pub fn next_power_of_two(requested: u64) -> u64 {
+    if requested <= RING_MIN_CAPACITY { return RING_MIN_CAPACITY }
+    if requested >= RING_MAX_CAPACITY { return RING_MAX_CAPACITY }
+    let p: u64 = RING_MIN_CAPACITY
+    while p < requested {
+        p = p * 2u64
+    }
+    p
+}
+
+/// Lock-free single-producer / single-consumer native `f32` PCM ring buffer.
+/// Backed by a single `calloc` allocation with 64-byte-separated atomic `write_idx`
+/// and `read_idx` indices so CoreAudio realtime callbacks can push/pop with zero
+/// allocations and zero locks.
+pub struct NativePcmRing {
+    priv base_addr: u64
+    priv cap: u64
+}
+
+priv fn ring_u64_ptr(base_addr: u64, byte_off: u64) -> std.ffi.Ptr<u64> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(base_addr + byte_off)
+}
+
+priv fn ring_u64_mut_ptr(base_addr: u64, byte_off: u64) -> std.ffi.MutPtr<u64> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(base_addr + byte_off)
+}
+
+priv fn ring_samples_ptr(base_addr: u64) -> std.ffi.MutPtr<f32> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<f32>(base_addr + RING_HEADER_BYTES)
+}
+
+/// Allocate a new lock-free `NativePcmRing` with capacity rounded up to a power of two.
+pub fn NativePcmRing.new(min_capacity_samples: u64) -> NativePcmRing needs { RingSys, std.Unsafe } fails { dante.ports.MediaError } {
+    let cap = next_power_of_two(min_capacity_samples)
+    let total_bytes = RING_HEADER_BYTES + cap * 4u64
+    let raw_opt = RingSys.calloc(std.ffi.CSize.from_u64(1u64), std.ffi.CSize.from_u64(total_bytes))
+    let .Some(ptr) = raw_opt else {
+        fail dante.ports.MediaError { message: "calloc failed for NativePcmRing" }
+    }
+    let addr = ptr.raw()
+    RingSys.atomic_store_8(ring_u64_mut_ptr(addr, RING_OFF_WRITE_IDX), 0u64, ATOMIC_RELEASE)
+    RingSys.atomic_store_8(ring_u64_mut_ptr(addr, RING_OFF_READ_IDX), 0u64, ATOMIC_RELEASE)
+    RingSys.atomic_store_8(ring_u64_mut_ptr(addr, RING_OFF_OVERRUNS), 0u64, ATOMIC_RELEASE)
+    RingSys.atomic_store_8(ring_u64_mut_ptr(addr, RING_OFF_UNDERRUNS), 0u64, ATOMIC_RELEASE)
+    RingSys.atomic_store_8(ring_u64_mut_ptr(addr, RING_OFF_CAPACITY), cap, ATOMIC_RELEASE)
+    RingSys.atomic_store_8(ring_u64_mut_ptr(addr, RING_OFF_MASK), cap - 1u64, ATOMIC_RELEASE)
+    NativePcmRing { base_addr: addr, cap }
+}
+
+/// Raw native pointer address for passing into CoreAudio callback refcon contexts.
+pub fn NativePcmRing.raw_addr(ring: NativePcmRing) -> u64 {
+    ring.base_addr
+}
+
+/// Power-of-two sample capacity of the ring buffer.
+pub fn NativePcmRing.capacity(ring: NativePcmRing) -> u64 {
+    ring.cap
+}
+
+/// Number of `f32` samples currently available to read.
+pub fn NativePcmRing.available_read(ring: NativePcmRing) -> u64 needs { RingSys, std.Unsafe } {
+    if ring.base_addr == 0u64 { return 0u64 }
+    let w = RingSys.atomic_load_8(ring_u64_ptr(ring.base_addr, RING_OFF_WRITE_IDX), ATOMIC_ACQUIRE)
+    let r = RingSys.atomic_load_8(ring_u64_ptr(ring.base_addr, RING_OFF_READ_IDX), ATOMIC_ACQUIRE)
+    if w >= r { w - r } else { 0u64 }
+}
+
+/// Number of `f32` sample slots currently free for writing.
+pub fn NativePcmRing.available_write(ring: NativePcmRing) -> u64 needs { RingSys, std.Unsafe } {
+    let used = ring.available_read()
+    if used >= ring.cap { 0u64 } else { ring.cap - used }
+}
+
+/// Number of push calls that encountered insufficient space (overruns).
+pub fn NativePcmRing.overrun_count(ring: NativePcmRing) -> u64 needs { RingSys, std.Unsafe } {
+    if ring.base_addr == 0u64 { return 0u64 }
+    RingSys.atomic_load_8(ring_u64_ptr(ring.base_addr, RING_OFF_OVERRUNS), ATOMIC_ACQUIRE)
+}
+
+/// Number of pop calls that encountered fewer samples than requested (underruns).
+pub fn NativePcmRing.underrun_count(ring: NativePcmRing) -> u64 needs { RingSys, std.Unsafe } {
+    if ring.base_addr == 0u64 { return 0u64 }
+    RingSys.atomic_load_8(ring_u64_ptr(ring.base_addr, RING_OFF_UNDERRUNS), ATOMIC_ACQUIRE)
+}
+
+/// Lock-free push from a raw `f32` pointer into the ring at `ring_addr`.
+/// Returns the number of samples written; increments `overrun_count` if truncated.
+pub fn ring_push_raw(ring_addr: u64, src: std.ffi.Ptr<f32>, count: u64) -> u64 needs { RingSys, std.Unsafe } {
+    if ring_addr == 0u64 || count == 0u64 || src.is_null() { return 0u64 }
+    let cap = RingSys.atomic_load_8(ring_u64_ptr(ring_addr, RING_OFF_CAPACITY), ATOMIC_RELAXED)
+    let mask = RingSys.atomic_load_8(ring_u64_ptr(ring_addr, RING_OFF_MASK), ATOMIC_RELAXED)
+    let r = RingSys.atomic_load_8(ring_u64_ptr(ring_addr, RING_OFF_READ_IDX), ATOMIC_ACQUIRE)
+    let w = RingSys.atomic_load_8(ring_u64_ptr(ring_addr, RING_OFF_WRITE_IDX), ATOMIC_RELAXED)
+    let used = if w >= r { w - r } else { 0u64 }
+    let free = if used >= cap { 0u64 } else { cap - used }
+    let to_write = if count <= free { count } else { free }
+    if to_write < count {
+        let ov = RingSys.atomic_load_8(ring_u64_ptr(ring_addr, RING_OFF_OVERRUNS), ATOMIC_RELAXED)
+        RingSys.atomic_store_8(ring_u64_mut_ptr(ring_addr, RING_OFF_OVERRUNS), ov + 1u64, ATOMIC_RELEASE)
+    }
+    let buf = ring_samples_ptr(ring_addr)
+    let i: u64 = 0u64
+    while i < to_write {
+        let sample = src.read_at(i)
+        buf.write_at((w + i) & mask, move sample)
+        i += 1u64
+    }
+    RingSys.atomic_store_8(ring_u64_mut_ptr(ring_addr, RING_OFF_WRITE_IDX), w + to_write, ATOMIC_RELEASE)
+    to_write
+}
+
+/// Lock-free push that duplicates mono `f32` samples into interleaved stereo (`L = R = s`).
+/// Returns the number of stereo samples written (2 * frames written).
+pub fn ring_push_mono_as_stereo_raw(ring_addr: u64, src: std.ffi.Ptr<f32>, frames: u64) -> u64 needs { RingSys, std.Unsafe } {
+    if ring_addr == 0u64 || frames == 0u64 || src.is_null() { return 0u64 }
+    let wanted = frames * 2u64
+    let cap = RingSys.atomic_load_8(ring_u64_ptr(ring_addr, RING_OFF_CAPACITY), ATOMIC_RELAXED)
+    let mask = RingSys.atomic_load_8(ring_u64_ptr(ring_addr, RING_OFF_MASK), ATOMIC_RELAXED)
+    let r = RingSys.atomic_load_8(ring_u64_ptr(ring_addr, RING_OFF_READ_IDX), ATOMIC_ACQUIRE)
+    let w = RingSys.atomic_load_8(ring_u64_ptr(ring_addr, RING_OFF_WRITE_IDX), ATOMIC_RELAXED)
+    let used = if w >= r { w - r } else { 0u64 }
+    let free = if used >= cap { 0u64 } else { cap - used }
+    let free_frames = free / 2u64
+    let frames_to_write = if frames <= free_frames { frames } else { free_frames }
+    let to_write = frames_to_write * 2u64
+    if to_write < wanted {
+        let ov = RingSys.atomic_load_8(ring_u64_ptr(ring_addr, RING_OFF_OVERRUNS), ATOMIC_RELAXED)
+        RingSys.atomic_store_8(ring_u64_mut_ptr(ring_addr, RING_OFF_OVERRUNS), ov + 1u64, ATOMIC_RELEASE)
+    }
+    let buf = ring_samples_ptr(ring_addr)
+    let f: u64 = 0u64
+    while f < frames_to_write {
+        let s = src.read_at(f)
+        let base_idx = w + f * 2u64
+        buf.write_at(base_idx & mask, s)
+        buf.write_at((base_idx + 1u64) & mask, s)
+        f += 1u64
+    }
+    RingSys.atomic_store_8(ring_u64_mut_ptr(ring_addr, RING_OFF_WRITE_IDX), w + to_write, ATOMIC_RELEASE)
+    to_write
+}
+
+/// Lock-free pop from the ring at `ring_addr` into a raw `f32` destination buffer.
+/// Any shortfall is zero-filled for glitch-free audio rendering; increments `underrun_count`.
+/// Returns the number of valid samples popped from the ring.
+pub fn ring_pop_raw_zero_fill(ring_addr: u64, dst: std.ffi.MutPtr<f32>, count: u64) -> u64 needs { RingSys, std.Unsafe } {
+    if count == 0u64 || dst.is_null() { return 0u64 }
+    if ring_addr == 0u64 {
+        let z: u64 = 0u64
+        while z < count {
+            dst.write_at(z, 0.0f32)
+            z += 1u64
+        }
+        return 0u64
+    }
+    let mask = RingSys.atomic_load_8(ring_u64_ptr(ring_addr, RING_OFF_MASK), ATOMIC_RELAXED)
+    let w = RingSys.atomic_load_8(ring_u64_ptr(ring_addr, RING_OFF_WRITE_IDX), ATOMIC_ACQUIRE)
+    let r = RingSys.atomic_load_8(ring_u64_ptr(ring_addr, RING_OFF_READ_IDX), ATOMIC_RELAXED)
+    let avail = if w >= r { w - r } else { 0u64 }
+    let to_read = if count <= avail { count } else { avail }
+    if to_read < count {
+        let un = RingSys.atomic_load_8(ring_u64_ptr(ring_addr, RING_OFF_UNDERRUNS), ATOMIC_RELAXED)
+        RingSys.atomic_store_8(ring_u64_mut_ptr(ring_addr, RING_OFF_UNDERRUNS), un + 1u64, ATOMIC_RELEASE)
+    }
+    let buf = ring_samples_ptr(ring_addr)
+    let i: u64 = 0u64
+    while i < to_read {
+        let sample = buf.read_at((r + i) & mask)
+        dst.write_at(i, move sample)
+        i += 1u64
+    }
+    while i < count {
+        dst.write_at(i, 0.0f32)
+        i += 1u64
+    }
+    RingSys.atomic_store_8(ring_u64_mut_ptr(ring_addr, RING_OFF_READ_IDX), r + to_read, ATOMIC_RELEASE)
+    to_read
+}
+
+/// Push a slice of `f32` samples into the ring with zero heap allocations and zero locks.
+/// Returns the number of samples written; increments `overrun_count` if the ring was full.
+pub fn NativePcmRing.push(ring: NativePcmRing, samples: [f32]) -> u64 needs { RingSys, std.Unsafe } {
+    if ring.base_addr == 0u64 || samples.len() == 0u64 { return 0u64 }
+    let cap = ring.cap
+    let mask = cap - 1u64
+    let r = RingSys.atomic_load_8(ring_u64_ptr(ring.base_addr, RING_OFF_READ_IDX), ATOMIC_ACQUIRE)
+    let w = RingSys.atomic_load_8(ring_u64_ptr(ring.base_addr, RING_OFF_WRITE_IDX), ATOMIC_RELAXED)
+    let used = if w >= r { w - r } else { 0u64 }
+    let free = if used >= cap { 0u64 } else { cap - used }
+    let count = samples.len()
+    let to_write = if count <= free { count } else { free }
+    if to_write < count {
+        let ov = RingSys.atomic_load_8(ring_u64_ptr(ring.base_addr, RING_OFF_OVERRUNS), ATOMIC_RELAXED)
+        RingSys.atomic_store_8(ring_u64_mut_ptr(ring.base_addr, RING_OFF_OVERRUNS), ov + 1u64, ATOMIC_RELEASE)
+    }
+    let buf = ring_samples_ptr(ring.base_addr)
+    let i: u64 = 0u64
+    while i < to_write {
+        let s = samples[i]
+        buf.write_at((w + i) & mask, s)
+        i += 1u64
+    }
+    RingSys.atomic_store_8(ring_u64_mut_ptr(ring.base_addr, RING_OFF_WRITE_IDX), w + to_write, ATOMIC_RELEASE)
+    to_write
+}
+
+/// Pop up to `out.len()` samples into `out` with zero heap allocations and zero locks.
+/// Any remaining tail slots in `out` are zero-filled; increments `underrun_count` on shortfall.
+/// Returns the number of valid samples popped.
+pub fn NativePcmRing.pop(ring: NativePcmRing, mut out: [f32]) -> u64 needs { RingSys, std.Unsafe } {
+    let count = out.len()
+    if count == 0u64 { return 0u64 }
+    if ring.base_addr == 0u64 {
+        let z: u64 = 0u64
+        while z < count {
+            out[z] = 0.0f32
+            z += 1u64
+        }
+        return 0u64
+    }
+    let mask = ring.cap - 1u64
+    let w = RingSys.atomic_load_8(ring_u64_ptr(ring.base_addr, RING_OFF_WRITE_IDX), ATOMIC_ACQUIRE)
+    let r = RingSys.atomic_load_8(ring_u64_ptr(ring.base_addr, RING_OFF_READ_IDX), ATOMIC_RELAXED)
+    let avail = if w >= r { w - r } else { 0u64 }
+    let to_read = if count <= avail { count } else { avail }
+    if to_read < count {
+        let un = RingSys.atomic_load_8(ring_u64_ptr(ring.base_addr, RING_OFF_UNDERRUNS), ATOMIC_RELAXED)
+        RingSys.atomic_store_8(ring_u64_mut_ptr(ring.base_addr, RING_OFF_UNDERRUNS), un + 1u64, ATOMIC_RELEASE)
+    }
+    let buf = ring_samples_ptr(ring.base_addr)
+    let i: u64 = 0u64
+    while i < to_read {
+        out[i] = buf.read_at((r + i) & mask)
+        i += 1u64
+    }
+    while i < count {
+        out[i] = 0.0f32
+        i += 1u64
+    }
+    RingSys.atomic_store_8(ring_u64_mut_ptr(ring.base_addr, RING_OFF_READ_IDX), r + to_read, ATOMIC_RELEASE)
+    to_read
+}
+
+/// Discard all unread samples by advancing `read_idx` to `write_idx`.
+pub fn NativePcmRing.clear(ring: NativePcmRing) needs { RingSys, std.Unsafe } {
+    if ring.base_addr == 0u64 { return }
+    let w = RingSys.atomic_load_8(ring_u64_ptr(ring.base_addr, RING_OFF_WRITE_IDX), ATOMIC_ACQUIRE)
+    RingSys.atomic_store_8(ring_u64_mut_ptr(ring.base_addr, RING_OFF_READ_IDX), w, ATOMIC_RELEASE)
+}
+
+/// Release the native heap memory backing `ring`.
+pub fn NativePcmRing.close(move ring: NativePcmRing) needs { RingSys, std.Unsafe } {
+    let addr = ring.base_addr
+    if addr != 0u64 {
+        RingSys.free(std.ffi.MutPtr.from_raw<u8>(addr))
+    }
+}

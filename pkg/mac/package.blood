@@ -1,0 +1,69 @@
+Package {
+    name: "dante.mac"
+    caps: [.Clock]
+    deps: [
+        Dep { name: "dante.model" }
+        Dep { name: "dante.ports" }
+        Dep { name: "objc", allow_ffi: true }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "NSApplication",
+            "NSStatusBar",
+            "NSStatusItem",
+            "NSStatusBarButton",
+            "NSMenu",
+            "NSMenuItem",
+            "NSEvent",
+            "NSImage",
+            "NSString",
+            "NSObject",
+            "sharedApplication",
+            "windows",
+            "count",
+            "objectAtIndex:",
+            "title",
+            "UTF8String",
+            "setLevel:",
+            "setCollectionBehavior:",
+            "setFrameTopLeftPoint:",
+            "systemStatusBar",
+            "statusItemWithLength:",
+            "removeStatusItem:",
+            "button",
+            "setMenu:",
+            "addItem:",
+            "addItemWithTitle:action:keyEquivalent:",
+            "separatorItem",
+            "setTag:",
+            "tag",
+            "setTitle:",
+            "setToolTip:",
+            "setImage:",
+            "setTemplate:",
+            "imageWithSystemSymbolName:accessibilityDescription:",
+            "setTarget:",
+            "setAction:",
+            "stringWithUTF8String:",
+            "mouseLocation",
+            "alloc",
+            "init",
+            "new",
+            "sel_registerName",
+            "dante_status_item_click",
+            "dante_ptt_hotkey_cb",
+            "GetApplicationEventTarget",
+            "InstallEventHandler",
+            "RemoveEventHandler",
+            "RegisterEventHotKey",
+            "UnregisterEventHotKey",
+            "GetEventKind",
+            "write",
+        ]
+        macos: Link {
+            frameworks: ["Foundation", "AppKit", "Carbon"]
+        }
+    }
+}

@@ -1,0 +1,147 @@
+namespace dante.rtp
+
+/// Parsed RTCP packet classification for RFC 5761 RTP/RTCP demultiplexing.
+@derive(Copy, Eq, Show)
+pub enum RtcpKind {
+    Sr { sender_ssrc: u32 }
+    Rr { sender_ssrc: u32 }
+    Sdes
+    Bye
+    App
+    Nack { sender_ssrc: u32, media_ssrc: u32, pid: u16, blp: u16 }
+    Pli { sender_ssrc: u32, media_ssrc: u32 }
+    Fir { sender_ssrc: u32, media_ssrc: u32, seq_nr: u8 }
+    Remb { sender_ssrc: u32 }
+    Unknown { pt: u8, fmt: u8 }
+    Invalid
+}
+
+/// RFC 5761 RTP/RTCP demultiplexing predicate (`pkt.len() >= 8 && pkt[1] in 192..=223`).
+pub fn is_rtcp_packet(pkt: [u8]) -> bool {
+    pkt.len() >= 8 && pkt[1] >= 192u8 && pkt[1] <= 223u8
+}
+
+/// Build an RTCP Picture Loss Indication (PLI) feedback packet (`PT=206, FMT=1`, 12 bytes).
+pub fn build_rtcp_pli(sender_ssrc: u32, media_ssrc: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(12)
+    out.push(0x81u8) // V=2, P=0, FMT=1
+    out.push(206u8)  // PT=206 (PSFB)
+    out.push_u16_be(2u16) // length in 32-bit words minus 1 (12 bytes -> 2)
+    out.push_u32_be(sender_ssrc)
+    out.push_u32_be(media_ssrc)
+    out
+}
+
+/// Build an RTCP Full Intra Request (FIR) feedback packet (`PT=206, FMT=4`, 20 bytes, RFC 5104).
+pub fn build_rtcp_fir(sender_ssrc: u32, media_ssrc: u32, seq_nr: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(20)
+    out.push(0x84u8) // V=2, P=0, FMT=4
+    out.push(206u8)  // PT=206 (PSFB)
+    out.push_u16_be(4u16) // length in 32-bit words minus 1 (20 bytes -> 4)
+    out.push_u32_be(sender_ssrc)
+    out.push_u32_be(0u32) // RFC 5104 §4.3.1: media source SSRC in common header is 0
+    // FCI entry: [u32_be target SSRC][u8 seq_nr][3 reserved zero bytes]
+    out.push_u32_be(media_ssrc)
+    out.push(seq_nr)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out
+}
+
+/// Build an RTCP Generic NACK feedback packet (`PT=205, FMT=1`, 16 bytes, RFC 4585).
+pub fn build_rtcp_nack(sender_ssrc: u32, media_ssrc: u32, pid: u16, blp: u16) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(16)
+    out.push(0x81u8) // V=2, P=0, FMT=1
+    out.push(205u8)  // PT=205 (RTPFB)
+    out.push_u16_be(3u16) // length in 32-bit words minus 1 (16 bytes -> 3)
+    out.push_u32_be(sender_ssrc)
+    out.push_u32_be(media_ssrc)
+    out.push_u16_be(pid)
+    out.push_u16_be(blp)
+    out
+}
+
+/// Build an RTCP Receiver Report (RR) packet with one report block (`PT=201`, 32 bytes, RFC 3550).
+pub fn build_rtcp_rr(
+    sender_ssrc: u32,
+    media_ssrc: u32,
+    frac_lost: u8,
+    cum_lost: u32,
+    highest_seq: u32,
+    jitter: u32,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(32)
+    out.push(0x81u8) // V=2, P=0, RC=1
+    out.push(201u8)  // PT=201 (RR)
+    out.push_u16_be(7u16) // length in 32-bit words minus 1 (32 bytes -> 7)
+    out.push_u32_be(sender_ssrc)
+    // Report block (24 bytes)
+    out.push_u32_be(media_ssrc)
+    let cum24: u32 = cum_lost & 0x00FF_FFFF
+    let lost_word: u32 = (frac_lost.to_u32() << 24) | cum24
+    out.push_u32_be(lost_word)
+    out.push_u32_be(highest_seq)
+    out.push_u32_be(jitter)
+    out.push_u32_be(0u32) // LSR
+    out.push_u32_be(0u32) // DLSR
+    out
+}
+
+/// Classify an RTCP packet header (first packet in a single or compound RTCP datagram).
+pub fn parse_rtcp_kind(pkt: [u8]) -> RtcpKind {
+    if !is_rtcp_packet(pkt) {
+        return .Invalid
+    }
+    let version = (pkt[0] >> 6) & 0x03
+    if version != 2u8 {
+        return .Invalid
+    }
+    let fmt = pkt[0] & 0x1F
+    let pt = pkt[1]
+    let sender_ssrc = std.bytes.load_u32_be(pkt, 4)
+
+    if pt == 200u8 {
+        return .Sr { sender_ssrc: sender_ssrc }
+    }
+    if pt == 201u8 {
+        return .Rr { sender_ssrc: sender_ssrc }
+    }
+    if pt == 202u8 {
+        return .Sdes
+    }
+    if pt == 203u8 {
+        return .Bye
+    }
+    if pt == 204u8 {
+        return .App
+    }
+    if pt == 205u8 && fmt == 1u8 {
+        if pkt.len() < 16 {
+            return .Invalid
+        }
+        let media_ssrc = std.bytes.load_u32_be(pkt, 8)
+        let pid = std.bytes.load_u16_be(pkt, 12)
+        let blp = std.bytes.load_u16_be(pkt, 14)
+        return .Nack { sender_ssrc: sender_ssrc, media_ssrc: media_ssrc, pid: pid, blp: blp }
+    }
+    if pt == 206u8 && fmt == 1u8 {
+        if pkt.len() < 12 {
+            return .Invalid
+        }
+        let media_ssrc = std.bytes.load_u32_be(pkt, 8)
+        return .Pli { sender_ssrc: sender_ssrc, media_ssrc: media_ssrc }
+    }
+    if pt == 206u8 && fmt == 4u8 {
+        if pkt.len() < 20 {
+            return .Invalid
+        }
+        let media_ssrc = std.bytes.load_u32_be(pkt, 12)
+        let seq_nr = pkt[16]
+        return .Fir { sender_ssrc: sender_ssrc, media_ssrc: media_ssrc, seq_nr: seq_nr }
+    }
+    if pt == 206u8 && fmt == 15u8 {
+        return .Remb { sender_ssrc: sender_ssrc }
+    }
+    .Unknown { pt: pt, fmt: fmt }
+}

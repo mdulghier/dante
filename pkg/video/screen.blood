@@ -1,0 +1,666 @@
+namespace dante.video
+
+/// Runtime state of a `ScreenCaptureKit` capture stream.
+@derive(Copy, Eq, Show)
+pub enum ScreenCaptureStatus {
+    Inactive
+    Running
+    PermissionDenied
+    SourceNotFound
+    Failed
+}
+
+// Native ScCompletionBox layout (32 bytes):
+//   +0:  lock (u32 os_unfair_lock + 4 bytes pad)
+//   +8:  result_ptr (u64, retained SCShareableContent or error flag)
+//   +16: done (u64: 0 = pending, 1 = completed)
+//   +24: timed_out (u64: 0 = waiting, 1 = caller timed out)
+priv const SC_BOX_BYTES: u64 = 32u64
+priv const SC_BOX_LOCK: u64 = 0u64
+priv const SC_BOX_RESULT: u64 = 8u64
+priv const SC_BOX_DONE: u64 = 16u64
+priv const SC_BOX_TIMED_OUT: u64 = 24u64
+
+// Timeout for SCShareableContent / SCStream start/stop completion handlers (1.5 seconds).
+priv const SC_TIMEOUT_NS: i64 = 1_500_000_000i64
+
+/// CoreGraphics + ScreenCaptureKit + dispatch semaphore FFI bindings.
+pub extern service ScSys {
+    fn cg_main_display_id() -> u32 = "CGMainDisplayID"
+    fn cg_display_width(display_id: u32) -> u64 = "CGDisplayPixelsWide"
+    fn cg_display_height(display_id: u32) -> u64 = "CGDisplayPixelsHigh"
+    fn cg_preflight_screen_capture() -> u8 = "CGPreflightScreenCaptureAccess"
+
+    fn dispatch_semaphore_create(value: i64) -> u64 = "dispatch_semaphore_create"
+    fn dispatch_semaphore_signal(sem: u64) -> i64 = "dispatch_semaphore_signal"
+    fn dispatch_semaphore_wait(sem: u64, timeout: u64) -> i64 = "dispatch_semaphore_wait"
+    fn dispatch_time(when: u64, delta: i64) -> u64 = "dispatch_time"
+
+    @c_symbol("dante_sc_sample_cb")
+    fn sc_sample_cb_fn() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, u64, u64, i64) -> ()>
+
+    @objc_class("NSArray")
+    fn nsarray_cls() -> objc.ObjcClass
+    @objc_class("SCShareableContent")
+    fn sc_content_cls() -> objc.ObjcClass
+    @objc_class("SCStreamConfiguration")
+    fn sc_config_cls() -> objc.ObjcClass
+    @objc_class("SCContentFilter")
+    fn sc_filter_cls() -> objc.ObjcClass
+    @objc_class("SCStream")
+    fn sc_stream_cls() -> objc.ObjcClass
+
+    @objc("array")
+    fn nsarray_empty(cls: objc.ObjcClass) -> objc.Id<objc.AnyObj>
+    @objc("alloc")
+    fn objc_alloc(cls: objc.ObjcClass) -> objc.Id<objc.AnyObj>
+
+    @objc("getShareableContentWithCompletionHandler:")
+    fn sc_get_shareable(cls: objc.ObjcClass, handler: objc.ObjcBlock<fn(u64, u64) -> ()>)
+    @objc_block("repeatable")
+    fn sc_content_block(f: (u64, u64) -> ()) -> objc.ObjcBlock<fn(u64, u64) -> ()>
+    @objc_block("repeatable")
+    fn sc_error_block(f: (u64) -> ()) -> objc.ObjcBlock<fn(u64) -> ()>
+
+    @objc("displays")
+    fn sc_displays(content: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>
+    @objc("windows")
+    fn sc_windows(content: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>
+    @objc("displayID")
+    fn sc_display_id(disp: objc.Id<objc.AnyObj>) -> u32
+    @objc("width")
+    fn sc_display_width(disp: objc.Id<objc.AnyObj>) -> i64
+    @objc("height")
+    fn sc_display_height(disp: objc.Id<objc.AnyObj>) -> i64
+    @objc("windowID")
+    fn sc_window_id(win: objc.Id<objc.AnyObj>) -> u32
+    @objc("title")
+    fn sc_window_title(win: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>
+    @objc("frame")
+    fn sc_window_frame(win: objc.Id<objc.AnyObj>) -> objc.CgRect
+    @objc("isOnScreen")
+    fn sc_window_on_screen(win: objc.Id<objc.AnyObj>) -> u8
+
+    @objc("setWidth:")
+    fn sc_cfg_set_width(cfg: objc.Id<objc.AnyObj>, w: u64)
+    @objc("setHeight:")
+    fn sc_cfg_set_height(cfg: objc.Id<objc.AnyObj>, h: u64)
+    @objc("setPixelFormat:")
+    fn sc_cfg_set_pixel_format(cfg: objc.Id<objc.AnyObj>, fmt: u32)
+    @objc("setShowsCursor:")
+    fn sc_cfg_set_shows_cursor(cfg: objc.Id<objc.AnyObj>, show: u8)
+
+    @objc("initWithDisplay:excludingWindows:")
+    fn sc_filter_init_display(
+        alloc_obj: objc.Id<objc.AnyObj>,
+        disp: objc.Id<objc.AnyObj>,
+        excl: objc.Id<objc.AnyObj>,
+    ) -> u64
+    @objc("initWithDesktopIndependentWindow:")
+    fn sc_filter_init_window(
+        alloc_obj: objc.Id<objc.AnyObj>,
+        win: objc.Id<objc.AnyObj>,
+    ) -> u64
+    @objc("initWithFilter:configuration:delegate:")
+    fn sc_stream_init(
+        alloc_obj: objc.Id<objc.AnyObj>,
+        filter: objc.Id<objc.AnyObj>,
+        cfg: objc.Id<objc.AnyObj>,
+        delegate: u64,
+    ) -> u64
+
+    @objc("addStreamOutput:type:sampleHandlerQueue:error:")
+    fn sc_stream_add_output(
+        stream: objc.Id<objc.AnyObj>,
+        out: objc.Id<objc.AnyObj>,
+        typ: i64,
+        q: u64,
+        err_out: u64,
+    ) -> u8
+    @objc("startCaptureWithCompletionHandler:")
+    fn sc_stream_start(stream: objc.Id<objc.AnyObj>, handler: objc.ObjcBlock<fn(u64) -> ()>)
+    @objc("stopCaptureWithCompletionHandler:")
+    fn sc_stream_stop(stream: objc.Id<objc.AnyObj>, handler: objc.ObjcBlock<fn(u64) -> ()>)
+}
+
+/// Objective-C IMP for `DanteScStreamOutput` (`stream:didOutputSampleBuffer:ofType:`).
+/// Extracts the screen `CVPixelBuffer` from `sampleBuffer` and publishes directly into `FrameMailbox`.
+@c_fn("dante_sc_sample_cb")
+pub fn dante_sc_sample_cb(
+    this: std.ffi.Ptr<u8>,
+    _cmd: objc.ObjcSel,
+    _stream: u64,
+    sample_buffer: u64,
+    output_type: i64,
+) {
+    // SCStreamOutputTypeScreen == 0
+    if this.is_null() || sample_buffer == 0u64 || output_type != 0i64 {
+        return ()
+    }
+    provide { CvSys, VtSys, objc.ClassRuntime, std.Unsafe } {
+        let ctx_ptr = objc.with_receiver<u64>(this, |obj: objc.Id<objc.AnyObj>| -> u64 {
+            let .Some(cls) = objc.object_class<objc.AnyObj>(obj) else { return 0u64 }
+            let .Some(iv) = objc.class_ivar(cls, "_ctx") else { return 0u64 }
+            objc.ivar_get<u64, objc.AnyObj>(obj, iv)
+        })
+        if ctx_ptr == 0u64 {
+            return ()
+        }
+        let pb = VtSys.cm_sample_get_image_buf(sample_buffer)
+        if pb == 0u64 {
+            return ()
+        }
+        let table_ptr = CvSys.atomic_load_8(ctx_ptr + CAP_CTX_TABLE, 2i32)
+        if table_ptr == 0u64 {
+            return ()
+        }
+        let slot = mem_read_u64(ctx_ptr + CAP_CTX_SLOT).to_u32()
+        let gen = mem_read_u64(ctx_ptr + CAP_CTX_GEN)
+        let ok = mailbox_publish_raw(table_ptr, slot, gen, pb, 0u64)
+        if ok {
+            let prev = CvSys.atomic_load_8(ctx_ptr + CAP_CTX_COUNT, 0i32)
+            CvSys.atomic_store_8(ctx_ptr + CAP_CTX_COUNT, prev + 1u64, 3i32)
+        }
+    }
+}
+
+/// Ensure the pure-Blood Objective-C delegate class `DanteScStreamOutput` is registered.
+priv fn ensure_sc_delegate_class() -> Option<objc.ObjcClass> needs { AvSys, ScSys, objc.Runtime, objc.ClassRuntime, std.Unsafe } {
+    let cname = std.ffi.cstr_static("DanteScStreamOutput")
+    if objc.Runtime.get_class(cname) is .Some(existing) {
+        return .Some(existing)
+    }
+    let super_cls = AvSys.nsobject_cls()
+    match objc.allocate_class(super_cls, "DanteScStreamOutput") {
+        .Ok(b) => {
+            let _ = objc.add_ivar(mut b, "_ctx", 8u64, 8u64, objc.ENC_U64)
+            let sel = objc.Runtime.sel_register(std.ffi.cstr_static("stream:didOutputSampleBuffer:ofType:"))
+            match objc.Imp.from_c_fn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, u64, u64, i64) -> ()>(ScSys.sc_sample_cb_fn()) {
+                .Some(imp) => {
+                    let _ = objc.add_method(mut b, sel, imp, "v@:@^vq")
+                }
+                .None => ()
+            }
+            let registered = objc.register_class(move b)
+            .Some(registered)
+        }
+        .Err(_) => objc.Runtime.get_class(cname)
+    }
+}
+
+/// Returns `true` when Screen Recording permission has already been granted by macOS TCC.
+pub fn has_screen_capture_permission() -> bool needs { ScSys } {
+    ScSys.cg_preflight_screen_capture() != 0u8
+}
+
+/// Query `SCShareableContent` synchronously with a bounded timeout (`SC_TIMEOUT_NS`).
+/// Returns a retained (`+1`) `SCShareableContent` raw pointer or `0` on permission denial/timeout.
+priv fn fetch_shareable_content_raw() -> u64 needs { CvSys, AvSys, ScSys, objc.BlockRuntime, std.Unsafe } {
+    if !has_screen_capture_permission() {
+        return 0u64
+    }
+    let box_ptr = CvSys.calloc(1u64, SC_BOX_BYTES)
+    if box_ptr == 0u64 {
+        return 0u64
+    }
+    let sem = ScSys.dispatch_semaphore_create(0i64)
+    if sem == 0u64 {
+        CvSys.free(box_ptr)
+        return 0u64
+    }
+    // Retain semaphore for the completion block so a late callback never signals a freed sem
+    let _ = CvSys.cf_retain(sem)
+    let blk = ScSys.sc_content_block(|content_raw: u64, _err_raw: u64| {
+        CvSys.lock_acquire(box_ptr + SC_BOX_LOCK)
+        let timed_out = mem_read_u64(box_ptr + SC_BOX_TIMED_OUT)
+        if timed_out == 0u64 {
+            if content_raw != 0u64 {
+                let retained = CvSys.cf_retain(content_raw)
+                mem_write_u64(box_ptr + SC_BOX_RESULT, retained)
+            }
+            mem_write_u64(box_ptr + SC_BOX_DONE, 1u64)
+            CvSys.lock_release(box_ptr + SC_BOX_LOCK)
+            let _ = ScSys.dispatch_semaphore_signal(sem)
+        } else {
+            CvSys.lock_release(box_ptr + SC_BOX_LOCK)
+            CvSys.free(box_ptr)
+        }
+        AvSys.dispatch_release(sem)
+    })
+
+    ScSys.sc_get_shareable(ScSys.sc_content_cls(), blk)
+    let deadline = ScSys.dispatch_time(0u64, SC_TIMEOUT_NS)
+    let _ = ScSys.dispatch_semaphore_wait(sem, deadline)
+    objc.block_release<fn(u64, u64) -> ()>(move blk)
+
+    CvSys.lock_acquire(box_ptr + SC_BOX_LOCK)
+    let done = mem_read_u64(box_ptr + SC_BOX_DONE)
+    let content_out = 0u64
+    if done != 0u64 {
+        content_out = mem_read_u64(box_ptr + SC_BOX_RESULT)
+        CvSys.lock_release(box_ptr + SC_BOX_LOCK)
+        CvSys.free(box_ptr)
+    } else {
+        mem_write_u64(box_ptr + SC_BOX_TIMED_OUT, 1u64)
+        CvSys.lock_release(box_ptr + SC_BOX_LOCK)
+    }
+    AvSys.dispatch_release(sem)
+    content_out
+}
+
+/// Enumerate available display and window capture sources.
+/// Always includes the main CoreGraphics display via `CGMainDisplayID`, and adds shareable
+/// `SCShareableContent` displays and on-screen titled windows when Screen Recording permission
+/// is granted (with a bounded timeout so it never hangs).
+pub fn list_capture_sources() -> Vec<dante.model.CaptureSourceInfo> needs { CvSys, AvSys, ScSys, objc.AutoreleasePool, objc.BlockRuntime, std.Unsafe } {
+    let out: Vec<dante.model.CaptureSourceInfo> = []
+    let main_id = ScSys.cg_main_display_id()
+    let main_w = ScSys.cg_display_width(main_id).to_u32()
+    let main_h = ScSys.cg_display_height(main_id).to_u32()
+
+    let content_raw = fetch_shareable_content_raw()
+    if content_raw != 0u64 {
+        objc.with_autorelease_pool<()>(|| {
+            objc.with_receiver<()>(std.ffi.Ptr.from_raw<u8>(content_raw), |content_id: objc.Id<objc.AnyObj>| {
+                match ScSys.sc_displays(content_id) {
+                    .Some(disps) => {
+                        let nd = AvSys.nsarray_count(disps)
+                        let i = 0u64
+                        while i < nd {
+                            let d = AvSys.nsarray_at(disps, i)
+                            let did = ScSys.sc_display_id(d)
+                            let dw = ScSys.sc_display_width(d)
+                            let dh = ScSys.sc_display_height(d)
+                            objc.end_autoreleased(move d)
+                            let idx = i + 1u64
+                            let label = if did == main_id { "Main Display" } else { "Display $idx" }
+                            out.push(dante.model.CaptureSourceInfo {
+                                id: did,
+                                kind: .Display,
+                                title: label,
+                                width: if dw > 0i64 { dw.to_u32() } else { main_w },
+                                height: if dh > 0i64 { dh.to_u32() } else { main_h },
+                            })
+                            i = i + 1u64
+                        }
+                        objc.end_autoreleased(move disps)
+                    }
+                    .None => ()
+                }
+
+                match ScSys.sc_windows(content_id) {
+                    .Some(wins) => {
+                        let nw = AvSys.nsarray_count(wins)
+                        let i = 0u64
+                        while i < nw {
+                            let w = AvSys.nsarray_at(wins, i)
+                            let on_screen = ScSys.sc_window_on_screen(w) != 0u8
+                            let wid = ScSys.sc_window_id(w)
+                            let title = consume_nsstring(move ScSys.sc_window_title(w))
+                            let rect = ScSys.sc_window_frame(w)
+                            objc.end_autoreleased(move w)
+                            let rw = if rect.size.width > 0.0 { rect.size.width.to_u32() } else { 0u32 }
+                            let rh = if rect.size.height > 0.0 { rect.size.height.to_u32() } else { 0u32 }
+                            if on_screen && title.len() > 0u64 && rw >= 64u32 && rh >= 64u32 {
+                                out.push(dante.model.CaptureSourceInfo {
+                                    id: wid,
+                                    kind: .Window,
+                                    title,
+                                    width: rw,
+                                    height: rh,
+                                })
+                            }
+                            i = i + 1u64
+                        }
+                        objc.end_autoreleased(move wins)
+                    }
+                    .None => ()
+                }
+            })
+        })
+        CvSys.cf_release(content_raw)
+    }
+
+    // Ensure at least the main display is always listed even without TCC permission
+    if out.len() == 0u64 && main_id != 0u32 {
+        out.push(dante.model.CaptureSourceInfo {
+            id: main_id,
+            kind: .Display,
+            title: "Main Display",
+            width: if main_w > 0u32 { main_w } else { 1920u32 },
+            height: if main_h > 0u32 { main_h } else { 1080u32 },
+        })
+    }
+    out
+}
+
+/// Active ScreenCaptureKit display or window capture session publishing `32BGRA`
+/// frames directly into `FrameMailbox` slot 2 (`SLOT_LOCAL_SCREEN`).
+pub struct ScreenCapture {
+    pub status: ScreenCaptureStatus
+    pub source_id: u32
+    pub width: u32
+    pub height: u32
+    pub slot: u32
+    pub session_gen: u64
+    priv stream_raw: u64
+    priv delegate_raw: u64
+    priv queue_raw: u64
+    priv ctx_ptr: u64
+}
+
+pub fn ScreenCapture.inactive(source_id: u32, width: u32, height: u32, session_gen: u64, status: ScreenCaptureStatus) -> ScreenCapture {
+    ScreenCapture {
+        status,
+        source_id,
+        width,
+        height,
+        slot: SLOT_LOCAL_SCREEN,
+        session_gen,
+        stream_raw: 0u64,
+        delegate_raw: 0u64,
+        queue_raw: 0u64,
+        ctx_ptr: 0u64,
+    }
+}
+
+/// Number of screen frames published into `FrameMailbox` so far.
+pub fn ScreenCapture.captured_frames(cap: ScreenCapture) -> u64 needs { CvSys } {
+    if cap.ctx_ptr == 0u64 { return 0u64 }
+    CvSys.atomic_load_8(cap.ctx_ptr + CAP_CTX_COUNT, 2i32)
+}
+
+/// Run a ScreenCaptureKit start/stop completion call synchronously with bounded timeout.
+priv fn wait_sc_error_op(
+    stream_raw: u64,
+    is_start: bool,
+) -> bool needs { CvSys, AvSys, ScSys, objc.BlockRuntime, std.Unsafe } {
+    let box_ptr = CvSys.calloc(1u64, SC_BOX_BYTES)
+    if box_ptr == 0u64 {
+        return false
+    }
+    let sem = ScSys.dispatch_semaphore_create(0i64)
+    if sem == 0u64 {
+        CvSys.free(box_ptr)
+        return false
+    }
+    let _ = CvSys.cf_retain(sem)
+    let blk = ScSys.sc_error_block(|err_raw: u64| {
+        CvSys.lock_acquire(box_ptr + SC_BOX_LOCK)
+        let timed_out = mem_read_u64(box_ptr + SC_BOX_TIMED_OUT)
+        if timed_out == 0u64 {
+            mem_write_u64(box_ptr + SC_BOX_RESULT, if err_raw == 0u64 { 1u64 } else { 0u64 })
+            mem_write_u64(box_ptr + SC_BOX_DONE, 1u64)
+            CvSys.lock_release(box_ptr + SC_BOX_LOCK)
+            let _ = ScSys.dispatch_semaphore_signal(sem)
+        } else {
+            CvSys.lock_release(box_ptr + SC_BOX_LOCK)
+            CvSys.free(box_ptr)
+        }
+        AvSys.dispatch_release(sem)
+    })
+
+    objc.with_receiver<()>(std.ffi.Ptr.from_raw<u8>(stream_raw), |s_id: objc.Id<objc.AnyObj>| {
+        if is_start {
+            ScSys.sc_stream_start(s_id, blk)
+        } else {
+            ScSys.sc_stream_stop(s_id, blk)
+        }
+    })
+    let deadline = ScSys.dispatch_time(0u64, SC_TIMEOUT_NS)
+    let _ = ScSys.dispatch_semaphore_wait(sem, deadline)
+    objc.block_release<fn(u64) -> ()>(move blk)
+
+    CvSys.lock_acquire(box_ptr + SC_BOX_LOCK)
+    let done = mem_read_u64(box_ptr + SC_BOX_DONE)
+    let ok = false
+    if done != 0u64 {
+        ok = mem_read_u64(box_ptr + SC_BOX_RESULT) != 0u64
+        CvSys.lock_release(box_ptr + SC_BOX_LOCK)
+        CvSys.free(box_ptr)
+    } else {
+        mem_write_u64(box_ptr + SC_BOX_TIMED_OUT, 1u64)
+        CvSys.lock_release(box_ptr + SC_BOX_LOCK)
+    }
+    AvSys.dispatch_release(sem)
+    ok
+}
+
+priv fn retain_display_filter(
+    d: objc.Id<objc.AnyObj>,
+    excl: objc.Id<objc.AnyObj>,
+) -> u64 needs { ScSys, objc.AutoreleasePool } {
+    let alloc_f = ScSys.objc_alloc(ScSys.sc_filter_cls())
+    let raw = ScSys.sc_filter_init_display(alloc_f, d, excl)
+    objc.end_autoreleased(move alloc_f)
+    raw
+}
+
+priv fn retain_window_filter(
+    w: objc.Id<objc.AnyObj>,
+) -> u64 needs { ScSys, objc.AutoreleasePool } {
+    let alloc_f = ScSys.objc_alloc(ScSys.sc_filter_cls())
+    let raw = ScSys.sc_filter_init_window(alloc_f, w)
+    objc.end_autoreleased(move alloc_f)
+    raw
+}
+
+priv fn find_sc_filter_raw(
+    content_raw: u64,
+    wanted_id: u32,
+) -> u64 needs { AvSys, ScSys, objc.ObjcArc, objc.AutoreleasePool, std.Unsafe } {
+    objc.with_receiver<u64>(std.ffi.Ptr.from_raw<u8>(content_raw), |content_id: objc.Id<objc.AnyObj>| -> u64 {
+        let found = 0u64
+        let excl = ScSys.nsarray_empty(ScSys.nsarray_cls())
+
+        // 1. Check displays
+        let disps_opt = ScSys.sc_displays(content_id)
+        match move disps_opt {
+            .Some(disps) => {
+                let nd = AvSys.nsarray_count(disps)
+                let i = 0u64
+                while i < nd && found == 0u64 {
+                    let d = AvSys.nsarray_at(disps, i)
+                    if ScSys.sc_display_id(d) == wanted_id {
+                        found = retain_display_filter(d, excl)
+                    }
+                    objc.end_autoreleased(move d)
+                    i = i + 1u64
+                }
+                objc.end_autoreleased(move disps)
+            }
+            .None => ()
+        }
+
+        // 2. Check windows if no display matched
+        if found == 0u64 {
+            let wins_opt = ScSys.sc_windows(content_id)
+            match move wins_opt {
+                .Some(wins) => {
+                    let nw = AvSys.nsarray_count(wins)
+                    let i = 0u64
+                    while i < nw && found == 0u64 {
+                        let w = AvSys.nsarray_at(wins, i)
+                        if ScSys.sc_window_id(w) == wanted_id {
+                            found = retain_window_filter(w)
+                        }
+                        objc.end_autoreleased(move w)
+                        i = i + 1u64
+                    }
+                    objc.end_autoreleased(move wins)
+                }
+                .None => ()
+            }
+        }
+        objc.end_autoreleased(move excl)
+        found
+    })
+}
+
+priv fn init_sc_stream_id(
+    fid: objc.Id<objc.AnyObj>,
+    cid: objc.Id<objc.AnyObj>,
+) -> u64 needs { ScSys, objc.AutoreleasePool } {
+    let alloc_s = ScSys.objc_alloc(ScSys.sc_stream_cls())
+    let raw = ScSys.sc_stream_init(alloc_s, fid, cid, 0u64)
+    objc.end_autoreleased(move alloc_s)
+    raw
+}
+
+priv fn create_sc_stream_raw(
+    filter_raw: u64,
+    cfg_raw: u64,
+) -> u64 needs { ScSys, objc.AutoreleasePool, std.Unsafe } {
+    objc.with_receiver<u64>(std.ffi.Ptr.from_raw<u8>(filter_raw), |fid: objc.Id<objc.AnyObj>| -> u64 {
+        objc.with_receiver<u64>(std.ffi.Ptr.from_raw<u8>(cfg_raw), |cid: objc.Id<objc.AnyObj>| -> u64 {
+            init_sc_stream_id(fid, cid)
+        })
+    })
+}
+
+/// Start capturing a display or window (`source_id == 0` picks the main display) via
+/// `ScreenCaptureKit`, delivering `32BGRA` frames into `mailbox` at `SLOT_LOCAL_SCREEN`.
+pub fn ScreenCapture.start(
+    source_id: u32,
+    width: u32,
+    height: u32,
+    mailbox: FrameMailbox,
+    session_gen: u64,
+) -> ScreenCapture needs { CvSys, AvSys, ScSys, objc.Runtime, objc.ObjcArc, objc.AutoreleasePool, objc.BlockRuntime, objc.ClassRuntime, std.Unsafe } {
+    let target_w = if width > 0u32 { width } else { 1280u32 }
+    let target_h = if height > 0u32 { height } else { 720u32 }
+    if mailbox.raw_table() == 0u64 {
+        return ScreenCapture.inactive(source_id, target_w, target_h, session_gen, .Failed)
+    }
+    if !has_screen_capture_permission() {
+        return ScreenCapture.inactive(source_id, target_w, target_h, session_gen, .PermissionDenied)
+    }
+    let content_raw = fetch_shareable_content_raw()
+    if content_raw == 0u64 {
+        return ScreenCapture.inactive(source_id, target_w, target_h, session_gen, .PermissionDenied)
+    }
+
+    let wanted_id = if source_id != 0u32 { source_id } else { ScSys.cg_main_display_id() }
+    let .Some(del_cls) = ensure_sc_delegate_class() else {
+        CvSys.cf_release(content_raw)
+        return ScreenCapture.inactive(wanted_id, target_w, target_h, session_gen, .Failed)
+    }
+
+    let res = objc.with_autorelease_pool<ScreenCapture>(|| -> ScreenCapture {
+        let filter_raw = find_sc_filter_raw(content_raw, wanted_id)
+
+        if filter_raw == 0u64 {
+            ScreenCapture.inactive(wanted_id, target_w, target_h, session_gen, .SourceNotFound)
+        } else {
+            // Configure SCStreamConfiguration (width, height, 32BGRA, showsCursor = YES)
+            let cfg_obj = AvSys.objc_new(ScSys.sc_config_cls())
+            let cfg_raw = objc.with_id<objc.AnyObj, u64>(cfg_obj, |cid: objc.Id<objc.AnyObj>| -> u64 {
+                ScSys.sc_cfg_set_width(cid, target_w.to_u64())
+                ScSys.sc_cfg_set_height(cid, target_h.to_u64())
+                ScSys.sc_cfg_set_pixel_format(cid, PIXEL_FORMAT_BGRA32)
+                ScSys.sc_cfg_set_shows_cursor(cid, 1u8)
+                AvSys.cf_retain_id(cid)
+            })
+            objc.release<objc.AnyObj>(move cfg_obj)
+
+            let stream_raw = create_sc_stream_raw(filter_raw, cfg_raw)
+            CvSys.cf_release(cfg_raw)
+            CvSys.cf_release(filter_raw)
+
+            if stream_raw == 0u64 {
+                ScreenCapture.inactive(wanted_id, target_w, target_h, session_gen, .Failed)
+            } else {
+                // Allocate delegate context and attach DanteScStreamOutput
+                let ctx_ptr = CvSys.calloc(1u64, CAP_CTX_BYTES)
+                if ctx_ptr == 0u64 {
+                    CvSys.cf_release(stream_raw)
+                    ScreenCapture.inactive(wanted_id, target_w, target_h, session_gen, .Failed)
+                } else {
+                    mem_write_u64(ctx_ptr + CAP_CTX_TABLE, mailbox.raw_table())
+                    mem_write_u64(ctx_ptr + CAP_CTX_SLOT, SLOT_LOCAL_SCREEN.to_u64())
+                    mem_write_u64(ctx_ptr + CAP_CTX_GEN, session_gen)
+                    CvSys.atomic_store_8(ctx_ptr + CAP_CTX_COUNT, 0u64, 3i32)
+
+                    let del_obj = AvSys.objc_new(del_cls)
+                    let delegate_raw = objc.with_id<objc.AnyObj, u64>(del_obj, |did: objc.Id<objc.AnyObj>| -> u64 {
+                        if objc.class_ivar(del_cls, "_ctx") is .Some(iv) {
+                            objc.ivar_set<u64, objc.AnyObj>(did, iv, ctx_ptr)
+                        }
+                        AvSys.cf_retain_id(did)
+                    })
+                    objc.release<objc.AnyObj>(move del_obj)
+
+                    let queue_raw = AvSys.dispatch_queue_create(std.ffi.cstr_static("com.dante.video.screen"), 0u64)
+                    let err_box = CvSys.calloc(1u64, 8u64)
+                    let added = objc.with_receiver<u8>(std.ffi.Ptr.from_raw<u8>(stream_raw), |sid: objc.Id<objc.AnyObj>| -> u8 {
+                        objc.with_receiver<u8>(std.ffi.Ptr.from_raw<u8>(delegate_raw), |did: objc.Id<objc.AnyObj>| -> u8 {
+                            ScSys.sc_stream_add_output(sid, did, 0i64, queue_raw, err_box)
+                        })
+                    })
+                    CvSys.free(err_box)
+
+                    if added == 0u8 || !wait_sc_error_op(stream_raw, true) {
+                        CvSys.atomic_store_8(ctx_ptr + CAP_CTX_TABLE, 0u64, 3i32)
+                        let stopped = if added != 0u8 { wait_sc_error_op(stream_raw, false) } else { true }
+                        if queue_raw != 0u64 { AvSys.dispatch_release(queue_raw) }
+                        CvSys.cf_release(delegate_raw)
+                        CvSys.cf_release(stream_raw)
+                        if stopped {
+                            CvSys.free(ctx_ptr)
+                        }
+                        ScreenCapture.inactive(wanted_id, target_w, target_h, session_gen, .Failed)
+                    } else {
+                        ScreenCapture {
+                            status: .Running,
+                            source_id: wanted_id,
+                            width: target_w,
+                            height: target_h,
+                            slot: SLOT_LOCAL_SCREEN,
+                            session_gen,
+                            stream_raw,
+                            delegate_raw,
+                            queue_raw,
+                            ctx_ptr,
+                        }
+                    }
+                }
+            }
+        }
+    })
+
+    CvSys.cf_release(content_raw)
+    res
+}
+
+/// Start screen capture configured from a `dante.model.StreamQuality` preset.
+pub fn ScreenCapture.start_for_quality(
+    source_id: u32,
+    quality: dante.model.StreamQuality,
+    mailbox: FrameMailbox,
+    session_gen: u64,
+) -> ScreenCapture needs { CvSys, AvSys, ScSys, objc.Runtime, objc.ObjcArc, objc.AutoreleasePool, objc.BlockRuntime, objc.ClassRuntime, std.Unsafe } {
+    ScreenCapture.start(source_id, quality.width(), quality.height(), mailbox, session_gen)
+}
+
+/// Stop the `SCStream` capture, disarm its context atomically, and release native resources.
+/// If `stopCaptureWithCompletionHandler:` times out, `ctx_ptr` stays disarmed (`table_ptr = 0`)
+/// instead of being freed under a potentially still-active macOS capture callback.
+pub fn ScreenCapture.stop_and_close(move cap: ScreenCapture) needs { CvSys, AvSys, ScSys, objc.BlockRuntime, std.Unsafe } {
+    if cap.ctx_ptr != 0u64 {
+        CvSys.atomic_store_8(cap.ctx_ptr + CAP_CTX_TABLE, 0u64, 3i32)
+    }
+    let stopped = true
+    if cap.stream_raw != 0u64 {
+        stopped = wait_sc_error_op(cap.stream_raw, false)
+        CvSys.cf_release(cap.stream_raw)
+    }
+    if cap.delegate_raw != 0u64 {
+        CvSys.cf_release(cap.delegate_raw)
+    }
+    if cap.queue_raw != 0u64 {
+        AvSys.dispatch_release(cap.queue_raw)
+    }
+    if stopped && cap.ctx_ptr != 0u64 {
+        CvSys.free(cap.ctx_ptr)
+    }
+}

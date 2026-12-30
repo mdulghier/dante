@@ -1,0 +1,35 @@
+namespace dante.model
+
+test "stream quality dimensions and bitrates" {
+    assert StreamQuality.P720Fps30.width() == 1280
+    assert StreamQuality.P720Fps30.height() == 720
+    assert StreamQuality.P720Fps30.fps() == 30
+    assert StreamQuality.P1080Fps60.width() == 1920
+    assert StreamQuality.P1080Fps60.height() == 1080
+    assert StreamQuality.P1080Fps60.fps() == 60
+    assert StreamQuality.SourceFps60.bitrate_bps() > StreamQuality.P1080Fps60.bitrate_bps()
+}
+
+test "format_duration formats mm:ss and hh:mm:ss" {
+    assert format_duration(0) == "00:00"
+    assert format_duration(65) == "01:05"
+    assert format_duration(3661) == "1:01:01"
+}
+
+test "transmitting respects mute deafen vad and ptt" {
+    let prefs = MediaPrefs { input_mode: .PushToTalk }
+    let call = CallState { phase: .Connected, ptt_active: true }
+    assert call.is_transmitting(prefs)
+    call.self_mute = true
+    assert !call.is_transmitting(prefs)
+    call.self_mute = false
+    call.self_deaf = true
+    assert !call.is_transmitting(prefs)
+    call.self_deaf = false
+    call.ptt_active = false
+    assert !call.is_transmitting(prefs)
+
+    let vad_prefs = MediaPrefs { input_mode: .VoiceActivity }
+    call.local_speaking = true
+    assert call.is_transmitting(vad_prefs)
+}

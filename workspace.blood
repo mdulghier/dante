@@ -1,0 +1,23 @@
+Workspace {
+    toolchain: "0.0.26"
+    members: [
+        "app",
+        "vendor/objc",
+        "pkg/model",
+        "pkg/ports",
+        "pkg/control",
+        "pkg/auth",
+        "pkg/gateway",
+        "pkg/voice",
+        "pkg/rtp",
+        "pkg/dave",
+        "pkg/audio",
+        "pkg/video",
+        "pkg/mac",
+        "pkg/ui",
+    ]
+    grants: [
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

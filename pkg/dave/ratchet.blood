@@ -1,0 +1,336 @@
+namespace dante.dave
+
+/// Label prefix mandated by RFC 9420 §8 for MLS 1.0 `ExpandWithLabel`.
+priv const MLS_LABEL_PREFIX: str = "MLS 1.0 "
+
+/// DAVE exporter label for deriving per-sender 16-byte base secrets.
+pub const DAVE_EXPORTER_LABEL: str = "Discord Secure Frames v0"
+
+/// Maximum number of recent generation keys cached inside a `HashRatchet`.
+pub const RATCHET_CACHE_SIZE: u64 = 64
+
+/// Maximum forward generation jump allowed in a single call (DoS guard).
+pub const RATCHET_MAX_FORWARD_GAP: u32 = 250
+
+/// Encodes an unsigned 64-bit integer in ULEB128 format, appending to `out`.
+pub fn encode_uleb128(val: u64, mut out: std.bytes.Bytes) {
+    let v = val
+    loop {
+        let byte: u8 = (v & 0x7Fu64).to_u8()
+        v = v >> 7
+        if v != 0u64 {
+            out.push_byte(byte | 0x80u8)
+        } else {
+            out.push_byte(byte)
+            break
+        }
+    }
+}
+
+/// Decodes a ULEB128 unsigned 64-bit integer from `data` starting at `offset`,
+/// advancing `offset` past the decoded bytes. Rejects truncated and overflowing encodings.
+pub fn decode_uleb128(data: [u8], mut offset: u64) -> u64 fails { dante.ports.CryptoError } {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    loop {
+        if offset >= data.len {
+            fail crypto_error("decode_uleb128: truncated varint")
+        }
+        let b = data[offset]
+        offset += 1
+        if shift == 63u64 {
+            // Only bit 0 fits into bit 63 of u64, and continuation bit must be 0.
+            if b > 1u8 {
+                fail crypto_error("decode_uleb128: u64 overflow")
+            }
+            result = result | (b.to_u64() << 63)
+            return result
+        }
+        if shift > 63u64 {
+            fail crypto_error("decode_uleb128: u64 overflow")
+        }
+        let low = (b & 0x7Fu8).to_u64()
+        result = result | (low << shift)
+        if (b & 0x80u8) == 0u8 {
+            return result
+        }
+        shift += 7
+    }
+}
+
+/// Writes an MLS RFC 9420 §2.1.2 variable-length vector prefix (`<V>`).
+pub fn mls_write_varint(len: u64, mut out: std.bytes.Bytes) fails { dante.ports.CryptoError } {
+    if len < 64u64 {
+        out.push_byte(len.to_u8())
+    } else if len < 16384u64 {
+        let v: u16 = 0x4000u16 | len.to_u16()
+        out.push_u16_be(v)
+    } else if len < 1073741824u64 {
+        let v: u32 = 0x8000_0000u32 | len.to_u32()
+        out.push_u32_be(v)
+    } else {
+        fail crypto_error("mls_write_varint: length exceeds 2^30 - 1")
+    }
+}
+
+/// Reads an MLS RFC 9420 §2.1.2 variable-length vector prefix (`<V>`), advancing `offset`.
+pub fn mls_read_varint(data: [u8], mut offset: u64) -> u64 fails { dante.ports.CryptoError } {
+    if offset >= data.len {
+        fail crypto_error("mls_read_varint: truncated input")
+    }
+    let first = data[offset]
+    let prefix = first >> 6
+    if prefix == 0u8 {
+        offset += 1
+        return (first & 0x3Fu8).to_u64()
+    } else if prefix == 1u8 {
+        if offset + 2 > data.len {
+            fail crypto_error("mls_read_varint: truncated 2-byte varint")
+        }
+        let v = (std.bytes.load_u16_be(data, offset) & 0x3FFFu16).to_u64()
+        offset += 2
+        if v < 64u64 {
+            fail crypto_error("mls_read_varint: non-minimal 2-byte varint")
+        }
+        return v
+    } else if prefix == 2u8 {
+        if offset + 4 > data.len {
+            fail crypto_error("mls_read_varint: truncated 4-byte varint")
+        }
+        let v = (std.bytes.load_u32_be(data, offset) & 0x3FFF_FFFFu32).to_u64()
+        offset += 4
+        if v < 16384u64 {
+            fail crypto_error("mls_read_varint: non-minimal 4-byte varint")
+        }
+        return v
+    } else {
+        fail crypto_error("mls_read_varint: reserved 2-bit prefix 0b11")
+    }
+}
+
+/// RFC 9420 §8 `ExpandWithLabel(secret, label, context, length)` over HKDF-SHA-256.
+/// Encodes TLS/MLS `KDFLabel { uint16 length; opaque label<V> = "MLS 1.0 " + label; opaque context<V>; }`.
+pub fn expand_with_label(
+    secret: [u8],
+    label: str,
+    context: [u8],
+    mut out: [u8],
+) fails { dante.ports.CryptoError } {
+    if out.len > 65535u64 {
+        fail crypto_error("expand_with_label: output length exceeds u16::MAX")
+    }
+    let full_label_len = MLS_LABEL_PREFIX.len() + label.len()
+    let info = std.bytes.Bytes.with_capacity(2 + 4 + full_label_len + 4 + context.len)
+    defer info.zeroize()
+    info.push_u16_be(out.len.to_u16())
+    mls_write_varint(full_label_len, mut info)?
+    info.push_str(MLS_LABEL_PREFIX)
+    info.push_str(label)
+    mls_write_varint(context.len, mut info)?
+    info.push_bytes(context)
+    try {
+        std.crypto.hkdf_sha256_expand_into(secret, info.view_of(), mut out)?
+    } catch {
+        _ => fail crypto_error("expand_with_label: HKDF-SHA-256 expand failed")
+    }
+}
+
+/// Derives a sender's 16-byte DAVE base secret from the MLS epoch exporter secret
+/// using label `"Discord Secure Frames v0"` and little-endian 8-byte `sender_user_id` context.
+pub fn derive_sender_base_secret(
+    exporter_secret: [u8; 32],
+    sender_user_id: u64,
+) -> [u8; 16] fails { dante.ports.CryptoError } {
+    let ctx: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut ctx, 0, sender_user_id)
+    let base_secret: [u8; 16] = [0u8; 16]
+    expand_with_label(exporter_secret, DAVE_EXPORTER_LABEL, ctx, mut base_secret)?
+    base_secret
+}
+
+/// Cached `(generation, 16-byte AES-128-GCM key)` entry in a `HashRatchet`.
+@derive(Copy)
+priv struct CachedGenKey {
+    priv valid: bool
+    priv generation: u32
+    priv key: [u8; 16]
+}
+
+priv fn empty_cached_key() -> CachedGenKey {
+    CachedGenKey { valid: false, generation: 0u32, key: [0u8; 16] }
+}
+
+/// RFC 9420 §9.1 / DAVE sender `HashRatchet` deriving 16-byte AES-128-GCM keys per generation
+/// with bounded caching of recent generations for out-of-order media frames.
+pub struct HashRatchet {
+    priv current_secret: [u8; 16]
+    priv current_generation: u32
+    priv cache: [CachedGenKey; 64]
+    priv cache_next_slot: u64
+    priv wiped: bool
+}
+
+/// Initializes a `HashRatchet` at generation `0` from a 16-byte sender base secret.
+pub fn HashRatchet.from_base_secret(base_secret: [u8; 16]) -> HashRatchet {
+    HashRatchet {
+        current_secret: base_secret,
+        current_generation: 0u32,
+        cache: [empty_cached_key(); 64],
+        cache_next_slot: 0u64,
+        wiped: false,
+    }
+}
+
+/// Extracts the 8-bit DAVE key generation from a 32-bit truncated frame nonce:
+/// `g = (truncated_nonce >> 24) & 0xFF`.
+pub fn HashRatchet.generation_from_nonce(truncated_nonce: u32) -> u32 {
+    (truncated_nonce >> 24) & 0xFFu32
+}
+
+/// Returns the next un-ratcheted generation frontier of this ratchet.
+pub fn HashRatchet.current_generation(r: HashRatchet) -> u32 {
+    r.current_generation
+}
+
+/// Looks up a previously derived generation key in the ring cache.
+priv fn HashRatchet.find_cached(r: HashRatchet, generation: u32) -> Option<[u8; 16]> {
+    for i in 0u64..RATCHET_CACHE_SIZE {
+        if r.cache[i].valid && r.cache[i].generation == generation {
+            return .Some(r.cache[i].key)
+        }
+    }
+    .None
+}
+
+/// Inserts a derived `(generation, key)` into the ring cache, wiping any evicted slot.
+priv fn HashRatchet.store_cached(mut r: HashRatchet, generation: u32, key: [u8; 16]) {
+    let slot = r.cache_next_slot
+    if r.cache[slot].valid {
+        std.mem.volatile_zero(mut r.cache[slot].key)
+    }
+    r.cache[slot] = CachedGenKey { valid: true, generation, key }
+    r.cache_next_slot = (slot + 1u64) % RATCHET_CACHE_SIZE
+}
+
+/// Derives (or fetches from cache) the 16-byte AES-128-GCM key for `generation`.
+/// Ratchets `current_secret` forward as needed using RFC 9420 §9.1 `DeriveTreeSecret`
+/// (`ExpandWithLabel(secret_g, "key" / "secret", u32_be(g), 16)`).
+pub fn HashRatchet.key_for_generation(
+    mut r: HashRatchet,
+    generation: u32,
+) -> [u8; 16] fails { dante.ports.CryptoError } {
+    if r.wiped {
+        fail crypto_error("HashRatchet: ratchet has been wiped")
+    }
+    match r.find_cached(generation) {
+        .Some(k) => return k
+        .None => ()
+    }
+    if generation < r.current_generation {
+        fail crypto_error("HashRatchet: generation expired from cache")
+    }
+    let gap = generation - r.current_generation
+    if gap > RATCHET_MAX_FORWARD_GAP {
+        fail crypto_error("HashRatchet: generation jump exceeds maximum allowed gap")
+    }
+    let result: [u8; 16] = [0u8; 16]
+    while r.current_generation <= generation {
+        let g = r.current_generation
+        let gen_ctx: [u8; 4] = [0u8; 4]
+        std.bytes.store_u32_be_slice(mut gen_ctx, 0, g)
+        let key_g: [u8; 16] = [0u8; 16]
+        expand_with_label(r.current_secret, "key", gen_ctx, mut key_g)?
+        let next_secret: [u8; 16] = [0u8; 16]
+        expand_with_label(r.current_secret, "secret", gen_ctx, mut next_secret)?
+        std.mem.volatile_zero(mut r.current_secret)
+        r.current_secret = next_secret
+        r.store_cached(g, key_g)
+        if g == generation {
+            result = key_g
+        }
+        r.current_generation += 1u32
+    }
+    result
+}
+
+/// Derives the 16-byte AES-128-GCM key for the generation encoded in `truncated_nonce`.
+pub fn HashRatchet.key_for_nonce(
+    mut r: HashRatchet,
+    truncated_nonce: u32,
+) -> [u8; 16] fails { dante.ports.CryptoError } {
+    let gen = HashRatchet.generation_from_nonce(truncated_nonce)
+    r.key_for_generation(gen)?
+}
+
+/// Volatile-zeroes the current ratchet secret and all cached generation keys.
+pub fn HashRatchet.wipe(mut r: HashRatchet) {
+    std.mem.volatile_zero(mut r.current_secret)
+    for i in 0u64..RATCHET_CACHE_SIZE {
+        std.mem.volatile_zero(mut r.cache[i].key)
+        r.cache[i].valid = false
+        r.cache[i].generation = 0u32
+    }
+    r.wiped = true
+}
+
+/// 64-entry sliding-window replay detector for 32-bit DAVE frame nonces.
+@derive(Copy, Eq, Show)
+pub struct ReplayWindow {
+    priv initialized: bool
+    priv max_nonce: u32
+    priv bitmap: u64
+}
+
+/// Creates a fresh empty `ReplayWindow`.
+pub fn ReplayWindow.new() -> ReplayWindow {
+    ReplayWindow { initialized: false, max_nonce: 0u32, bitmap: 0u64 }
+}
+
+/// Checks whether `nonce` is fresh (neither duplicate nor older than the 64-nonce window)
+/// without mutating state. Call `accept` only AFTER cryptographic tag verification succeeds.
+pub fn ReplayWindow.check(w: ReplayWindow, nonce: u32) -> bool {
+    if !w.initialized {
+        return true
+    }
+    if nonce > w.max_nonce {
+        return true
+    }
+    let diff = (w.max_nonce - nonce).to_u64()
+    if diff >= 64u64 {
+        return false
+    }
+    (w.bitmap & (1u64 << diff)) == 0u64
+}
+
+/// Records `nonce` as seen after successful cryptographic authentication.
+pub fn ReplayWindow.accept(mut w: ReplayWindow, nonce: u32) {
+    if !w.initialized {
+        w.initialized = true
+        w.max_nonce = nonce
+        w.bitmap = 1u64
+        return
+    }
+    if nonce > w.max_nonce {
+        let diff = (nonce - w.max_nonce).to_u64()
+        if diff >= 64u64 {
+            w.bitmap = 1u64
+        } else {
+            w.bitmap = (w.bitmap << diff) | 1u64
+        }
+        w.max_nonce = nonce
+    } else {
+        let diff = (w.max_nonce - nonce).to_u64()
+        if diff < 64u64 {
+            w.bitmap = w.bitmap | (1u64 << diff)
+        }
+    }
+}
+
+/// Checks freshness and records `nonce` in one step; returns `false` on replay/too-old nonce.
+pub fn ReplayWindow.check_and_accept(mut w: ReplayWindow, nonce: u32) -> bool {
+    if !w.check(nonce) {
+        return false
+    }
+    w.accept(nonce)
+    true
+}

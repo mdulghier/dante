@@ -1,0 +1,304 @@
+namespace dante.video
+
+test "hardware H.264 decode is supported on macOS Apple Silicon" {
+    provide { VtSys } {
+        assert is_h264_hw_decode_supported()
+    }
+}
+
+test "IOSurface 32BGRA CVPixelBuffer, animated test pattern, FrameMailbox snapshot and generation gating" {
+    provide { CvSys, std.Unsafe } {
+        let w = 320u64
+        let h = 180u64
+        let .Some(pb1) = create_bgra_iosurface_pixel_buffer(w, h) else {
+            assert false
+            return ()
+        }
+        defer pixel_buffer_release(pb1)
+
+        assert pixel_buffer_width(pb1) == w
+        assert pixel_buffer_height(pb1) == h
+        assert pixel_buffer_format(pb1) == PIXEL_FORMAT_BGRA32
+        let stride = pixel_buffer_bytes_per_row(pb1)
+        assert stride >= w * 4u64
+
+        // Render studio gradient + waveform pattern and verify non-zero BGRA pixels respecting stride
+        fill_test_pattern(pb1, 7u64, 0u32)
+        assert CvSys.cv_pb_lock_base(pb1, 1u64) == 0i32
+        let base = CvSys.cv_pb_get_base(pb1)
+        assert base != 0u64
+        let center_px = mem_read_u32(base + (h / 2u64) * stride + (w / 2u64) * 4u64)
+        let corner_px = mem_read_u32(base + (h - 1u64) * stride + (w - 1u64) * 4u64)
+        let _ = CvSys.cv_pb_unlock_base(pb1, 1u64)
+        assert (center_px >> 24u32) == 255u32
+        assert (corner_px >> 24u32) == 255u32
+        assert (center_px & 0x00FF_FFFFu32) != 0u32
+
+        // Also test screen-share variant 1 and remote participant variant 2
+        let .Some(pb2) = create_bgra_iosurface_pixel_buffer(w, h) else {
+            assert false
+            return ()
+        }
+        defer pixel_buffer_release(pb2)
+        fill_test_pattern(pb2, 12u64, 1u32)
+
+        // FrameMailbox publish, versioned snapshot, and stale-generation rejection
+        let mb = FrameMailbox.new(10u64)
+        defer mb.destroy()
+        assert mb.generation() == 10u64
+        assert mb.slot_version(SLOT_LOCAL_CAMERA) == 0u64
+        assert mb.snapshot(SLOT_LOCAL_CAMERA, 0u64) is .None
+
+        // Stale generation (9 != 10) must be rejected cleanly
+        assert !mb.publish(SLOT_LOCAL_CAMERA, 9u64, pb1, 100u64)
+        assert mb.slot_version(SLOT_LOCAL_CAMERA) == 0u64
+
+        // Current generation (10) succeeds and increments version
+        assert mb.publish(SLOT_LOCAL_CAMERA, 10u64, pb1, 100u64)
+        assert mb.slot_version(SLOT_LOCAL_CAMERA) == 1u64
+
+        match mb.snapshot(SLOT_LOCAL_CAMERA, 0u64) {
+            .Some(snap) => {
+                assert snap.slot == SLOT_LOCAL_CAMERA
+                assert snap.version == 1u64
+                assert snap.width == w
+                assert snap.height == h
+                assert snap.timestamp_ms == 100u64
+                assert snap.generation == 10u64
+                assert snap.pixel_buffer != 0u64
+                release_snapshot(snap)
+            }
+            .None => assert false
+        }
+
+        // Snapshot with matching version returns None (no redundant UI bind)
+        assert mb.snapshot(SLOT_LOCAL_CAMERA, 1u64) is .None
+
+        // Second frame increments version to 2
+        assert mb.publish(SLOT_LOCAL_CAMERA, 10u64, pb2, 133u64)
+        assert mb.slot_version(SLOT_LOCAL_CAMERA) == 2u64
+        match mb.snapshot(SLOT_LOCAL_CAMERA, 1u64) {
+            .Some(snap2) => {
+                assert snap2.version == 2u64
+                assert snap2.timestamp_ms == 133u64
+                release_snapshot(snap2)
+            }
+            .None => assert false
+        }
+
+        // Advance generation to 11: old generation 10 callbacks must be rejected and safely released
+        let next_gen = mb.advance_generation()
+        assert next_gen == 11u64
+        let .Some(stale_pb) = create_bgra_iosurface_pixel_buffer(64u64, 64u64) else {
+            assert false
+            return ()
+        }
+        assert !mb.publish_owned(SLOT_LOCAL_CAMERA, 10u64, stale_pb, 200u64)
+        assert mb.slot_version(SLOT_LOCAL_CAMERA) == 2u64
+
+        // New generation 11 publishes cleanly
+        assert mb.publish(SLOT_LOCAL_SCREEN, 11u64, pb2, 233u64)
+        assert mb.slot_version(SLOT_LOCAL_SCREEN) == 1u64
+
+        // Convenience studio preview helper publishes and releases cleanly
+        assert fill_and_publish_test_pattern(mb, SLOT_LOCAL_CAMERA, 11u64, 160u64, 90u64, 5u64, 0u32, 300u64)
+        assert mb.slot_version(SLOT_LOCAL_CAMERA) == 3u64
+        match mb.snapshot(SLOT_LOCAL_CAMERA, 2u64) {
+            .Some(snap3) => {
+                assert snap3.width == 160u64
+                assert snap3.height == 90u64
+                assert snap3.generation == 11u64
+                release_snapshot(snap3)
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "VideoToolbox hardware H.264 encode to decode loopback into FrameMailbox" {
+    provide { CvSys, VtSys, std.Unsafe } {
+        let w = 320u64
+        let h = 180u64
+        let .Some(enc) = VtH264Encoder.create(w.to_i32(), h.to_i32(), 30i32, 1_500_000i32) else {
+            assert false
+            return ()
+        }
+
+        let .Some(src_pb) = create_bgra_iosurface_pixel_buffer(w, h) else {
+            enc.invalidate_and_close()
+            assert false
+            return ()
+        }
+        defer pixel_buffer_release(src_pb)
+
+        // Encode 4 animated frames (frame 0 and frame 2 forced keyframes)
+        let f = 0u64
+        while f < 4u64 {
+            fill_test_pattern(src_pb, f * 3u64, 2u32)
+            let force_kf = (f == 0u64) || (f == 2u64)
+            let ok = encode_pixel_buffer(mut enc, src_pb, (f * 33u64).to_i64(), force_kf)
+            assert ok
+            f = f + 1u64
+        }
+        assert flush_encoder(mut enc)
+
+        let frames: Vec<EncodedH264Frame> = []
+        let keep_popping = true
+        while keep_popping {
+            match pop_encoded_frame(mut enc) {
+                .Some(ef) => frames.push(ef)
+                .None => { keep_popping = false }
+            }
+        }
+        enc.invalidate_and_close()
+
+        assert frames.len() == 4u64
+        assert frames[0].avcc_data.len() > 4u64
+        assert frames[0].sps.len() > 0u64
+        assert frames[0].pps.len() > 0u64
+        assert frames[0].is_keyframe
+        assert frames[2].is_keyframe
+
+        // Decode all encoded H.264 AVCC frames back into FrameMailbox remote slot 3
+        let mb = FrameMailbox.new(42u64)
+        defer mb.destroy()
+        let target_slot = SLOT_REMOTE_BASE
+
+        let .Some(dec) = VtH264Decoder.create(frames[0].sps, frames[0].pps, mb, target_slot, 42u64) else {
+            assert false
+            return ()
+        }
+
+        let i = 0u64
+        while i < frames.len() {
+            let decoded_ok = decode_avcc_frame(mut dec, frames[i].avcc_data, frames[i].pts_ms)
+            assert decoded_ok
+            i = i + 1u64
+        }
+        let total_decoded = dec.decoded_frames()
+        dec.invalidate_and_close()
+
+        assert total_decoded == 4u64
+        assert mb.slot_version(target_slot) == 4u64
+
+        match mb.snapshot(target_slot, 0u64) {
+            .Some(snap) => {
+                assert snap.width == w
+                assert snap.height == h
+                assert snap.generation == 42u64
+                assert pixel_buffer_format(snap.pixel_buffer) == PIXEL_FORMAT_BGRA32
+                let dec_stride = pixel_buffer_bytes_per_row(snap.pixel_buffer)
+                assert dec_stride >= w * 4u64
+                assert CvSys.cv_pb_lock_base(snap.pixel_buffer, 1u64) == 0i32
+                let dec_base = CvSys.cv_pb_get_base(snap.pixel_buffer)
+                assert dec_base != 0u64
+                let sample_px = mem_read_u32(dec_base + (h / 2u64) * dec_stride + (w / 2u64) * 4u64)
+                let _ = CvSys.cv_pb_unlock_base(snap.pixel_buffer, 1u64)
+                assert (sample_px & 0x00FF_FFFFu32) != 0u32
+                release_snapshot(snap)
+            }
+            .None => assert false
+        }
+
+        // Verify stale-generation VideoToolbox decoder callbacks are ignored safely
+        let new_gen = mb.advance_generation()
+        assert new_gen == 43u64
+        let stale_slot = SLOT_REMOTE_BASE + 1u32
+        let .Some(stale_dec) = VtH264Decoder.create(frames[0].sps, frames[0].pps, mb, stale_slot, 42u64) else {
+            assert false
+            return ()
+        }
+        assert decode_avcc_frame(mut stale_dec, frames[0].avcc_data, 0i64)
+        assert stale_dec.decoded_frames() == 0u64
+        assert mb.slot_version(stale_slot) == 0u64
+        stale_dec.invalidate_and_close()
+    }
+}
+
+test "dynamic Objective-C capture delegates register idempotently with _ctx ivars" {
+    provide {
+        CvSys,
+        AvSys,
+        ScSys,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+        objc.DarwinAutoreleasePool,
+        objc.ClassRuntime,
+        objc.BlockSys,
+        objc.DarwinBlockRuntime,
+        std.Unsafe,
+    } {
+        objc.with_autorelease_pool<()>(|| {
+            let .Some(av_cls1) = ensure_av_delegate_class() else { assert false; return () }
+            let .Some(av_cls2) = ensure_av_delegate_class() else { assert false; return () }
+            assert objc.ObjcClass.same(av_cls1, av_cls2)
+            assert objc.class_name(av_cls1) == "DanteAvSampleDelegate"
+
+            let av_inst = AvSys.objc_new(av_cls1)
+            let got_av = objc.with_id<objc.AnyObj, u64>(av_inst, |id: objc.Id<objc.AnyObj>| -> u64 {
+                let .Some(iv) = objc.class_ivar(av_cls1, "_ctx") else { return 0u64 }
+                objc.ivar_set<u64, objc.AnyObj>(id, iv, 0xCAFE_BABEu64)
+                objc.ivar_get<u64, objc.AnyObj>(id, iv)
+            })
+            objc.release<objc.AnyObj>(move av_inst)
+            assert got_av == 0xCAFE_BABEu64
+
+            let .Some(sc_cls1) = ensure_sc_delegate_class() else { assert false; return () }
+            let .Some(sc_cls2) = ensure_sc_delegate_class() else { assert false; return () }
+            assert objc.ObjcClass.same(sc_cls1, sc_cls2)
+            assert objc.class_name(sc_cls1) == "DanteScStreamOutput"
+
+            let sc_inst = AvSys.objc_new(sc_cls1)
+            let got_sc = objc.with_id<objc.AnyObj, u64>(sc_inst, |id: objc.Id<objc.AnyObj>| -> u64 {
+                let .Some(iv) = objc.class_ivar(sc_cls1, "_ctx") else { return 0u64 }
+                objc.ivar_set<u64, objc.AnyObj>(id, iv, 0x1234_5678u64)
+                objc.ivar_get<u64, objc.AnyObj>(id, iv)
+            })
+            objc.release<objc.AnyObj>(move sc_inst)
+            assert got_sc == 0x1234_5678u64
+        })
+
+        // Inactive capture handles close cleanly as no-ops
+        let empty_cam = CameraCapture.inactive(SLOT_LOCAL_CAMERA, 1u64, .NoCameraAvailable)
+        assert empty_cam.captured_frames() == 0u64
+        empty_cam.stop_and_close()
+
+        let empty_scr = ScreenCapture.inactive(0u32, 1280u32, 720u32, 1u64, .PermissionDenied)
+        assert empty_scr.captured_frames() == 0u64
+        empty_scr.stop_and_close()
+    }
+}
+
+test "AVFoundation list_cameras, ScreenCaptureKit list_capture_sources, and VideoControlLive smoke test" {
+    provide {
+        CvSys,
+        AvSys,
+        ScSys,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.DarwinArc,
+        objc.DarwinAutoreleasePool,
+        objc.BlockSys,
+        objc.DarwinBlockRuntime,
+        std.Unsafe,
+    } {
+        provide { VideoControlLive } {
+            let cams = dante.ports.VideoControl.list_cameras()?
+            // Validate every enumerated camera has at least a UID or name
+            let ci = 0u64
+            while ci < cams.len() {
+                assert cams[ci].uid.len() > 0u64 || cams[ci].name.len() > 0u64
+                ci = ci + 1u64
+            }
+
+            let sources = dante.ports.VideoControl.list_capture_sources()?
+            // Main display via CGMainDisplayID should always be present (even without Screen Recording TCC)
+            assert sources.len() >= 1u64
+            assert sources[0].width > 0u32
+            assert sources[0].height > 0u32
+        }
+    }
+}
