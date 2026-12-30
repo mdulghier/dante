@@ -381,10 +381,20 @@ pub fn main() {
         let update_news_tx = update_news.sink()
         defer std.sync.Sink.release(move update_news_tx)
         let pipe_w = wake_pipe.write_fd
+        // A fresh connection log for each run, to see afterwards how far a call got.
+        let connection_log: str = match std.sys.Env.var("HOME") {
+            .Some(home) => std.path.join(home, "Library/Logs/Dante.log")
+            .None => ""
+        }
+        if !connection_log.is_empty() && !demo {
+            let _ = try std.sys.write_text(connection_log, "Dante ${dante.update.own_version() ?? "?"}\n")
+        } else {
+            connection_log = ""
+        }
 
         scope {
             let sup_task = fork {
-                run_discord_supervisor(discord_cmds, discord_ev_tx, tx_opus_ch, rx_opus_sink, pipe_w)
+                run_discord_supervisor(discord_cmds, discord_ev_tx, tx_opus_ch, rx_opus_sink, pipe_w, connection_log)
             }
             let update_task = fork {
                 if !demo { run_update_worker(update_asks, update_news_tx, pipe_w) }
