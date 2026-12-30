@@ -4,6 +4,27 @@
 
 A native macOS Discord **voice & video** client written in **pure Blood** (`v0.0.26`) — living in the macOS menu bar & MacBook notch with a Liquid Glass slide-down stage, zero chat clutter, and zero custom `.c`/`.m` shims.
 
+<img src="assets/screenshots/notch-hover-stage.png" alt="A video call in Dante, hanging from the MacBook notch: two people on camera, one on voice, and the call controls below">
+
+<table>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/notch-launcher.png" alt="The launcher, listing live channels first, then servers and commands"></td>
+    <td width="50%"><img src="assets/screenshots/notch-settings-audio.png" alt="Audio settings with a live sensitivity meter, microphone and speaker choice, and echo cancellation"></td>
+  </tr>
+  <tr>
+    <td align="center">Type to join a channel or run a command</td>
+    <td align="center">Tune your mic against a live meter</td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/notch-share.png" alt="Screen sharing, with displays, windows and quality options"></td>
+    <td width="50%"><img src="assets/screenshots/notch-hover-floating.png" alt="A call floating in its own small window, with controls over the picture"></td>
+  </tr>
+  <tr>
+    <td align="center">Share a display or a single window, up to 1080p 60 or source quality</td>
+    <td align="center">Float the call while you work</td>
+  </tr>
+</table>
+
 ## Features
 
 - **One panel that reshapes itself (`pkg/ui`, `pkg/mac`)**:
@@ -56,6 +77,8 @@ build/Dante.app/Contents/MacOS/Dante --screenshots DIR [1x]   # Every state, wit
 ```
 
 States are listed in `PROOFS` in `app/proofs.blood`, for example `stage`, `room` or `launcher-search`.
+
+The pictures in this README are `--screenshots` output on sample data. To refresh them, copy the files of the same name into `assets/screenshots`.
 
 Run the full check & test suite:
 
