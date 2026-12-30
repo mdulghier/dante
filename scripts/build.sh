@@ -46,19 +46,17 @@ for dylib in /opt/homebrew/opt/libsodium/lib/libsodium.26.dylib /opt/homebrew/op
     fi
 done
 
-# Generate multi-resolution macOS AppIcon.icns from assets/icon.svg
+# Generate AppIcon.icns from assets/icon.png, which is assets/icon.svg rendered. Nothing below 64 pixels:
+# macOS (seen on 27.3) puts icons that small on a grey plate, but scales a larger one down cleanly.
 ICON_TMP="$(mktemp -d)"
 trap 'rm -rf "$ICON_TMP"' EXIT
-if qlmanage -t -s 1024 -o "$ICON_TMP" "$ROOT_DIR/assets/icon.svg" >/dev/null 2>&1 && [[ -f "$ICON_TMP/icon.svg.png" ]]; then
-    ICONSET="$ICON_TMP/AppIcon.iconset"
-    mkdir -p "$ICONSET"
-    for sz in 16 32 128 256 512; do
-        sips -z "$sz" "$sz" "$ICON_TMP/icon.svg.png" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
-        sz2=$((sz * 2))
-        sips -z "$sz2" "$sz2" "$ICON_TMP/icon.svg.png" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
-    done
-    iconutil -c icns "$ICONSET" -o "$RES_DIR/AppIcon.icns"
-fi
+ICONSET="$ICON_TMP/AppIcon.iconset"
+mkdir -p "$ICONSET"
+for icon in 32x32@2x:64 128x128:128 128x128@2x:256 256x256:256 256x256@2x:512 512x512:512 512x512@2x:1024; do
+    px="${icon#*:}"
+    sips -z "$px" "$px" "$ROOT_DIR/assets/icon.png" --out "$ICONSET/icon_${icon%:*}.png" >/dev/null
+done
+iconutil -c icns "$ICONSET" -o "$RES_DIR/AppIcon.icns"
 
 # macOS remembers camera, microphone and screen access per signature. An ad-hoc one is new with every
 # build, so releases need a certificate to keep those permissions and to accept each other as updates.

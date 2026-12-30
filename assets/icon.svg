@@ -1,19 +1,109 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" color-interpolation-filters="sRGB">
+  <!-- Dante's panel and voice, as a wound and what is inside it.
+       The app is built from icon.png, because Quick Look renders these filters coarsely and on white.
+       After a change here, render this at 1024 x 1024 in Chrome with a transparent background. -->
   <defs>
-    <linearGradient id="field" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#6BF5AE"/>
-      <stop offset="1" stop-color="#1FB36B"/>
+    <clipPath id="inside"><path d="M214 80C262 92 282 126 284 176L278 300 288 420 280 540C282 640 330 690 420 694L512 688 606 696C696 690 742 640 744 544L736 424 746 300 740 176C742 126 762 92 810 80Z"/></clipPath>
+    <clipPath id="tile"><path d="M383.4 100H640.6C722.2 100 763 100 806.9 113.9C854.9 131.3 892.7 169.1 910.1 217.1C924 261 924 301.8 924 383.4V640.6C924 722.2 924 763 910.1 806.9C892.7 854.9 854.9 892.7 806.9 910.1C763 924 722.2 924 640.6 924H383.4C301.8 924 261 924 217.1 910.1C169.1 892.7 131.3 854.9 113.9 806.9C100 763 100 722.2 100 640.6V383.4C100 301.8 100 261 113.9 217.1C131.3 169.1 169.1 131.3 217.1 113.9C261 100 301.8 100 383.4 100Z"/></clipPath>
+    <radialGradient id="flesh" cx=".5" cy=".3" r=".85">
+      <stop offset="0" stop-color="#FF8A80"/><stop offset=".55" stop-color="#C8343A"/><stop offset="1" stop-color="#4E060C"/>
+    </radialGradient>
+    <linearGradient id="void" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#050001"/><stop offset=".6" stop-color="#140103"/><stop offset="1" stop-color="#3B0207"/>
     </linearGradient>
+    <linearGradient id="blood" gradientUnits="userSpaceOnUse" x1="0" y1="600" x2="0" y2="890">
+      <stop offset="0" stop-color="#8E000B"/><stop offset="1" stop-color="#D00614"/>
+    </linearGradient>
+    <linearGradient id="ivory" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#B99B78"/><stop offset=".35" stop-color="#FFF6E2"/><stop offset=".62" stop-color="#EFDDBD"/><stop offset="1" stop-color="#7A5740"/>
+    </linearGradient>
+    <linearGradient id="soak" gradientUnits="userSpaceOnUse" x1="0" y1="170" x2="0" y2="610">
+      <stop offset="0" stop-color="#fff" stop-opacity="1"/><stop offset=".4" stop-color="#fff" stop-opacity=".9"/><stop offset="1" stop-color="#fff" stop-opacity="1"/>
+    </linearGradient>
+    <!-- Muscle: long fibres, lit from above, wet -->
+    <filter id="muscle" x="0" y="0" width="1" height="1">
+      <feTurbulence type="fractalNoise" baseFrequency=".0045 .05" numOctaves="4" seed="11" result="f"/>
+      <feTurbulence type="fractalNoise" baseFrequency=".0042" numOctaves="2" seed="8" result="sag"/>
+      <feDisplacementMap in="f" in2="sag" scale="180" xChannelSelector="G" yChannelSelector="R" result="n"/>
+      <feColorMatrix in="n" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  1.2 .5 0 0 -.35"/>
+      <feGaussianBlur stdDeviation="1.6" result="h"/>
+      <feDiffuseLighting in="h" surfaceScale="10" diffuseConstant="1.2" lighting-color="#fff" result="d"><feDistantLight azimuth="250" elevation="55"/></feDiffuseLighting>
+      <feComposite in="SourceGraphic" in2="d" operator="arithmetic" k1=".7" k2=".36" result="m"/>
+      <feColorMatrix in="n" values="0 0 0 0 .93  0 0 0 0 .62  0 0 0 0 .55  0 0 7 0 -3.5" result="fat"/>
+      <feComposite in="fat" in2="d" operator="arithmetic" k1="1" result="fat"/>
+      <feGaussianBlur in="fat" stdDeviation="1.2" result="fat"/>
+      <feComponentTransfer in="fat" result="fat"><feFuncA type="linear" slope=".6"/></feComponentTransfer>
+      <feSpecularLighting in="h" surfaceScale="13" specularConstant=".8" specularExponent="60" lighting-color="#FFDAD2" result="s"><feDistantLight azimuth="250" elevation="46"/></feSpecularLighting>
+      <feMerge result="mf"><feMergeNode in="m"/><feMergeNode in="fat"/></feMerge>
+      <feComposite in="mf" in2="s" operator="arithmetic" k2="1" k3=".6"/>
+    </filter>
+    <filter id="torn" x="-.1" y="-.1" width="1.2" height="1.2">
+      <feTurbulence type="fractalNoise" baseFrequency=".028" numOctaves="3" seed="7"/>
+      <feDisplacementMap in="SourceGraphic" scale="34" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+    <filter id="rim" x="-.1" y="-.1" width="1.2" height="1.2">
+      <feTurbulence type="fractalNoise" baseFrequency=".028" numOctaves="3" seed="7"/>
+      <feDisplacementMap in="SourceGraphic" scale="34" xChannelSelector="R" yChannelSelector="G" result="g"/>
+      <feGaussianBlur in="g" stdDeviation="6" result="b"/>
+      <feSpecularLighting in="b" surfaceScale="9" specularConstant="1" specularExponent="22" lighting-color="#FFE9E2" result="s"><feDistantLight azimuth="250" elevation="45"/></feSpecularLighting>
+      <feComposite in="s" in2="g" operator="in" result="s"/>
+      <feComposite in="g" in2="s" operator="arithmetic" k2="1" k3=".7"/>
+    </filter>
+    <!-- Blood: melt neighbouring shapes together, round them off, light them -->
+    <filter id="wet" x="-.2" y="-.2" width="1.4" height="1.4">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="7"/>
+      <feColorMatrix values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 16 -6.5" result="m"/>
+      <feTurbulence type="fractalNoise" baseFrequency=".012" numOctaves="2" seed="3" result="n"/>
+      <feDisplacementMap in="m" in2="n" scale="16" xChannelSelector="R" yChannelSelector="G" result="g"/>
+      <feGaussianBlur in="g" stdDeviation="9" result="fat"/>
+      <feDiffuseLighting in="fat" surfaceScale="16" diffuseConstant="1.25" lighting-color="#fff" result="d"><feDistantLight azimuth="245" elevation="55"/></feDiffuseLighting>
+      <feComposite in="g" in2="d" operator="arithmetic" k1=".85" k2=".2" result="c"/>
+      <feComposite in="c" in2="g" operator="in" result="c"/>
+      <feGaussianBlur in="g" stdDeviation="5" result="b"/>
+      <feSpecularLighting in="b" surfaceScale="10" specularConstant="1.5" specularExponent="60" lighting-color="#fff" result="s"><fePointLight x="330" y="120" z="620"/></feSpecularLighting>
+      <feComposite in="s" in2="g" operator="in" result="s"/>
+      <feDropShadow in="c" dx="0" dy="10" stdDeviation="8" flood-color="#1A0002" flood-opacity=".8" result="base"/>
+      <feComposite in="base" in2="s" operator="arithmetic" k2="1" k3=".9"/>
+    </filter>
+    <filter id="bone" x="-.3" y="-.1" width="1.6" height="1.2">
+      <feTurbulence type="fractalNoise" baseFrequency=".03" numOctaves="2" seed="5"/>
+      <feDisplacementMap in="SourceGraphic" scale="8" xChannelSelector="R" yChannelSelector="G" result="g"/>
+      <feDropShadow in="g" dx="0" dy="8" stdDeviation="9" flood-color="#000" flood-opacity=".9"/>
+    </filter>
+    <filter id="stain" x="0" y="0" width="1" height="1">
+      <feTurbulence type="fractalNoise" baseFrequency=".022 .012" numOctaves="4" seed="21" result="n"/>
+      <feColorMatrix in="n" values="0 0 0 0 .62  0 0 0 0 0  0 0 0 0 .04  0 13 0 0 -6.5" result="t"/>
+      <feComposite in="t" in2="SourceAlpha" operator="in" result="t"/>
+      <feGaussianBlur in="t" stdDeviation="3" result="b"/>
+      <feSpecularLighting in="b" surfaceScale="7" specularConstant="1.1" specularExponent="90" lighting-color="#fff" result="s"><feDistantLight azimuth="245" elevation="50"/></feSpecularLighting>
+      <feComposite in="s" in2="t" operator="in" result="s"/>
+      <feComposite in="t" in2="s" operator="arithmetic" k2="1" k3=".6"/>
+    </filter>
+    <filter id="soft"><feGaussianBlur stdDeviation="16"/></filter>
+    <filter id="cast" x="-.2" y="-.2" width="1.4" height="1.4"><feGaussianBlur stdDeviation="12"/></filter>
+    <mask id="soaked"><rect width="1024" height="1024" fill="url(#soak)"/></mask>
+    <path id="wound" d="M214 80C262 92 282 126 284 176L278 300 288 420 280 540C282 640 330 690 420 694L512 688 606 696C696 690 742 640 744 544L736 424 746 300 740 176C742 126 762 92 810 80Z"/>
+    <path id="bones" d="M347 304.9C350.1 284.3 387.5 282.8 386.9 315C386.3 333.5 371.8 335 371.8 361.1Q370.1 385 371.8 408.9C371.8 435 386.3 436.5 386.9 455C387.5 487.2 350.1 485.7 347 465.1C343.9 485.7 306.5 487.2 307.1 455C307.7 436.5 322.2 435 322.2 408.9Q323.9 385 322.2 361.1C322.2 335 307.7 333.5 307.1 315C306.5 282.8 343.9 284.3 347 304.9ZM430 226.9C433.1 206.3 470.5 204.8 469.9 237C469.3 255.5 454.8 257 454.8 283.1Q450 385 454.8 486.9C454.8 513 469.3 514.5 469.9 533C470.5 565.2 433.1 563.7 430 543.1C426.9 563.7 389.5 565.2 390.1 533C390.7 514.5 405.2 513 405.2 486.9Q410 385 405.2 283.1C405.2 257 390.7 255.5 390.1 237C389.5 204.8 426.9 206.3 430 226.9ZM512 162.9C515.1 142.3 552.5 140.8 551.9 173C551.3 191.5 536.8 193 536.8 219.1Q532 387 536.8 554.9C536.8 581 551.3 582.5 551.9 601C552.5 633.2 515.1 631.7 512 611.1C508.9 631.7 471.5 633.2 472.1 601C472.7 582.5 487.2 581 487.2 554.9Q492 387 487.2 219.1C487.2 193 472.7 191.5 472.1 173C471.5 140.8 508.9 142.3 512 162.9ZM594 234.9C597.1 214.3 634.5 212.8 633.9 245C633.3 263.5 618.8 265 618.8 291.1Q614 385 618.8 478.9C618.8 505 633.3 506.5 633.9 525C634.5 557.2 597.1 555.7 594 535.1C590.9 555.7 553.5 557.2 554.1 525C554.7 506.5 569.2 505 569.2 478.9Q574 385 569.2 291.1C569.2 265 554.7 263.5 554.1 245C553.5 212.8 590.9 214.3 594 234.9ZM677 310.9C680.1 290.3 717.5 288.8 716.9 321C716.3 339.5 701.8 341 701.8 367.1Q700.1 385 701.8 402.9C701.8 429 716.3 430.5 716.9 449C717.5 481.2 680.1 479.7 677 459.1C673.9 479.7 636.5 481.2 637.1 449C637.7 430.5 652.2 429 652.2 402.9Q653.9 385 652.2 367.1C652.2 341 637.7 339.5 637.1 321C636.5 288.8 673.9 290.3 677 310.9Z"/>
   </defs>
-  <rect width="64" height="64" rx="14" fill="url(#field)"/>
-  <!-- The panel, poured out of the top edge -->
-  <path d="M11 0 C14.6 0 16 1.8 16 5 V31 C16 37 19 40 25 40 H39 C45 40 48 37 48 31 V5 C48 1.8 49.4 0 53 0 Z" fill="#000"/>
-  <!-- A voice inside it -->
-  <g stroke="#3EDC8B" stroke-width="3" stroke-linecap="round">
-    <path d="M22 18.5 V23.5"/>
-    <path d="M27 14.5 V27.5"/>
-    <path d="M32 11 V31"/>
-    <path d="M37 15.5 V26.5"/>
-    <path d="M42 18.5 V23.5"/>
+  <path d="M383.4 100H640.6C722.2 100 763 100 806.9 113.9C854.9 131.3 892.7 169.1 910.1 217.1C924 261 924 301.8 924 383.4V640.6C924 722.2 924 763 910.1 806.9C892.7 854.9 854.9 892.7 806.9 910.1C763 924 722.2 924 640.6 924H383.4C301.8 924 261 924 217.1 910.1C169.1 892.7 131.3 854.9 113.9 806.9C100 763 100 722.2 100 640.6V383.4C100 301.8 100 261 113.9 217.1C131.3 169.1 169.1 131.3 217.1 113.9C261 100 301.8 100 383.4 100Z" transform="translate(0 12)" opacity=".38" filter="url(#cast)"/>
+  <g clip-path="url(#tile)">
+    <g transform="rotate(-74 512 512)"><rect x="-300" y="-300" width="1624" height="1624" fill="#8E0A14" filter="url(#muscle)"/></g>
+    <rect width="1024" height="1024" fill="url(#flesh)" style="mix-blend-mode:multiply" opacity=".8"/>
+    <use href="#wound" fill="none" stroke="#2A0004" stroke-width="96" opacity=".7" filter="url(#soft)"/>
+    <use href="#wound" fill="none" stroke="#8C0A14" stroke-width="66" filter="url(#rim)"/>
+    <use href="#wound" fill="none" stroke="#F0B9A2" stroke-width="40" filter="url(#rim)"/>
+    <use href="#wound" fill="none" stroke="#B0101B" stroke-width="20" filter="url(#rim)"/>
+    <use href="#wound" fill="url(#void)" filter="url(#torn)"/>
+    <g clip-path="url(#inside)"><use href="#wound" fill="none" stroke="#8A0812" stroke-width="70" opacity=".75" filter="url(#soft)"/></g>
+    <g fill="none" stroke="#A30C17" stroke-linecap="round" filter="url(#wet)">
+      <path d="M270 262Q380 352 520 344T756 226M276 246L330 300M272 300L326 304M752 208L700 268M752 262L694 276" stroke-width="13"/>
+      <path d="M276 590Q400 500 560 556T752 470M276 548L340 548M280 620L330 558M752 440L704 506M756 520L690 520" stroke-width="16"/></g>
+    <g filter="url(#bone)"><path d="M347 304.9C350.1 284.3 387.5 282.8 386.9 315C386.3 333.5 371.8 335 371.8 361.1Q370.1 385 371.8 408.9C371.8 435 386.3 436.5 386.9 455C387.5 487.2 350.1 485.7 347 465.1C343.9 485.7 306.5 487.2 307.1 455C307.7 436.5 322.2 435 322.2 408.9Q323.9 385 322.2 361.1C322.2 335 307.7 333.5 307.1 315C306.5 282.8 343.9 284.3 347 304.9Z" fill="url(#ivory)"/><path d="M430 226.9C433.1 206.3 470.5 204.8 469.9 237C469.3 255.5 454.8 257 454.8 283.1Q450 385 454.8 486.9C454.8 513 469.3 514.5 469.9 533C470.5 565.2 433.1 563.7 430 543.1C426.9 563.7 389.5 565.2 390.1 533C390.7 514.5 405.2 513 405.2 486.9Q410 385 405.2 283.1C405.2 257 390.7 255.5 390.1 237C389.5 204.8 426.9 206.3 430 226.9Z" fill="url(#ivory)"/><path d="M512 162.9C515.1 142.3 552.5 140.8 551.9 173C551.3 191.5 536.8 193 536.8 219.1Q532 387 536.8 554.9C536.8 581 551.3 582.5 551.9 601C552.5 633.2 515.1 631.7 512 611.1C508.9 631.7 471.5 633.2 472.1 601C472.7 582.5 487.2 581 487.2 554.9Q492 387 487.2 219.1C487.2 193 472.7 191.5 472.1 173C471.5 140.8 508.9 142.3 512 162.9Z" fill="url(#ivory)"/><path d="M594 234.9C597.1 214.3 634.5 212.8 633.9 245C633.3 263.5 618.8 265 618.8 291.1Q614 385 618.8 478.9C618.8 505 633.3 506.5 633.9 525C634.5 557.2 597.1 555.7 594 535.1C590.9 555.7 553.5 557.2 554.1 525C554.7 506.5 569.2 505 569.2 478.9Q574 385 569.2 291.1C569.2 265 554.7 263.5 554.1 245C553.5 212.8 590.9 214.3 594 234.9Z" fill="url(#ivory)"/><path d="M677 310.9C680.1 290.3 717.5 288.8 716.9 321C716.3 339.5 701.8 341 701.8 367.1Q700.1 385 701.8 402.9C701.8 429 716.3 430.5 716.9 449C717.5 481.2 680.1 479.7 677 459.1C673.9 479.7 636.5 481.2 637.1 449C637.7 430.5 652.2 429 652.2 402.9Q653.9 385 652.2 367.1C652.2 341 637.7 339.5 637.1 321C636.5 288.8 673.9 290.3 677 310.9Z" fill="url(#ivory)"/></g>
+    <g mask="url(#soaked)"><use href="#bones" fill="#000" filter="url(#stain)"/></g>
+    <g filter="url(#wet)" fill="url(#blood)">
+      <path d="M262 520C268 690 330 730 420 734L512 726 606 736C702 730 758 680 764 520C748 640 690 672 606 676L512 668 420 674C338 668 282 636 262 520Z"/><path d="M297 640C304.8 672.4 304.8 689.2 306.5 760.9C306.5 774.8 298.6 778.2 298.6 790.4A17.4 17.4 0 0 0 333.4 790.4C333.4 778.2 325.5 774.8 325.5 760.9C327.2 689.2 327.2 672.4 335 640Z"/><path d="M366.4 680C372 706 372 718 373.2 719.8C373.2 729.7 367.6 732.2 367.6 740.8A12.4 12.4 0 0 0 392.4 740.8C392.4 732.2 386.8 729.7 386.8 719.8C388 718 388 706 393.6 680Z"/><path d="M420.2 690C430.8 730.4 430.8 753.2 433.1 822.7C433.1 841.6 422.4 846.3 422.4 862.8A23.6 23.6 0 0 0 469.6 862.8C469.6 846.3 458.9 841.6 458.9 822.7C461.2 753.2 461.2 730.4 471.8 690Z"/><path d="M513 690C519.2 717.6 519.2 730.8 520.5 740.5C520.5 751.4 514.4 754.2 514.4 763.7A13.6 13.6 0 0 0 541.6 763.7C541.6 754.2 535.5 751.4 535.5 740.5C536.8 730.8 536.8 717.6 543 690Z"/><path d="M572.9 690C582.4 727.2 582.4 747.6 584.4 791.2C584.4 808.1 574.9 812.3 574.9 827A21.1 21.1 0 0 0 617.1 827C617.1 812.3 607.6 808.1 607.6 791.2C609.6 747.6 609.6 727.2 619.1 690Z"/><path d="M647.8 680C652.8 704.4 652.8 715.2 653.9 715C653.9 723.9 648.8 726.1 648.8 734A11.2 11.2 0 0 0 671.2 734C671.2 726.1 666.1 723.9 666.1 715C667.2 715.2 667.2 704.4 672.2 680Z"/><path d="M700.3 630C707.6 660.8 707.6 676.4 709.2 774.1C709.2 787 701.9 790.2 701.9 801.5A16.1 16.1 0 0 0 734.1 801.5C734.1 790.2 726.8 787 726.8 774.1C728.4 676.4 728.4 660.8 735.7 630Z"/>
+    </g>
+    <g filter="url(#wet)" fill="#A8040F"><circle cx="182" cy="610" r="13"/><circle cx="206" cy="652" r="7"/><circle cx="168" cy="520" r="6"/><circle cx="838" cy="560" r="15"/><circle cx="866" cy="610" r="7"/><circle cx="822" cy="640" r="6"/><circle cx="232" cy="800" r="9"/><circle cx="256" cy="846" r="15"/><circle cx="792" cy="846" r="11"/><circle cx="836" cy="770" r="8"/><circle cx="528" cy="866" r="9"/><circle cx="196" cy="300" r="8"/><circle cx="846" cy="330" r="9"/><circle cx="806" cy="250" r="6"/></g>
+    <path d="M383.4 100H640.6C722.2 100 763 100 806.9 113.9C854.9 131.3 892.7 169.1 910.1 217.1C924 261 924 301.8 924 383.4V640.6C924 722.2 924 763 910.1 806.9C892.7 854.9 854.9 892.7 806.9 910.1C763 924 722.2 924 640.6 924H383.4C301.8 924 261 924 217.1 910.1C169.1 892.7 131.3 854.9 113.9 806.9C100 763 100 722.2 100 640.6V383.4C100 301.8 100 261 113.9 217.1C131.3 169.1 169.1 131.3 217.1 113.9C261 100 301.8 100 383.4 100Z" fill="none" stroke="#FFB4A8" stroke-opacity=".35" stroke-width="5"/>
   </g>
 </svg>
