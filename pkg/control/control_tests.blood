@@ -474,3 +474,14 @@ test "reconnecting catches up quietly" {
     for cmd in cmds { assert !(cmd is .PlayChime(_)) }
     assert names(c) == "Me Bob "
 }
+
+test "checking for updates starts once, and only for a copy that can update" {
+    let c = Controller.new()
+    assert c.on_intent(.CheckForUpdate, 1u64).len() == 0u64
+    c.state.updates.state = .Failed { message: "Couldn’t reach GitHub" }
+    let first = c.on_intent(.CheckForUpdate, 2u64)
+    assert first.len() == 1u64 && (first[0] is .CheckForUpdate) && (c.state.updates.state is .Checking)
+    assert c.on_intent(.CheckForUpdate, 3u64).len() == 0u64
+    c.state.updates.state = .Ready { version: "0.1.8" }
+    assert c.on_intent(.CheckForUpdate, 4u64).len() == 0u64
+}

@@ -14,6 +14,7 @@ Workspace {
         "pkg/audio",
         "pkg/video",
         "pkg/mac",
+        "pkg/update",
         "pkg/ui",
     ]
     grants: [

@@ -27,7 +27,7 @@ fn draw_settings(s: dante.model.AppSnapshot, size: ui.Size, mut v: ui.View<dante
                     .VideoSettings => draw_video(s, width, mut v)
                     .Diagnostics => draw_connection(s, mut v)
                     .SignIn => draw_account(s, mut v)
-                    _ => draw_general(s, mut v)
+                    _ => draw_general(s, width, mut v)
                 }
             }
             fade_bottom(mut v, 14.0)
@@ -55,7 +55,8 @@ fn section(mut v: ui.View<dante.model.UserIntent>, key: str, label: str) {
     v.row(key, ui.Box { h: .Fixed { pt: 22.0 }, pad: ui.Insets.xy(4.0, 0.0), align: .End }) { mut v => v.text("label", label, st) }
 }
 
-priv fn draw_general(s: dante.model.AppSnapshot, mut v: ui.View<dante.model.UserIntent>) {
+priv fn draw_general(s: dante.model.AppSnapshot, width: f32, mut v: ui.View<dante.model.UserIntent>) {
+    draw_updates(s, width, mut v)
     let group = v.style(card())
     v.col("general", ui.Box { style: group }) { mut v =>
         toggle_row(mut v, "toggle_hover", "Open on hover", "Rest the pointer at the top of the screen", s.prefs.notch_hover_reveal, .ToggleHoverReveal)
@@ -78,6 +79,33 @@ priv fn draw_general(s: dante.model.AppSnapshot, mut v: ui.View<dante.model.User
                 v.space()
                 keycaps(mut v, "caps", combo)
             }
+        }
+    }
+}
+
+priv fn draw_updates(s: dante.model.AppSnapshot, width: f32, mut v: ui.View<dante.model.UserIntent>) {
+    let group = v.style(card())
+    let title = v.style(style_body())
+    let hint = v.style(style_detail())
+    let in_call = s.call.phase.is_in_call()
+    let line = match s.updates.state {
+        .Off => "Built from source, so it doesn’t update itself"
+        .Current => "Up to date"
+        .Checking => "Looking for a new version"
+        .Downloading { version } => "Downloading ${version}"
+        .Ready { version } => if in_call { "${version} is ready. Restarting ends your call." } else { "${version} is ready, and installs when Dante quits" }
+        .Failed { message } => message.clone()
+    }
+    v.row("updates", ui.Box { style: group, h: .Fixed { pt: 52.0 }, pad: ui.Insets { left: 14.0, right: 11.0 }, align: .Center }) { mut v =>
+        v.col("copy", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("title", if s.updates.version == "" { "Dante" } else { "Dante ${s.updates.version}" }, title)
+            v.text("state", fit_label(mut v, line, style_detail().font, width - 150.0), hint)
+        }
+        match s.updates.state {
+            .Ready { .. } => text_button(mut v, "restart", "Restart", 30.0, .Primary, .RestartToUpdate)
+            .Current | .Failed { .. } => text_button(mut v, "check", "Check now", 30.0, .Neutral, .CheckForUpdate)
+            .Checking | .Downloading { .. } => ui.kit.spinner(mut v, "spin", 14.0, ink_2())
+            .Off => ()
         }
     }
 }

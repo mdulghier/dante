@@ -330,6 +330,26 @@ pub struct MediaPrefs {
     pub selected_capture_source_id: u32 = 0
 }
 
+/// How far along following new releases is.
+@derive(Eq, Show)
+pub enum UpdateState {
+    /// Built from source, so there are no releases to follow.
+    Off
+    Current
+    Checking
+    Downloading { version: str }
+    /// Checked and waiting next to the app. The next quit or restart puts it in place.
+    Ready { version: str }
+    Failed { message: str }
+}
+
+/// The running version, and whether a newer one is on its way.
+@derive(Eq, Show)
+pub struct Updates {
+    pub version: str = ""
+    pub state: UpdateState = .Off
+}
+
 /// Which secondary surface replaces the call or the launcher in the open panel.
 @derive(Copy, Eq, Show)
 pub enum ActiveSheet {
@@ -379,6 +399,7 @@ pub struct AppSnapshot {
     pub token_draft: str = ""
     pub token_kind_draft: TokenKind = .User
     pub status_banner: str = "Ready"
+    pub updates: Updates = Updates {}
 }
 
 /// Resolve the active Discord server/team for the menu-bar pill:
@@ -471,6 +492,9 @@ pub enum UserIntent {
     ToggleHideFromScreenShare
     ToggleHoverReveal
     RefreshDevices
+    CheckForUpdate
+    /// Quit, put the downloaded release in place and open it.
+    RestartToUpdate
     QuitApp
     /// Internal runtime wakeup/timer signal (0=frame, 1=hover, 2=telemetry, 3=wake_pipe, 4=quit).
     SystemTick(u8)
@@ -592,6 +616,7 @@ pub enum ControlCommand {
     ConfigureScreenShare { active: bool, source_id: u32, quality: StreamQuality, paused: bool }
     PlayChime(ChimeKind)
     RefreshDevices
+    CheckForUpdate
     UpdateScreenPrivacy(bool)
     UpdateStatusBadge { in_call: bool, muted: bool, video_on: bool, participant_count: u32 }
 }

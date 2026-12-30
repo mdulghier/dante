@@ -337,6 +337,24 @@ test "the sensitivity marker is set by dragging along the meter" {
     assert (h.emitted[0] is .SetInputMode(.PushToTalk)) && (h.emitted[1] is .SelectAudioInput(11u32)) && (h.emitted[2] is .ToggleAec)
 }
 
+test "a waiting update shows in the launcher and installs from settings" {
+    let h = Harness { snap: idle() }
+    h.snap.query = "update"
+    assert launcher_items(h.snap).items.len() == 0u64
+    h.snap.updates = dante.model.Updates { version: "0.1.7", state: .Current }
+    assert launcher_items(h.snap).items[0].intent is .CheckForUpdate
+    h.snap.updates.state = .Ready { version: "0.1.8" }
+    assert launcher_items(h.snap).items[0].intent is .RestartToUpdate
+    h.snap.query = ""
+    let home = open(h)
+    click(mut home, mut h, on("launcher").child("band").child("right").child("update"))
+    assert h.emitted[0] is .OpenSheet(.General)
+    h.snap.active_sheet = .General
+    let settings = open(h)
+    click(mut settings, mut h, on("settings").child("settings_body").child("page").child("page_${h.snap.active_sheet}").child("updates").child("restart"))
+    assert h.emitted[1] is .RestartToUpdate
+}
+
 test "sharing starts from the row and quality is chosen beside it" {
     let h = Harness { snap: in_call() }
     h.snap.active_sheet = .ScreenPicker
@@ -451,6 +469,13 @@ priv fn stress_cases() -> Vec<dante.model.AppSnapshot> {
     let home = long.clone()
     home.call = dante.model.CallState {}
     out.push(home.clone())
+    for state in [dante.model.UpdateState.Checking, dante.model.UpdateState.Ready { version: "0.1.12345" }, dante.model.UpdateState.Failed { message: "This copy of Dante isn’t signed for updates" }] {
+        home.updates = dante.model.Updates { version: "0.1.12344", state: state.clone() }
+        home.active_sheet = .General
+        out.push(home.clone())
+        home.active_sheet = .None
+        out.push(home.clone())
+    }
     home.query = "an exceptionally"
     out.push(home.clone())
     home.auth = .AuthError { message: "Discord rejected this token because it is no longer valid for this account" }

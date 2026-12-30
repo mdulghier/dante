@@ -143,6 +143,11 @@ priv fn app_items(s: dante.model.AppSnapshot, searching: bool, mut out: Vec<Laun
     }
     out.push(LauncherItem { section: "Dante", glyph: "gearshape.fill", title: "Settings", words: "preferences options", keys: "⌘,", verb: "Open", intent: .OpenSheet(.General) })
     if searching {
+        if s.updates.state is .Ready { .. } {
+            out.push(LauncherItem { section: "Dante", glyph: "arrow.down.circle.fill", title: "Restart to update", words: "new version upgrade install release", verb: "Restart", intent: .RestartToUpdate })
+        } else if !(s.updates.state is .Off) {
+            out.push(LauncherItem { section: "Dante", glyph: "arrow.down.circle.fill", title: "Check for updates", words: "new version upgrade release about", verb: "Check", intent: .CheckForUpdate })
+        }
         out.push(LauncherItem { section: "Dante", glyph: "mic.fill", title: "Audio settings", words: "microphone speakers headphones input output push to talk threshold echo", verb: "Open", intent: .OpenSheet(.AudioSettings) })
         out.push(LauncherItem { section: "Dante", glyph: "video.fill", title: "Video settings", words: "camera quality resolution mirror", verb: "Open", intent: .OpenSheet(.VideoSettings) })
         out.push(LauncherItem { section: "Dante", glyph: "chart.bar.fill", title: "Connection", words: "ping latency jitter loss network diagnostics codec", verb: "Open", intent: .OpenSheet(.Diagnostics) })

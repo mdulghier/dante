@@ -1,0 +1,111 @@
+/// Follows new releases in the background and hands them to the app when they are ready.
+namespace dante.app
+
+/// Read a login from standard input and save it as this build's own.
+pub const ADOPT_LOGIN_FLAG: str = "--adopt-login"
+
+// Launching a Mac opens many things at once. Dante's own update can wait a little.
+priv const FIRST_CHECK_NS: u64 = 10_000_000_000u64
+priv const CHECK_EVERY_NS: u64 = 14_400_000_000_000u64
+priv const RETRY_AFTER_NS: u64 = 900_000_000_000u64
+
+priv fn tell(news: std.sync.Sink<dante.model.Updates>, wake_write_fd: i32, version: str, move state: dante.model.UpdateState) needs { dante.mac.WakePipeSys } {
+    let _ = news.try_send(dante.model.Updates { version: version.clone(), state })
+    notify_ui_pipe(wake_write_fd)
+}
+
+/// Look for a release now and then, or when asked to over `asks`, until that channel closes. A build
+/// from source has none to follow and ends here.
+fn run_update_worker(asks: std.sync.Channel<bool>, news: std.sync.Sink<dante.model.Updates>, wake_write_fd: i32) needs {
+    std.sys.Fs, std.sys.Process, dante.mac.WakePipeSys,
+} {
+    let .Some(install) = dante.update.current_install() else {
+        tell(news, wake_write_fd, dante.update.own_version() ?? "", .Off)
+        return
+    }
+    dante.update.discard_leftovers(install)
+    tell(news, wake_write_fd, install.version, .Current)
+    let ready = ""
+    let wait = FIRST_CHECK_NS
+    loop {
+        if asks.recv_timeout(wait) is .Err(.Closed) { return }
+        // Once one release is ready, a newer one replaces it without taking the offer away meanwhile.
+        let quiet = ready != ""
+        if !quiet { tell(news, wake_write_fd, install.version, .Checking) }
+        wait = CHECK_EVERY_NS
+        try {
+            let version = dante.update.latest_version(install)?
+            if dante.update.is_newer(version, if quiet { ready } else { install.version }) {
+                if !quiet { tell(news, wake_write_fd, install.version, .Downloading { version: version.clone() }) }
+                dante.update.stage(install, version, { => asks.is_closed() })?
+                ready = version.clone()
+                tell(news, wake_write_fd, install.version, .Ready { version })
+            } else if !quiet {
+                tell(news, wake_write_fd, install.version, .Current)
+            }
+        } catch {
+            dante.update.UpdateError { message } => {
+                wait = RETRY_AFTER_NS
+                if !quiet { tell(news, wake_write_fd, install.version, .Failed { message }) }
+            }
+        }
+    }
+}
+
+/// Swap in the release that is waiting, along with the login it needs. Returns the app to open.
+fn finish_update(version: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, ui.desktop.CredentialHost } {
+    match try dante.update.install_staged(version) {
+        .Ok(app) => {
+            hand_over_login(app)
+            .Some(app)
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("Dante could not update: ${err.message}")
+            .None
+        }
+    }
+}
+
+/// The new build would have to ask for the Keychain password to read what this one saved, so it
+/// saves the login itself. Should that fail, this build takes it back.
+priv fn hand_over_login(app: str) needs { std.sys.Process, ui.desktop.CredentialHost } {
+    let .Some(cred) = load_saved_credential() else { return }
+    let secret = std.bytes.of_str("${if cred.kind is .Bot { "bot" } else { "user" }}:${cred.token.expose()}")
+    defer std.crypto.Wipe.wipe_in_place(mut secret)
+    clear_saved_credential()
+    if !dante.update.hand_over(app, ADOPT_LOGIN_FLAG, secret.view_of()) { save_credential(cred.token.expose(), cred.kind) }
+}
+
+/// The receiving end of `hand_over_login`.
+fn adopt_login() -> bool needs { std.sys.Stdio, ui.desktop.CredentialHost } {
+    let .Some(input) = (try std.sys.Stdio.read_all_bytes(8_192u64)).ok() else { return false }
+    let .Some(text) = (try input.to_str()).ok() else { return false }
+    let (kind, prefix) = if text.starts_with("bot:") { (dante.model.TokenKind.Bot, 4u64) } else { (dante.model.TokenKind.User, 5u64) }
+    if text.len() <= prefix { return false }
+    save_credential(text[prefix..text.len()], kind)
+    load_saved_credential().is_some()
+}
+
+/// `--update`: everything the background worker does, at once and without the interface.
+fn update_now() -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(install) = dante.update.current_install() else {
+        std.sys.Stdio.eprintln("This copy of Dante was built from source")
+        return false
+    }
+    try {
+        let version = dante.update.latest_version(install)?
+        if !dante.update.is_newer(version, install.version) {
+            std.sys.Stdio.eprintln("Dante ${install.version} is up to date")
+            return true
+        }
+        dante.update.stage(install, version, { => false })?
+        let _ = dante.update.install_staged(version)?
+        std.sys.Stdio.eprintln("Updated Dante ${install.version} to $version")
+        true
+    } catch {
+        dante.update.UpdateError { message } => {
+            std.sys.Stdio.eprintln("Dante could not update: $message")
+            false
+        }
+    }
+}

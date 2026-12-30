@@ -72,6 +72,8 @@ priv struct DanteAppState {
     backing_clear: bool = false
     dock_hidden: bool = false
     quit_requested: bool = false
+    /// Open the app again after quitting, once the waiting release is in place.
+    restart_requested: bool = false
     /// The last call's closing sound is still playing, so audio needs its regular ticks.
     playing_out: bool = false
     active_guild_icon_key: str = ""
@@ -331,6 +333,14 @@ pub fn main() {
             let _ = run_headless_smoke()
             return
         }
+        if args.len() > 0u64 && args[0] == "--version" {
+            let _ = try std.sys.Stdio.write_out("${dante.update.own_version() ?? "unknown"}\n")
+            return
+        }
+        if args.len() > 0u64 && (args[0] == "--update" || args[0] == ADOPT_LOGIN_FLAG) {
+            if !(if args[0] == "--update" { update_now() } else { adopt_login() }) { std.sys.Process.exit(1u8) }
+            return
+        }
         if args.len() >= 2u64 && args[0] == "--screenshots" {
             let scale: ui.BackingScale = if args.len() >= 3u64 && args[2] == "1x" { .Scale1x } else { .Retina2x }
             let _ = capture_screenshots(args[1], scale)
@@ -364,11 +374,20 @@ pub fn main() {
         defer std.sync.Channel.release(move rx_opus_ch)
         let rx_opus_sink = rx_opus_ch.sink()
         defer std.sync.Sink.release(move rx_opus_sink)
+        let update_asks = std.sync.Channel.new<bool>(1u64)
+        defer std.sync.Channel.release(move update_asks)
+        let update_news = std.sync.Channel.new<dante.model.Updates>(16u64)
+        defer std.sync.Channel.release(move update_news)
+        let update_news_tx = update_news.sink()
+        defer std.sync.Sink.release(move update_news_tx)
         let pipe_w = wake_pipe.write_fd
 
         scope {
             let sup_task = fork {
                 run_discord_supervisor(discord_cmds, discord_ev_tx, tx_opus_ch, rx_opus_sink, pipe_w)
+            }
+            let update_task = fork {
+                if !demo { run_update_worker(update_asks, update_news_tx, pipe_w) }
             }
 
             // Restore any saved Discord credential from macOS Keychain (REST runs off the UI thread!)
@@ -506,6 +525,10 @@ pub fn main() {
                             .QuitApp => {
                                 s.quit_requested = true
                             }
+                            .RestartToUpdate => {
+                                s.restart_requested = true
+                                s.quit_requested = true
+                            }
                             other => {
                                 let out = s.ctrl.on_intent(move other, t_ms)
                                 s.pending_cmds.append_move(move out)
@@ -543,6 +566,11 @@ pub fn main() {
                         }
                         .Err(_) => break
                     }
+                }
+
+                while update_news.try_recv() is .Ok(updates) {
+                    st.ctrl.state.updates = updates.clone()
+                    got_discord_ev = true
                 }
 
                 // Trigger background Discord server icon download whenever the active server changes
@@ -657,6 +685,9 @@ pub fn main() {
                         .RefreshDevices => {
                             refresh_all_devices(mut st.ctrl)
                         }
+                        .CheckForUpdate => {
+                            let _ = update_asks.try_send(true)
+                        }
                         .UpdateStatusBadge { in_call, muted, video_on, participant_count } => {
                             if status_item is .Some(item) {
                                 item.update_badge(in_call, muted, video_on, participant_count)
@@ -721,6 +752,8 @@ pub fn main() {
             let _ = discord_cmd_tx.try_send(.Shutdown)
             discord_cmd_tx.close()
             let _ = std.tasks.Task.join(move sup_task)
+            update_asks.close()
+            let _ = std.tasks.Task.join(move update_task)
 
             // Clean native teardown
             r.close()
@@ -731,6 +764,15 @@ pub fn main() {
                 dante.mac.StatusBarItem.remove(move item)
             }
             MediaBridge.shutdown(move media)
+
+            // Last of all, because from here on this program no longer matches the app on disk.
+            if st.ctrl.state.updates.state is .Ready { version } {
+                let updated = finish_update(version)
+                if st.restart_requested {
+                    // Even if the swap failed: Restart must never leave you without Dante.
+                    if (if updated.is_some() { updated } else { dante.update.own_bundle() }) is .Some(app) { dante.update.launch(app) }
+                }
+            }
         }
     }
 }

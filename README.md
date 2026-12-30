@@ -32,6 +32,12 @@ A native macOS Discord **voice & video** client written in **pure Blood** (`v0.0
   - Transport AEAD (`aead_aes256_gcm_rtpsize` & `aead_xchacha20_poly1305_rtpsize`) + DAVE E2EE OPs 21–31 state machine, `HashRatchet`, Opus silence bypass, and H.264 start-code-emulation-safe frame encryption.
 - **Local Studio**: Run **Local Studio** from the launcher to test live camera preview, microphone + Opus loopback, VU/VAD meters, layouts, and call sounds without an account.
 
+## Install
+
+Download `Dante.zip` from the latest release, unzip it and move Dante to Applications. The app isn't notarized by Apple, so macOS blocks the first launch: allow it under System Settings, Privacy & Security, Open Anyway. That is needed once.
+
+From then on Dante updates itself. It looks for a release every four hours, downloads it in the background and installs it when you quit, or when you press Restart in Settings.
+
 ## Build & Run (macOS Apple Silicon)
 
 Requires Blood `0.0.26` (`~/.blood/bin/blood`), Xcode Command Line Tools, and Homebrew `opus` + `libsodium`:
@@ -55,7 +61,16 @@ Run the full check & test suite:
 
 ```sh
 SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk blood check
-SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk blood test app pkg/model pkg/control pkg/auth pkg/gateway pkg/rtp pkg/voice pkg/dave pkg/audio pkg/video pkg/mac pkg/ui
+SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk blood test app pkg/model pkg/control pkg/auth pkg/gateway pkg/rtp pkg/voice pkg/dave pkg/audio pkg/video pkg/mac pkg/ui pkg/update
 ```
+
+## Releases
+
+Every push to `main` is tested, built, signed and published as a GitHub release by `.github/workflows/release.yml`. The version is the major and minor from `assets/Info.plist` plus the workflow's run number.
+
+- **Once per repository**, run `./scripts/create_signing_identity.sh owner/repo`. It creates the signing certificate and stores it as Actions secrets, with a copy in your login keychain. Keep that copy: installed apps only accept updates signed with it.
+- An update has to meet the running app's own signing requirement, and has to start and report the right version, before it replaces anything (`pkg/update`).
+- `./scripts/test_update.sh` updates a real bundle from a local server, including forged, mislabelled and damaged releases. It needs `build/Dante.app`, and runs before every release.
+- Builds from source are ad-hoc signed and never update themselves.
 
 > **Note on DAVE MLS interop:** Dante implements the full DAVE wire protocol (OPs 21–31), `HashRatchet`, and codec-aware Opus/H.264 AES-128-GCM frame framing in pure Blood. Live interoperability with Discord's mandatory 2026 MLS group peers requires binding Discord's upstream `libdave` C API behind `dante.ports.DaveCrypto`.

@@ -1,0 +1,30 @@
+namespace dante.update
+
+test "versions compare as numbers, and anything odd is never newer" {
+    assert is_newer("0.1.10", "0.1.9")
+    assert is_newer("0.2.0", "0.1.99")
+    assert is_newer("1.0", "0.9.9")
+    assert !is_newer("0.1.9", "0.1.9")
+    assert !is_newer("0.1", "0.1.0")
+    assert !is_newer("0.1.8", "0.1.9")
+    for odd in ["", "1..2", "1.2-beta", "v2", "-1", "1.2.", "99999999999999999999", "../../x"] { assert !is_newer(odd, "0.1.0") }
+}
+
+test "only a release address with a plain version names a release" {
+    assert version_from_release_url("https://github.com/o/r/releases/tag/v0.1.42") == .Some("0.1.42")
+    // What GitHub answers before the first release.
+    assert version_from_release_url("https://github.com/o/r/releases") == .None
+    assert version_from_release_url("https://github.com/o/r/releases/tag/v1.2/../../x") == .None
+    assert version_from_release_url("") == .None
+}
+
+test "an ad-hoc build has no requirement an update could meet" {
+    let signed = "Executable=/A/Dante\ndesignated => identifier \"app.dante.discord\" and certificate leaf = H\"32df\"\n"
+    assert signing_requirement(signed) == .Some("identifier \"app.dante.discord\" and certificate leaf = H\"32df\"")
+    assert signing_requirement("# designated => cdhash H\"2af0\"\n") == .None
+}
+
+test "only a program inside an app bundle can be updated" {
+    assert bundle_of("/Applications/Dante.app/Contents/MacOS/Dante") == .Some("/Applications/Dante.app")
+    assert bundle_of("/usr/local/bin/Dante") == .None
+}

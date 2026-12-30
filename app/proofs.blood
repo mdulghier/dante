@@ -92,9 +92,9 @@ priv fn proof_pointer(name: str) -> Option<(f32, f32)> {
 }
 
 /// Every state worth looking at. `island` is a display without a camera housing.
-priv const PROOFS: [str; 34] = [
+priv const PROOFS: [str; 36] = [
     "pill-call", "pill-muted", "pill-idle", "peek", "stage", "stage-share", "stage-one", "stage-many", "spotlight", "room", "room-joining",
-    "launcher", "launcher-search", "launcher-empty", "launcher-call", "launcher-failed", "settings-general", "settings-audio", "settings-video",
+    "launcher", "launcher-search", "launcher-empty", "launcher-call", "launcher-failed", "launcher-update", "settings-general", "settings-update", "settings-audio", "settings-video",
     "settings-connection", "settings-account", "share", "sign-in", "sign-in-token", "sign-in-idle", "sign-in-scanned", "floating", "floating-voices",
     "morph-stage", "morph-launcher", "hover-stage", "hover-room", "hover-floating", "hover-share",
 ]
@@ -119,7 +119,13 @@ priv fn apply_proof(mut s: dante.model.AppSnapshot, name: str) {
         "launcher-empty" => s.query = "zzz"
         "launcher-call" => s.active_sheet = .Launcher
         "launcher-failed" => { demo_call(mut s); s.call.phase = .Failed; s.call.error_message = .Some("the voice server timed out") }
+        "launcher-update" => s.updates = dante.model.Updates { version: "0.1.41", state: .Ready { version: "0.1.42" } }
         "settings-general" => s.active_sheet = .General
+        "settings-update" => {
+            s.call = dante.model.CallState {}
+            s.updates = dante.model.Updates { version: "0.1.41", state: .Ready { version: "0.1.42" } }
+            s.active_sheet = .General
+        }
         "settings-audio" => s.active_sheet = .AudioSettings
         "settings-video" => s.active_sheet = .VideoSettings
         "settings-connection" => s.active_sheet = .Diagnostics

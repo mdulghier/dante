@@ -133,6 +133,9 @@ priv fn draw_home_band(s: dante.model.AppSnapshot, width: f32, mut v: ui.View<da
             }
         }
     }, { mut v =>
+        if !in_call && (s.updates.state is .Ready { .. }) {
+            icon_button(mut v, "update", "Update ready", "arrow.down.circle.fill", square(26.0), 13.0, .Live, .OpenSheet(.General))
+        }
         if !in_call { icon_button(mut v, "settings", "Settings", "gearshape.fill", square(26.0), 12.0, .Plain, .OpenSheet(.General)) }
         icon_button(mut v, "close", "Close", "chevron.up", square(26.0), 11.0, .Plain, .SetDrawerState(.Collapsed))
     })

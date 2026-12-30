@@ -455,7 +455,13 @@ pub fn Controller.on_intent(mut c: Controller, move intent: dante.model.UserInte
         .RefreshDevices => {
             cmds.push(.RefreshDevices)
         }
-        .MoveCursor(_) | .RunHighlighted | .QuitApp | .SystemTick(_) => ()
+        .CheckForUpdate => {
+            if c.state.updates.state is .Current | .Failed { .. } {
+                c.state.updates.state = .Checking
+                cmds.push(.CheckForUpdate)
+            }
+        }
+        .MoveCursor(_) | .RunHighlighted | .RestartToUpdate | .QuitApp | .SystemTick(_) => ()
     }
     cmds
 }

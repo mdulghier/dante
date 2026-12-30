@@ -1,0 +1,214 @@
+/// Finds new releases of Dante on GitHub, checks them and puts them in place.
+///
+/// What makes a download trustworthy is its code signature, not where it came from: it has to meet
+/// the signing requirement of the copy that is running, so only the holder of the release
+/// certificate can ship an update. macOS ties camera and microphone access to that same requirement.
+///
+/// The work is done by tools every Mac has: curl, ditto, codesign and plutil.
+namespace dante.update
+
+@derive(Eq, Show)
+pub struct UpdateError { pub message: str }
+
+/// The installed copy of Dante that is running, when it is a release and can follow new ones.
+@derive(Eq, Show)
+pub struct Install {
+    pub app: str
+    pub version: str
+    /// The GitHub releases page, such as `https://github.com/owner/repo/releases`.
+    pub feed: str
+}
+
+priv const EXECUTABLE: str = "/Contents/MacOS/Dante"
+priv const MAX_DOWNLOAD_BYTES: str = "209715200"
+
+/// Path of the app bundle around `exe`.
+pub fn bundle_of(exe: str) -> Option<str> {
+    let app = (try std.text.strip_suffix(exe, EXECUTABLE)).ok() ?? ""
+    if app.ends_with(".app") { .Some(app) } else { .None }
+}
+
+/// The numbers in `1.2.3`, or nothing if `text` is anything else. Versions end up in paths and
+/// addresses, so this is also what keeps other characters out of them.
+pub fn parse_version(text: str) -> Option<Vec<u64>> {
+    let parts: Vec<u64> = []
+    for part in text.split(".") {
+        if part.len() > 9 { return .None }
+        for i in 0..part.len() { if part.byte(i) < '0' || part.byte(i) > '9' { return .None } }
+        let .Some(n) = (try std.num.parse_u64(part)).ok() else { return .None }
+        parts.push(n)
+    }
+    .Some(parts)
+}
+
+pub fn is_newer(candidate: str, current: str) -> bool {
+    let .Some(a) = parse_version(candidate) else { return false }
+    let .Some(b) = parse_version(current) else { return false }
+    for i in 0..std.num.max<u64>(a.len(), b.len()) {
+        let x = if i < a.len() { a[i] } else { 0u64 }
+        let y = if i < b.len() { b[i] } else { 0u64 }
+        if x != y { return x > y }
+    }
+    false
+}
+
+/// GitHub answers `releases/latest` by pointing at the newest release's tag.
+pub fn version_from_release_url(url: str) -> Option<str> {
+    let marker = "/releases/tag/v"
+    let .Some(at) = (try url.find(marker)).ok() else { return .None }
+    let version = url[at + marker.len()..url.len()].clone()
+    if parse_version(version).is_some() { .Some(version) } else { .None }
+}
+
+/// The requirement in what `codesign -d -r-` prints. An ad-hoc signature only has a commented-out
+/// one that no other build can meet.
+pub fn signing_requirement(output: str) -> Option<str> {
+    for line in output.lines() {
+        if (try std.text.strip_prefix(line, "designated => ")).ok() is .Some(requirement) { return .Some(requirement.clone()) }
+    }
+    .None
+}
+
+priv fn updates_dir(app: str) -> str {
+    let parent = (try std.path.parent(app)).ok() ?? "/"
+    std.path.join(parent, ".Dante-update")
+}
+
+/// Next to the app, so that swapping them is one atomic step on one disk.
+priv fn staged_app(app: str, version: str) -> str { std.path.join(updates_dir(app), "${version}/Dante.app") }
+
+priv fn command(program: str, move args: Vec<str>) -> std.sys.Command {
+    std.sys.Command { args, timeout_ns: 120_000_000_000u64, ..std.sys.command(program) }
+}
+
+priv fn run(program: str, move args: Vec<str>, problem: str) -> str needs { std.sys.Process } fails { UpdateError } {
+    let out = try { std.sys.Process.run(command(program, move args))? } catch {
+        std.sys.Nonzero { .. } | std.sys.IoError { .. } => fail UpdateError { message: problem.clone() }
+    }
+    out.stdout.trim()
+}
+
+priv fn info_value(app: str, key: str) -> Option<str> needs { std.sys.Process } {
+    (try run("/usr/bin/plutil", ["-extract", key.clone(), "raw", "-o", "-", "${app}/Contents/Info.plist"], "")).ok()
+}
+
+/// The version of the app this program is part of.
+pub fn own_version() -> Option<str> needs { std.sys.Process } {
+    let .Some(app) = own_bundle() else { return .None }
+    info_value(app, "CFBundleShortVersionString")
+}
+
+pub fn own_bundle() -> Option<str> needs { std.sys.Process } {
+    let .Some(exe) = (try std.sys.Process.self_path()).ok() else { return .None }
+    bundle_of(exe)
+}
+
+/// The running copy, or nothing for a build from source, which has no releases to follow.
+pub fn current_install() -> Option<Install> needs { std.sys.Process } {
+    let .Some(app) = own_bundle() else { return .None }
+    let .Some(feed) = info_value(app, "DanteUpdateFeed") else { return .None }
+    let .Some(version) = info_value(app, "CFBundleShortVersionString") else { return .None }
+    .Some(Install { app, version, feed })
+}
+
+pub fn latest_version(install: Install) -> str needs { std.sys.Process } fails { UpdateError } {
+    let url = run("/usr/bin/curl", [
+        "-q", "--silent", "--fail", "--head", "--proto", "=https", "--max-time", "30"
+        "--output", "/dev/null", "--write-out", "%{redirect_url}", "${install.feed}/latest"
+    ], "Couldn’t reach GitHub")?
+    let .Some(version) = version_from_release_url(url) else { fail UpdateError { message: "GitHub has no release to offer" } }
+    version
+}
+
+/// Remove whatever an earlier run downloaded but never installed.
+pub fn discard_leftovers(install: Install) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(updates_dir(install.app))
+}
+
+/// Download `version`, and check that it is genuine, is what it claims to be and starts on this
+/// Mac. `cancelled` is asked regularly, so that quitting never waits for a slow connection.
+pub fn stage(install: Install, version: str, cancelled: || -> bool) needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    // macOS runs a freshly downloaded app from a read-only copy until it has been moved.
+    if install.app.contains("/AppTranslocation/") { fail UpdateError { message: "Move Dante to Applications to get updates" } }
+    let staged = staged_app(install.app, version)
+    let dir = (try std.path.parent(staged)).ok() ?? ""
+    let zip = std.path.join(dir, "Dante.zip")
+    let _ = try std.sys.Fs.remove_tree(dir)
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => fail UpdateError { message: "Dante can’t write to the folder it is in" }
+    }
+    errdefer remove_quietly(dir)
+    download("${install.feed}/download/v${version}/Dante.zip", zip, cancelled)?
+    let _ = run("/usr/bin/ditto", ["-x", "-k", zip.clone(), dir.clone()], "The download is damaged")?
+    let _ = try std.sys.Fs.remove(zip)
+    check(install, staged, version)?
+}
+
+priv fn remove_quietly(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+
+priv fn download(url: str, to: str, cancelled: || -> bool) needs { std.sys.Process } fails { UpdateError } {
+    let problem = "The download didn’t finish"
+    try {
+        let curl = std.sys.Command {
+            args: [
+                "-q", "--silent", "--fail", "--location", "--proto", "=https", "--connect-timeout", "20"
+                "--speed-limit", "1000", "--speed-time", "60", "--max-filesize", MAX_DOWNLOAD_BYTES, "--output", to.clone(), url.clone()
+            ]
+            ..std.sys.command("/usr/bin/curl")
+        }
+        let child = std.sys.spawn_io(curl, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() })?
+        loop {
+            let ended = try child.wait_within(200_000_000u64)
+            if ended is .Ok(.Some(status)) {
+                let _ = try std.sys.IoChild.close(move child)
+                if status != (std.sys.Exit.Code { code: 0u8 }) { fail UpdateError { message: problem } }
+                return
+            }
+            if ended.is_err() || cancelled() {
+                std.sys.IoChild.abort(move child)
+                fail UpdateError { message: problem }
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => fail UpdateError { message: problem }
+        UpdateError { message } => fail UpdateError { message }
+    }
+}
+
+priv fn check(install: Install, staged: str, version: str) needs { std.sys.Process } fails { UpdateError } {
+    let own = run("/usr/bin/codesign", ["-d", "-r-", install.app.clone()], "This copy of Dante isn’t signed")?
+    let .Some(requirement) = signing_requirement(own) else { fail UpdateError { message: "This copy of Dante isn’t signed for updates" } }
+    let _ = run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R=${requirement}", staged.clone()], "The update isn’t signed by Dante’s developer")?
+    // Starting it proves that it runs on this Mac, and that an old release was not passed off as new.
+    let reported = run("${staged}${EXECUTABLE}", ["--version"], "The update doesn’t run on this Mac")?
+    if reported != version { fail UpdateError { message: "The update isn’t the version it claims to be" } }
+}
+
+/// Put the staged `version` where the running app is, and return that path. Do this last: from here
+/// on, the running program no longer matches what is on disk.
+pub fn install_staged(version: str) -> str needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let .Some(app) = own_bundle() else { fail UpdateError { message: "Dante isn’t running from an app" } }
+    try { std.sys.Fs.exchange(staged_app(app, version), app)? } catch {
+        std.sys.IoError { .. } => fail UpdateError { message: "macOS didn’t let Dante replace itself" }
+    }
+    remove_quietly(updates_dir(app))
+    app
+}
+
+/// Start the app at `app` through macOS, so that it is responsible for its own permissions.
+pub fn launch(app: str) needs { std.sys.Process } {
+    let _ = try run("/usr/bin/open", ["-n", app.clone()], "")
+}
+
+/// Hand `secret` to the installed app over a pipe, for it to save under its own name. The Keychain
+/// only lets the exact build that saved a login read it back without asking.
+pub fn hand_over(app: str, flag: str, secret: [u8]) -> bool needs { std.sys.Process } {
+    try {
+        let child = std.sys.spawn_stdin(command("${app}${EXECUTABLE}", [flag.clone()]))?
+        let sent = try child.write_all(secret)
+        let out = std.sys.PipeChild.close(move child)?
+        sent.is_ok() && out.status == (std.sys.Exit.Code { code: 0u8 })
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
