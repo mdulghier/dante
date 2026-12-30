@@ -24,6 +24,10 @@ for name in "Dante Test" "Someone Else"; do
     security import "$TMP/id.p12" -k "$KEYCHAIN" -P test -T /usr/bin/codesign >/dev/null
 done
 security set-key-partition-list -S apple-tool:,apple: -s -k test "$KEYCHAIN" >/dev/null
+# Older macOS only signs with keychains it is told to search. A build machine can be told; yours is left alone.
+if [[ -n "${CI:-}" ]]; then
+    security list-keychains -d user | tr -d '"' | xargs security list-keychains -d user -s "$KEYCHAIN"
+fi
 
 printf '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=127.0.0.1\n[ext]\nsubjectAltName=IP:127.0.0.1\n' > "$TMP/tls.cnf"
 /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 2 -config "$TMP/tls.cnf" -keyout "$TMP/tls.key" -out "$TMP/tls.pem" 2>/dev/null
@@ -57,7 +61,8 @@ make_app() {
     cp -Rc build/Dante.app "$1" 2>/dev/null || cp -R build/Dante.app "$1"
     plutil -replace CFBundleShortVersionString -string "$2" "$1/Contents/Info.plist"
     plutil -replace DanteUpdateFeed -string "https://127.0.0.1:$PORT/$4/releases" "$1/Contents/Info.plist"
-    codesign --force --deep --keychain "$KEYCHAIN" --sign "$3" "$1" 2>/dev/null
+    local said
+    said="$(codesign --force --deep --keychain "$KEYCHAIN" --sign "$3" "$1" 2>&1)" || { echo "FAILED $4: could not sign: $said"; return 1; }
 }
 
 # check CASE INSTALLED OFFERED SIGNER WANTED_VERSION WANTED_MESSAGE
