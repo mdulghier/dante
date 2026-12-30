@@ -1,0 +1,243 @@
+/// The one MLS cipher suite DAVE uses, `MLS_128_DHKEMP256_AES128GCM_SHA256_P256` (RFC 9420 §17.1):
+/// SHA-256, HKDF, AES-128-GCM, ECDSA over P-256, and HPKE (RFC 9180) with DHKEM(P-256).
+///
+/// The P-256 arithmetic is the `tls` package's. Like the rest of Blood's cryptography it has not
+/// been audited.
+namespace dante.mls
+
+/// Wire value of the cipher suite.
+pub const CIPHER_SUITE: u16 = 2
+/// Wire value of MLS 1.0.
+pub const PROTOCOL_VERSION: u16 = 1
+/// Bytes in a hash, a secret and a MAC.
+pub const HASH_LEN: u64 = 32
+
+priv const LABEL_PREFIX: str = "MLS 1.0 "
+priv const AEAD_KEY_LEN: u64 = 16
+priv const AEAD_NONCE_LEN: u64 = 12
+priv const AEAD_TAG_LEN: u64 = 16
+
+// "KEM" and "HPKE" followed by the ids of DHKEM(P-256, HKDF-SHA256), HKDF-SHA256 and AES-128-GCM.
+priv const KEM_SUITE_ID: [u8; 5] = b"KEM\x00\x10"
+priv const HPKE_SUITE_ID: [u8; 10] = b"HPKE\x00\x10\x00\x01\x00\x01"
+priv const EMPTY: [u8; 0] = []
+
+pub fn hash(data: [u8]) -> Vec<u8> {
+    let h = std.crypto.sha256(data)
+    h[..].to_vec()
+}
+
+pub fn mac(key: [u8], data: [u8]) -> Vec<u8> {
+    let m = std.crypto.hmac_sha256(key, data)
+    m[..].to_vec()
+}
+
+pub fn extract(salt: [u8], ikm: [u8]) -> Vec<u8> {
+    let prk = std.crypto.hkdf_sha256_extract(salt, ikm)
+    prk[..].to_vec()
+}
+
+/// A private scalar from exactly 32 bytes.
+pub fn scalar_from(d: [u8]) -> [u8; 32] fails { Error } {
+    if d.len() != 32 { fail bad("a P-256 private key is 32 bytes") }
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, d)
+    out
+}
+
+priv fn expand(prk: [u8], info: [u8], len: u64) -> Vec<u8> fails { Error } {
+    try { std.crypto.hkdf_sha256_expand(prk, info, len)? } catch {
+        _ => fail bad("HKDF output is too long")
+    }
+}
+
+/// `ExpandWithLabel` (RFC 9420 §8).
+pub fn expand_with_label(secret: [u8], label: str, context: [u8], len: u64) -> Vec<u8> fails { Error } {
+    if len > 65_535 { fail bad("ExpandWithLabel: length does not fit") }
+    let info = std.bytes.Bytes.with_capacity(16 + label.len() + context.len())
+    info.push_u16_be(len.to_u16())
+    write_varint(LABEL_PREFIX.len() + label.len(), mut info)?
+    info.push_str(LABEL_PREFIX)
+    info.push_str(label)
+    write_opaque(context, mut info)?
+    expand(secret, info.view_of(), len)?
+}
+
+/// `DeriveSecret` (RFC 9420 §8).
+pub fn derive_secret(secret: [u8], label: str) -> Vec<u8> fails { Error } {
+    expand_with_label(secret, label, EMPTY, HASH_LEN)?
+}
+
+/// `RefHash` (RFC 9420 §5.2), which names a key package or a proposal by its hash.
+pub fn ref_hash(label: str, value: [u8]) -> Vec<u8> fails { Error } {
+    let input = std.bytes.Bytes.with_capacity(8 + label.len() + value.len())
+    write_opaque(std.bytes.of_str(label), mut input)?
+    write_opaque(value, mut input)?
+    hash(input.view_of())
+}
+
+priv fn labelled(label: str, content: [u8]) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(16 + label.len() + content.len())
+    write_varint(LABEL_PREFIX.len() + label.len(), mut out)?
+    out.push_str(LABEL_PREFIX)
+    out.push_str(label)
+    write_opaque(content, mut out)?
+    out
+}
+
+/// The uncompressed public key of a private scalar.
+pub fn public_key(sk: [u8; 32]) -> Vec<u8> fails { Error } {
+    if !tls.p256_scalar_valid(sk) { fail bad("not a P-256 private key") }
+    let out: [u8; 65] = [0u8; 65]
+    tls.p256_public_into(sk, mut out)
+    out[..].to_vec()
+}
+
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    try { std.sys.Random.bytes(n)? } catch {
+        _ => fail bad("the system gave no random bytes")
+    }
+}
+
+/// A fresh private key, for signing or for HPKE.
+pub fn generate_private_key() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    // A draw outside 1..n-1 happens about once in 2^32 tries.
+    for _ in 0u64..32u64 {
+        let sk = scalar_from(random_bytes(32)?)?
+        if tls.p256_scalar_valid(sk) { return sk }
+    }
+    fail bad("could not draw a P-256 private key")
+}
+
+/// `SignWithLabel` (RFC 9420 §5.1.2): ECDSA with SHA-256, DER encoded.
+pub fn sign_with_label(sk: [u8; 32], label: str, content: [u8]) -> Vec<u8> fails { Error } {
+    if !tls.p256_scalar_valid(sk) { fail bad("not a P-256 signing key") }
+    let input = labelled(label, content)?
+    tls.ecdsa_p256_sign(sk, std.crypto.sha256(input.view_of()))
+}
+
+/// `VerifyWithLabel` (RFC 9420 §5.1.2).
+pub fn verify_with_label(public: [u8], label: str, content: [u8], signature: [u8]) -> bool {
+    let .Some(input) = (try labelled(label, content)).ok() else { return false }
+    let digest = std.crypto.sha256(input.view_of())
+    try {
+        tls.ecdsa_verify(.P256, public, digest, signature)?
+        true
+    } catch {
+        tls.BadSignature { .. } => false
+    }
+}
+
+// --- HPKE, base mode (RFC 9180) ---
+
+priv fn labeled_extract(suite_id: [u8], salt: [u8], label: str, ikm: [u8]) -> [u8; 32] {
+    let input = std.bytes.Bytes.with_capacity(24 + label.len() + ikm.len())
+    input.push_str("HPKE-v1")
+    input.push_bytes(suite_id)
+    input.push_str(label)
+    input.push_bytes(ikm)
+    let prk = std.crypto.hkdf_sha256_extract(salt, input.view_of())
+    input.zeroize()
+    prk
+}
+
+priv fn labeled_expand(suite_id: [u8], prk: [u8], label: str, info: [u8], len: u64) -> Vec<u8> fails { Error } {
+    let input = std.bytes.Bytes.with_capacity(24 + label.len() + info.len())
+    input.push_u16_be(len.to_u16())
+    input.push_str("HPKE-v1")
+    input.push_bytes(suite_id)
+    input.push_str(label)
+    input.push_bytes(info)
+    expand(prk, input.view_of(), len)?
+}
+
+/// `DeriveKeyPair` for P-256 (RFC 9180 §7.1.3). This is how a tree node's key pair follows from
+/// its secret, so it has to match other implementations bit for bit.
+pub fn derive_key_pair(ikm: [u8]) -> [u8; 32] fails { Error } {
+    let prk = labeled_extract(KEM_SUITE_ID, EMPTY, "dkp_prk", ikm)
+    for counter in 0u64..256u64 {
+        let c: [u8; 1] = [counter.to_u8()]
+        let sk = scalar_from(labeled_expand(KEM_SUITE_ID, prk, "candidate", c, 32)?)?
+        if tls.p256_scalar_valid(sk) { return sk }
+    }
+    fail bad("DeriveKeyPair found no key")
+}
+
+priv fn diffie_hellman(sk: [u8; 32], peer: [u8]) -> [u8; 32] fails { Error } {
+    if !tls.p256_scalar_valid(sk) { fail bad("not a P-256 private key") }
+    let shared = try { tls.p256_shared(sk, peer)? } catch {
+        tls.BadKeyShare { .. } => fail bad("HPKE: the other key is not a P-256 point")
+    }
+    let out = shared.expose()
+    shared.wipe()
+    out
+}
+
+priv fn kem_shared_secret(dh: [u8; 32], enc: [u8], receiver_public: [u8]) -> Vec<u8> fails { Error } {
+    let eae_prk = labeled_extract(KEM_SUITE_ID, EMPTY, "eae_prk", dh)
+    let context = std.bytes.Bytes.with_capacity(enc.len() + receiver_public.len())
+    context.push_bytes(enc)
+    context.push_bytes(receiver_public)
+    labeled_expand(KEM_SUITE_ID, eae_prk, "shared_secret", context.view_of(), 32)?
+}
+
+/// The AEAD key and nonce of an HPKE context. MLS seals one message per context, so the base
+/// nonce is the only nonce.
+priv fn hpke_key_and_nonce(shared: [u8], info: [u8]) -> (Vec<u8>, Vec<u8>) fails { Error } {
+    let psk_id_hash = labeled_extract(HPKE_SUITE_ID, EMPTY, "psk_id_hash", EMPTY)
+    let info_hash = labeled_extract(HPKE_SUITE_ID, EMPTY, "info_hash", info)
+    let context = std.bytes.Bytes.with_capacity(65)
+    context.push_byte(0)
+    context.push_bytes(psk_id_hash)
+    context.push_bytes(info_hash)
+    let secret = labeled_extract(HPKE_SUITE_ID, shared, "secret", EMPTY)
+    let key = labeled_expand(HPKE_SUITE_ID, secret, "key", context.view_of(), AEAD_KEY_LEN)?
+    let nonce = labeled_expand(HPKE_SUITE_ID, secret, "base_nonce", context.view_of(), AEAD_NONCE_LEN)?
+    (key, nonce)
+}
+
+/// AES-128-GCM with the full tag appended.
+pub fn aead_seal(key: [u8], nonce: [u8], aad: [u8], plain: [u8]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(plain.len() + AEAD_TAG_LEN)
+    try { std.crypto.aes_gcm_seal(key, nonce, aad, plain, mut out)? } catch {
+        _ => fail bad("AES-GCM could not seal")
+    }
+    out.into_vec()
+}
+
+pub fn aead_open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(sealed.len())
+    try { std.crypto.aes_gcm_open(key, nonce, aad, sealed, mut out)? } catch {
+        _ => fail bad("AES-GCM could not open: wrong key or damaged data")
+    }
+    out.into_vec()
+}
+
+/// What `encrypt_with_label` produces: the sender's one-time public key and the sealed bytes.
+pub struct HpkeCiphertext {
+    pub kem_output: Vec<u8>
+    pub ciphertext: Vec<u8>
+}
+
+/// `EncryptWithLabel` (RFC 9420 §5.1.3): seal `plain` to the holder of `public`.
+pub fn encrypt_with_label(public: [u8], label: str, context: [u8], plain: [u8]) -> HpkeCiphertext needs { std.sys.Random } fails { Error } {
+    let info = labelled(label, context)?
+    let ephemeral = generate_private_key()?
+    defer std.mem.volatile_zero(mut ephemeral)
+    let enc = public_key(ephemeral)?
+    let dh = diffie_hellman(ephemeral, public)?
+    defer std.mem.volatile_zero(mut dh)
+    let shared = kem_shared_secret(dh, enc, public)?
+    let (key, nonce) = hpke_key_and_nonce(shared, info.view_of())?
+    HpkeCiphertext { kem_output: enc, ciphertext: aead_seal(key, nonce, EMPTY, plain)? }
+}
+
+/// `DecryptWithLabel` (RFC 9420 §5.1.3).
+pub fn decrypt_with_label(sk: [u8; 32], label: str, context: [u8], kem_output: [u8], ciphertext: [u8]) -> Vec<u8> fails { Error } {
+    let info = labelled(label, context)?
+    let dh = diffie_hellman(sk, kem_output)?
+    defer std.mem.volatile_zero(mut dh)
+    let shared = kem_shared_secret(dh, kem_output, public_key(sk)?)?
+    let (key, nonce) = hpke_key_and_nonce(shared, info.view_of())?
+    aead_open(key, nonce, EMPTY, ciphertext)?
+}

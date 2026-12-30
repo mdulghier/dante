@@ -255,6 +255,9 @@ pub fn VoiceMachine.on_text_frame(mut m: VoiceMachine, raw: str, now_ms: u64) ->
             })
             actions.push(.SendText(encode_media_sink_wants(100u32)))
             if dave_protocol_version > 0u16 {
+                // A session with DAVE starts like a new epoch 1: the client has to offer a key
+                // package (OP 26) before the gateway can have it added to the call's group.
+                actions.push(.DavePrepareEpoch { protocol_version: dave_protocol_version, epoch: 1u64 })
                 actions.push(.EmitEvent(.DaveNegotiating {
                     generation: m.config.generation
                     protocol_version: dave_protocol_version

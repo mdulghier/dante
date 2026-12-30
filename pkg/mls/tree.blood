@@ -1,0 +1,593 @@
+/// The ratchet tree (RFC 9420 §4 and §7): members are the leaves, and every node above them holds
+/// a key that exactly the members below it know. Replacing the keys from one leaf up to the root
+/// is how a member gives the group a fresh secret.
+///
+/// Nodes are numbered as in RFC 9420 Appendix C: leaves at the even positions, parents at the odd
+/// ones. Leaf `i` is node `2i`, and both lists here are indexed by half the node number.
+namespace dante.mls
+
+/// A key shared by the members below it.
+pub struct ParentNode {
+    pub encryption_key: Vec<u8>
+    pub parent_hash: Vec<u8>
+    /// Leaves added below this node since its key was set, which therefore do not know it.
+    pub unmerged_leaves: Vec<u64>
+}
+
+/// The public tree every member holds. `leaves.len()` is always a power of two.
+pub struct Tree {
+    pub leaves: Vec<Option<LeafNode>>
+    pub parents: Vec<Option<ParentNode>>
+}
+
+/// One node on the way from a leaf to the root, and its child on the other side.
+@derive(Copy, Eq)
+pub struct PathStep {
+    pub node: u64
+    pub copath: u64
+}
+
+priv fn has(xs: [u64], v: u64) -> bool {
+    for x in xs { if x == v { return true } }
+    false
+}
+
+priv fn level(x: u64) -> u64 {
+    let k: u64 = 0
+    while (x >> k) & 1 == 1 { k += 1 }
+    k
+}
+
+priv fn is_leaf_node(x: u64) -> bool { x & 1 == 0 }
+
+priv fn left_child(x: u64) -> u64 { x ^ (1u64 << (level(x) - 1)) }
+
+priv fn right_child(x: u64) -> u64 { x ^ (3u64 << (level(x) - 1)) }
+
+priv fn parent_of(x: u64) -> u64 {
+    let k = level(x)
+    let b = (x >> (k + 1)) & 1
+    (x | (1u64 << k)) ^ (b << (k + 1))
+}
+
+/// Whether node `x` lies in the subtree under `top`.
+pub fn in_subtree(x: u64, top: u64) -> bool {
+    let span = (1u64 << level(top)) - 1
+    x + span >= top && x <= top + span
+}
+
+pub fn Tree.single(move leaf: LeafNode) -> Tree {
+    Tree { leaves: [.Some(leaf)], parents: [] }
+}
+
+priv fn Tree.root(t: Tree) -> u64 { t.leaves.len() - 1 }
+
+/// The parents of node `x`, nearest first.
+pub fn Tree.direct_path(t: Tree, x: u64) -> Vec<u64> {
+    let root = t.root()
+    let out: Vec<u64> = []
+    let n = x
+    while n != root {
+        n = parent_of(n)
+        out.push(n)
+    }
+    out
+}
+
+pub fn Tree.leaf_at(t: Tree, index: u64) -> Option<LeafNode> {
+    if index >= t.leaves.len() { return .None }
+    t.leaves[index].clone()
+}
+
+/// The key that secrets for node `x` are sealed to.
+pub fn Tree.public_key_of(t: Tree, x: u64) -> Vec<u8> fails { Error } {
+    if is_leaf_node(x) {
+        if t.leaves[x >> 1] is .Some(leaf) { return leaf.encryption_key.clone() }
+    } else if t.parents[x >> 1] is .Some(p) {
+        return p.encryption_key.clone()
+    }
+    fail bad("tree: a blank node has no key")
+}
+
+priv fn Tree.resolve_into(t: Tree, x: u64, mut out: Vec<u64>) {
+    if is_leaf_node(x) {
+        if t.leaves[x >> 1].is_some() { out.push(x) }
+        return
+    }
+    if t.parents[x >> 1] is .Some(p) {
+        out.push(x)
+        for l in p.unmerged_leaves { out.push(l * 2) }
+        return
+    }
+    t.resolve_into(left_child(x), mut out)
+    t.resolve_into(right_child(x), mut out)
+}
+
+/// The nodes whose keys together reach every member under `x` (RFC 9420 §4.1.1).
+pub fn Tree.resolution(t: Tree, x: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    t.resolve_into(x, mut out)
+    out
+}
+
+/// The part of node `x`'s direct path that carries keys: a parent whose other side has nobody
+/// to tell is skipped (RFC 9420 §4.1.2).
+pub fn Tree.filtered_path(t: Tree, x: u64) -> Vec<PathStep> {
+    let out: Vec<PathStep> = []
+    let child = x
+    for p in t.direct_path(x) {
+        let l = left_child(p)
+        let other = if l == child { right_child(p) } else { l }
+        if t.resolution(other).len() > 0 { out.push(PathStep { node: p, copath: other }) }
+        child = p
+    }
+    out
+}
+
+priv fn write_parent(p: ParentNode, without: [u64], mut out: std.bytes.Bytes) fails { Error } {
+    write_opaque(p.encryption_key, mut out)?
+    write_opaque(p.parent_hash, mut out)?
+    let unmerged = std.bytes.Bytes.with_capacity(p.unmerged_leaves.len() * 4)
+    for l in p.unmerged_leaves {
+        if !has(without, l) { unmerged.push_u32_be(l.to_u32()) }
+    }
+    write_opaque(unmerged.view_of(), mut out)?
+}
+
+priv fn read_parent(d: [u8], mut at: u64) -> ParentNode fails { Error } {
+    let encryption_key = read_opaque(d, mut at)?
+    let parent_hash = read_opaque(d, mut at)?
+    let end = read_vector_end(d, mut at)?
+    let unmerged_leaves: Vec<u64> = []
+    while at < end {
+        if end - at < 4 { fail bad("tree: truncated unmerged leaves") }
+        unmerged_leaves.push(read_u32(d, mut at)?.to_u64())
+    }
+    ParentNode { encryption_key, parent_hash, unmerged_leaves }
+}
+
+/// The tree hash of the subtree under `x` (RFC 9420 §7.8), as if the leaves in `without` had
+/// never been added. A parent hash needs that second form.
+pub fn Tree.hash_of(t: Tree, x: u64, without: [u64]) -> Vec<u8> fails { Error } {
+    let input = std.bytes.Bytes.with_capacity(256)
+    if is_leaf_node(x) {
+        let index = x >> 1
+        input.push_byte(1)
+        input.push_u32_be(index.to_u32())
+        if t.leaves[index] is .Some(leaf) && !has(without, index) {
+            input.push_byte(1)
+            input.push_bytes(leaf.raw)
+        } else {
+            input.push_byte(0)
+        }
+    } else {
+        input.push_byte(2)
+        if t.parents[x >> 1] is .Some(p) {
+            input.push_byte(1)
+            write_parent(p, without, mut input)?
+        } else {
+            input.push_byte(0)
+        }
+        write_opaque(t.hash_of(left_child(x), without)?, mut input)?
+        write_opaque(t.hash_of(right_child(x), without)?, mut input)?
+    }
+    hash(input.view_of())
+}
+
+/// The hash of the whole tree, which the group context carries.
+pub fn Tree.root_hash(t: Tree) -> Vec<u8> fails { Error } {
+    t.hash_of(t.root(), [])?
+}
+
+/// The parent hash a child of `p` has to carry (RFC 9420 §7.9), where `sibling` is `p`'s child
+/// on the other side.
+pub fn Tree.parent_hash_of(t: Tree, p: u64, sibling: u64) -> Vec<u8> fails { Error } {
+    if t.parents[p >> 1] is .Some(node) {
+        let sibling_hash = t.hash_of(sibling, node.unmerged_leaves)?
+        let input = std.bytes.Bytes.with_capacity(160)
+        write_opaque(node.encryption_key, mut input)?
+        write_opaque(node.parent_hash, mut input)?
+        write_opaque(sibling_hash, mut input)?
+        return hash(input.view_of())
+    }
+    fail bad("tree: a blank node has no parent hash")
+}
+
+priv fn Tree.child_vouches(t: Tree, p: u64, child: u64, sibling: u64, unmerged: [u64]) -> bool fails { Error } {
+    let resolution = t.resolution(child)
+    // Apart from leaves added since, exactly one node under `child` must have been set with `p`.
+    let holder: u64 = 0
+    let holders: u64 = 0
+    for r in resolution {
+        if !(is_leaf_node(r) && has(unmerged, r >> 1)) {
+            holder = r
+            holders += 1
+        }
+    }
+    if holders != 1 { return false }
+    for l in unmerged {
+        if in_subtree(l * 2, child) && !has(resolution, l * 2) { return false }
+    }
+    let expected = t.parent_hash_of(p, sibling)?
+    if is_leaf_node(holder) {
+        if t.leaves[holder >> 1] is .Some(leaf) { return leaf.source == SOURCE_COMMIT && leaf.parent_hash == expected }
+    } else if t.parents[holder >> 1] is .Some(q) {
+        return q.parent_hash == expected
+    }
+    false
+}
+
+/// Whether every key in the tree was put there by a member below it (RFC 9420 §7.9.2). Without
+/// this a joiner could be handed a tree with keys the sender made up.
+pub fn Tree.parent_hashes_hold(t: Tree) -> bool fails { Error } {
+    // First that every unmerged leaf exists, below the node that lists it: the tree came from
+    // someone else, and everything after this follows those lists.
+    for i in 0..t.parents.len() {
+        if t.parents[i] is .Some(p) {
+            for l in p.unmerged_leaves {
+                if l >= t.leaves.len() || t.leaves[l].is_none() || !in_subtree(l * 2, 2 * i + 1) { return false }
+            }
+        }
+    }
+    for i in 0..t.parents.len() {
+        if t.parents[i] is .Some(p) {
+            let x = 2 * i + 1
+            let unmerged = p.unmerged_leaves.clone()
+            let ok = t.child_vouches(x, left_child(x), right_child(x), unmerged)? || t.child_vouches(x, right_child(x), left_child(x), unmerged)?
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+/// Read the `ratchet_tree` extension: every node in order, blank or not, up to the last one in use.
+pub fn Tree.decode(d: [u8]) -> Tree fails { Error } {
+    let at: u64 = 0
+    let end = read_vector_end(d, mut at)?
+    let leaves: Vec<Option<LeafNode>> = []
+    let parents: Vec<Option<ParentNode>> = []
+    let index: u64 = 0
+    let last_in_use = false
+    while at < end {
+        let present = read_u8(d, mut at)?
+        if present > 1 { fail bad("tree: bad presence marker") }
+        last_in_use = present == 1
+        if !last_in_use {
+            if is_leaf_node(index) { leaves.push(.None) } else { parents.push(.None) }
+        } else {
+            let kind = read_u8(d, mut at)?
+            if is_leaf_node(index) {
+                if kind != 1 { fail bad("tree: a parent where a leaf belongs") }
+                leaves.push(.Some(LeafNode.decode(d, mut at)?))
+            } else {
+                if kind != 2 { fail bad("tree: a leaf where a parent belongs") }
+                parents.push(.Some(read_parent(d, mut at)?))
+            }
+        }
+        index += 1
+    }
+    if at != end || !last_in_use { fail bad("tree: empty, overlong or ending in blanks") }
+    let count: u64 = 1
+    while 2 * count - 1 < index { count *= 2 }
+    while leaves.len() < count { leaves.push(.None) }
+    while parents.len() + 1 < count { parents.push(.None) }
+    Tree { leaves, parents }
+}
+
+/// Write the tree the way `Tree.decode` reads it.
+pub fn Tree.encode(t: Tree, mut out: std.bytes.Bytes) fails { Error } {
+    let width = 2 * t.leaves.len() - 1
+    let used: u64 = 0
+    for x in 0..width {
+        let in_use = if is_leaf_node(x) { t.leaves[x >> 1].is_some() } else { t.parents[x >> 1].is_some() }
+        if in_use { used = x + 1 }
+    }
+    let body = std.bytes.Bytes.with_capacity(used * 128)
+    for x in 0..used {
+        if is_leaf_node(x) {
+            if t.leaves[x >> 1] is .Some(leaf) {
+                body.push_byte(1)
+                body.push_byte(1)
+                body.push_bytes(leaf.raw)
+            } else {
+                body.push_byte(0)
+            }
+        } else if t.parents[x >> 1] is .Some(p) {
+            body.push_byte(1)
+            body.push_byte(2)
+            write_parent(p, [], mut body)?
+        } else {
+            body.push_byte(0)
+        }
+    }
+    write_opaque(body.view_of(), mut out)?
+}
+
+priv fn Tree.blank_path(mut t: Tree, leaf: u64) {
+    for p in t.direct_path(leaf * 2) { t.parents[p >> 1] = .None }
+}
+
+/// Add a member in the leftmost free place, growing the tree if there is none, and return the
+/// place. Keys above it stay, marked as unknown to the newcomer (RFC 9420 §12.1.1).
+pub fn Tree.add_leaf(mut t: Tree, move leaf: LeafNode) -> u64 {
+    let index = t.leaves.len()
+    for i in 0..t.leaves.len() {
+        if t.leaves[i].is_none() && index == t.leaves.len() { index = i }
+    }
+    if index == t.leaves.len() {
+        let count = t.leaves.len()
+        for _ in 0..count {
+            t.leaves.push(.None)
+            t.parents.push(.None)
+        }
+    }
+    t.leaves[index] = .Some(leaf)
+    for p in t.direct_path(index * 2) {
+        if t.parents[p >> 1] is .Some(node) {
+            let unmerged = node.unmerged_leaves.clone()
+            unmerged.push(index)
+            unmerged.sort()
+            t.parents[p >> 1] = .Some(ParentNode { encryption_key: node.encryption_key.clone(), parent_hash: node.parent_hash.clone(), unmerged_leaves: unmerged })
+        }
+    }
+    index
+}
+
+/// Replace a member's leaf. The keys above it are dropped, since the old leaf knew them.
+pub fn Tree.update_leaf(mut t: Tree, index: u64, move leaf: LeafNode) fails { Error } {
+    if index >= t.leaves.len() || t.leaves[index].is_none() { fail bad("tree: update of an empty leaf") }
+    t.leaves[index] = .Some(leaf)
+    t.blank_path(index)
+}
+
+/// Take a member out, drop the keys it knew, and shrink the tree while its right half is empty
+/// (RFC 9420 §12.1.3).
+pub fn Tree.remove_leaf(mut t: Tree, index: u64) fails { Error } {
+    if index >= t.leaves.len() || t.leaves[index].is_none() { fail bad("tree: removal of an empty leaf") }
+    t.leaves[index] = .None
+    t.blank_path(index)
+    while t.leaves.len() > 1 {
+        let half = t.leaves.len() / 2
+        for i in half..t.leaves.len() {
+            if t.leaves[i].is_some() { return }
+        }
+        t.leaves.truncate(half)
+        t.parents.truncate(half - 1)
+    }
+}
+
+// --- sending a fresh path up the tree ---
+
+/// The keys a committer puts on one node of its path, sealed once for each node of the
+/// resolution on the other side.
+pub struct UpdatePathNode {
+    pub encryption_key: Vec<u8>
+    pub secrets: Vec<HpkeCiphertext>
+}
+
+/// A committer's new leaf and the new keys above it (RFC 9420 §7.6).
+pub struct UpdatePath {
+    pub leaf: LeafNode
+    pub nodes: Vec<UpdatePathNode>
+}
+
+pub fn UpdatePath.decode(d: [u8], mut at: u64) -> UpdatePath fails { Error } {
+    let leaf = LeafNode.decode(d, mut at)?
+    let end = read_vector_end(d, mut at)?
+    let nodes: Vec<UpdatePathNode> = []
+    while at < end {
+        let encryption_key = read_opaque(d, mut at)?
+        let secrets_end = read_vector_end(d, mut at)?
+        let secrets: Vec<HpkeCiphertext> = []
+        while at < secrets_end {
+            let kem_output = read_opaque(d, mut at)?
+            let ciphertext = read_opaque(d, mut at)?
+            secrets.push(HpkeCiphertext { kem_output, ciphertext })
+        }
+        if at != secrets_end { fail bad("update path: overlong secret") }
+        nodes.push(UpdatePathNode { encryption_key, secrets })
+    }
+    if at != end { fail bad("update path: overlong node") }
+    UpdatePath { leaf, nodes }
+}
+
+pub fn UpdatePath.encode(path: UpdatePath, mut out: std.bytes.Bytes) fails { Error } {
+    out.push_bytes(path.leaf.raw)
+    let nodes = std.bytes.Bytes.with_capacity(512)
+    for node in path.nodes {
+        write_opaque(node.encryption_key, mut nodes)?
+        let secrets = std.bytes.Bytes.with_capacity(256)
+        for s in node.secrets {
+            write_opaque(s.kem_output, mut secrets)?
+            write_opaque(s.ciphertext, mut secrets)?
+        }
+        write_opaque(secrets.view_of(), mut nodes)?
+    }
+    write_opaque(nodes.view_of(), mut out)?
+}
+
+/// Put a committer's path into the tree, after checking that its parent hashes chain from the
+/// root down to the new leaf. The leaf's own signature is the caller's to check.
+pub fn Tree.merge_path(mut t: Tree, sender: u64, path: UpdatePath) fails { Error } {
+    if sender >= t.leaves.len() || t.leaves[sender].is_none() { fail bad("update path: sender is not a member") }
+    if path.leaf.source != SOURCE_COMMIT { fail bad("update path: leaf was not made for a commit") }
+    let steps = t.filtered_path(sender * 2)
+    if steps.len() != path.nodes.len() { fail bad("update path: wrong number of nodes") }
+    t.blank_path(sender)
+    let parent_hash: Vec<u8> = []
+    let i = steps.len()
+    while i > 0 {
+        i -= 1
+        t.parents[steps[i].node >> 1] = .Some(ParentNode {
+            encryption_key: path.nodes[i].encryption_key.clone(), parent_hash: parent_hash.clone(), unmerged_leaves: [],
+        })
+        parent_hash = t.parent_hash_of(steps[i].node, steps[i].copath)?
+    }
+    if path.leaf.parent_hash != parent_hash { fail bad("update path: parent hash does not match") }
+    t.leaves[sender] = .Some(path.leaf.clone())
+}
+
+/// The private key of one tree node.
+pub struct NodeKey {
+    pub node: u64
+    pub key: [u8; 32]
+}
+
+/// The private half of the tree that one member holds: its own leaf key and the keys of the
+/// nodes above it that it has been told.
+pub struct TreeKeys {
+    pub leaf: u64
+    pub keys: Vec<NodeKey>
+}
+
+pub fn TreeKeys.new(leaf: u64, leaf_key: [u8; 32]) -> TreeKeys {
+    TreeKeys { leaf, keys: [NodeKey { node: leaf * 2, key: leaf_key }] }
+}
+
+pub fn TreeKeys.key_for(k: TreeKeys, node: u64) -> Option<[u8; 32]> {
+    for entry in k.keys {
+        if entry.node == node { return .Some(entry.key) }
+    }
+    .None
+}
+
+pub fn TreeKeys.forget(mut k: TreeKeys, node: u64) {
+    let kept: Vec<NodeKey> = []
+    for entry in k.keys {
+        if entry.node != node { kept.push(NodeKey { node: entry.node, key: entry.key }) }
+    }
+    k.keys = kept
+}
+
+pub fn TreeKeys.set(mut k: TreeKeys, node: u64, key: [u8; 32]) {
+    k.forget(node)
+    k.keys.push(NodeKey { node, key })
+}
+
+/// Drop keys of nodes that no longer hold one, after members left.
+pub fn TreeKeys.prune(mut k: TreeKeys, t: Tree) {
+    let kept: Vec<NodeKey> = []
+    for entry in k.keys {
+        let x = entry.node
+        let in_use = if is_leaf_node(x) { x >> 1 < t.leaves.len() && t.leaves[x >> 1].is_some() } else { x >> 1 < t.parents.len() && t.parents[x >> 1].is_some() }
+        if in_use { kept.push(NodeKey { node: x, key: entry.key }) }
+    }
+    k.keys = kept
+}
+
+/// Given the path secret of node `start`, work out the keys from there to the root, check each
+/// against the tree, and return the commit secret that follows the last one.
+pub fn TreeKeys.implant(mut k: TreeKeys, t: Tree, start: u64, path_secret: [u8]) -> Vec<u8> fails { Error } {
+    let secret = path_secret.to_vec()
+    let node = start
+    let steps = t.filtered_path(start)
+    let next: u64 = 0
+    while true {
+        let key = derive_key_pair(derive_secret(secret, "node")?)?
+        if public_key(key)? != t.public_key_of(node)? { fail bad("path secret does not match the tree's key") }
+        k.set(node, key)
+        secret = derive_secret(secret, "path")?
+        if next >= steps.len() { break }
+        node = steps[next].node
+        next += 1
+    }
+    secret
+}
+
+/// What a member learns from someone else's path.
+pub struct OpenedPath {
+    /// The secret of the lowest node the two members share.
+    pub path_secret: Vec<u8>
+    pub commit_secret: Vec<u8>
+}
+
+/// Open the one secret in `path` that was sealed for us, and derive our new keys from it. `t` is
+/// the tree with the path already merged, `added` the leaves this commit adds, who get their
+/// secret in the welcome instead, and `context` the group context the sender sealed against.
+pub fn TreeKeys.open_path(mut k: TreeKeys, t: Tree, sender: u64, path: UpdatePath, added: [u64], context: [u8]) -> OpenedPath fails { Error } {
+    let steps = t.filtered_path(sender * 2)
+    if steps.len() != path.nodes.len() { fail bad("update path: wrong number of nodes") }
+    let mine = k.leaf * 2
+    for i in 0..steps.len() {
+        if in_subtree(mine, steps[i].copath) {
+            let at: u64 = 0
+            for r in t.resolution(steps[i].copath) {
+                if !(is_leaf_node(r) && has(added, r >> 1)) {
+                    if at >= path.nodes[i].secrets.len() { fail bad("update path: too few sealed secrets") }
+                    if k.key_for(r) is .Some(key) {
+                        let sealed = path.nodes[i].secrets[at].clone()
+                        let path_secret = decrypt_with_label(key, "UpdatePathNode", context, sealed.kem_output, sealed.ciphertext)?
+                        for p in t.direct_path(sender * 2) { k.forget(p) }
+                        let commit_secret = k.implant(t, steps[i].node, path_secret)?
+                        return OpenedPath { path_secret, commit_secret }
+                    }
+                    at += 1
+                }
+            }
+            fail bad("update path: no secret was sealed to a key we hold")
+        }
+    }
+    fail bad("update path: sender and receiver are the same leaf")
+}
+
+/// A path we made ourselves, before it is sealed for the others.
+pub struct NewPath {
+    pub leaf: LeafNode
+    pub steps: Vec<PathStep>
+    /// The path secret of each step.
+    pub secrets: Vec<Vec<u8>>
+    pub public_keys: Vec<Vec<u8>>
+    pub commit_secret: Vec<u8>
+}
+
+/// Give our leaf and every node above it new keys, in the tree and in `k`.
+pub fn Tree.renew_path(mut t: Tree, mut k: TreeKeys, signing_key: [u8; 32], group_id: [u8]) -> NewPath needs { std.sys.Random } fails { Error } {
+    let me = k.leaf
+    let .Some(old) = t.leaf_at(me) else { fail bad("commit: we are not in the tree") }
+    let steps = t.filtered_path(me * 2)
+    for p in t.direct_path(me * 2) { k.forget(p) }
+    t.blank_path(me)
+    let secret = random_bytes(HASH_LEN)?
+    let secrets: Vec<Vec<u8>> = []
+    let public_keys: Vec<Vec<u8>> = []
+    for step in steps {
+        let key = derive_key_pair(derive_secret(secret, "node")?)?
+        public_keys.push(public_key(key)?)
+        k.set(step.node, key)
+        secrets.push(secret.clone())
+        secret = derive_secret(secret, "path")?
+    }
+    let parent_hash: Vec<u8> = []
+    let i = steps.len()
+    while i > 0 {
+        i -= 1
+        t.parents[steps[i].node >> 1] = .Some(ParentNode {
+            encryption_key: public_keys[i].clone(), parent_hash: parent_hash.clone(), unmerged_leaves: [],
+        })
+        parent_hash = t.parent_hash_of(steps[i].node, steps[i].copath)?
+    }
+    let leaf_key = generate_private_key()?
+    let leaf = LeafNode.build(LeafSpec {
+        encryption_key: public_key(leaf_key)?, signature_key: old.signature_key.clone(), identity: old.identity.clone(),
+        source: SOURCE_COMMIT, parent_hash,
+    }, signing_key, group_id, me)?
+    t.leaves[me] = .Some(leaf.clone())
+    k.set(me * 2, leaf_key)
+    NewPath { leaf, steps, secrets, public_keys, commit_secret: secret }
+}
+
+/// Seal each secret of `path` for the members on the other side of its node. Leaves in `added`
+/// are left out: they learn theirs from the welcome.
+pub fn Tree.seal_path(t: Tree, path: NewPath, added: [u64], context: [u8]) -> UpdatePath needs { std.sys.Random } fails { Error } {
+    let nodes: Vec<UpdatePathNode> = []
+    for i in 0..path.steps.len() {
+        let secrets: Vec<HpkeCiphertext> = []
+        for r in t.resolution(path.steps[i].copath) {
+            if !(is_leaf_node(r) && has(added, r >> 1)) {
+                secrets.push(encrypt_with_label(t.public_key_of(r)?, "UpdatePathNode", context, path.secrets[i])?)
+            }
+        }
+        nodes.push(UpdatePathNode { encryption_key: path.public_keys[i].clone(), secrets })
+    }
+    UpdatePath { leaf: path.leaf.clone(), nodes }
+}

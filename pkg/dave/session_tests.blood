@@ -1,0 +1,389 @@
+/// The DAVE session against a stand-in for Discord's voice gateway: it holds the external sender
+/// key, proposes additions and removals, picks one member's commit and hands out the welcome.
+namespace dante.dave
+
+priv fn gateway_sender(gateway: [u8; 32]) -> Vec<u8> fails { dante.mls.Error } {
+    let out = std.bytes.Bytes.new()
+    dante.mls.ExternalSender { signature_key: dante.mls.public_key(gateway)?, credential_type: dante.mls.CREDENTIAL_BASIC, identity: [] }.encode(mut out)?
+    out.into_vec()
+}
+
+priv fn key_package_in(out: [DaveOutboundMessage]) -> Vec<u8> {
+    for m in out {
+        if m is .SendKeyPackage(kp) { return kp.clone() }
+    }
+    []
+}
+
+priv fn commit_in(out: [DaveOutboundMessage]) -> Vec<u8> {
+    for m in out {
+        if m is .SendCommitWelcome(c) { return c.clone() }
+    }
+    []
+}
+
+/// Where the commit ends and the welcome begins in an OP 28 payload.
+priv fn commit_len(commit_welcome: [u8]) -> u64 fails { dante.mls.Error } {
+    let at: u64 = 0
+    let _ = dante.mls.Framed.decode_from(commit_welcome, mut at)?
+    at
+}
+
+priv fn propose_add(gateway: [u8; 32], group: u64, epoch: u64, key_package: [u8]) -> Vec<u8> fails { dante.mls.Error } {
+    let at: u64 = 0
+    let kp = dante.mls.KeyPackage.decode(key_package, mut at)?
+    dante.mls.external_proposal(user_identity(group), epoch, 0, .Add(kp), gateway)?
+}
+
+priv fn propose_remove(gateway: [u8; 32], group: u64, epoch: u64, leaf: u64) -> Vec<u8> fails { dante.mls.Error } {
+    dante.mls.external_proposal(user_identity(group), epoch, 0, .Remove(leaf), gateway)?
+}
+
+priv fn op27_append(messages: [Vec<u8>]) -> Vec<u8> fails { dante.mls.Error } {
+    let body = std.bytes.Bytes.new()
+    for m in messages { body.push_bytes(m) }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    dante.mls.write_opaque(body.view_of(), mut out)?
+    out.into_vec()
+}
+
+priv fn op27_revoke(references: [Vec<u8>]) -> Vec<u8> fails { dante.mls.Error } {
+    let body = std.bytes.Bytes.new()
+    for r in references { dante.mls.write_opaque(r, mut body)? }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1)
+    dante.mls.write_opaque(body.view_of(), mut out)?
+    out.into_vec()
+}
+
+priv fn with_transition(transition_id: u16, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(transition_id)
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+/// What a client does when DAVE is switched on: learn the gateway's key and offer a key package.
+priv fn start(mut s: DaveSession, gateway: [u8; 32]) -> Vec<u8> needs { std.sys.Random } fails { dante.ports.CryptoError, dante.mls.Error } {
+    s.on_external_sender(gateway_sender(gateway)?)?
+    key_package_in(s.on_prepare_epoch(PrepareEpochPayload { protocol_version: 1u16, epoch: 1u64 })?)
+}
+
+priv const CALL: u64 = 123_456_789
+priv const ALICE: u64 = 1001
+priv const BOB: u64 = 2002
+priv const CAROL: u64 = 3003
+
+/// Alice and Bob set up the call's first group. The gateway picks Alice's commit, so Bob joins
+/// from her welcome, and both switch to the new keys on transition 1.
+priv fn establish(mut alice: DaveSession, mut bob: DaveSession, gateway: [u8; 32]) needs { std.sys.Random } fails { dante.ports.CryptoError, dante.mls.Error } {
+    alice.add_recognized_user(BOB)?
+    bob.add_recognized_user(ALICE)?
+    let alice_kp = start(mut alice, gateway)?
+    let bob_kp = start(mut bob, gateway)?
+    let from_alice = commit_in(alice.on_proposals(op27_append([propose_add(gateway, CALL, 0, bob_kp)?])?)?)
+    let _ = bob.on_proposals(op27_append([propose_add(gateway, CALL, 0, alice_kp)?])?)?
+    let split = commit_len(from_alice)?
+    let _ = alice.on_announce_commit_transition(with_transition(1u16, from_alice[..split]))?
+    let _ = bob.on_welcome(with_transition(1u16, from_alice[split..]))?
+    let _ = alice.on_execute_transition(ExecuteTransitionPayload { transition_id: 1u16 })?
+    let _ = bob.on_execute_transition(ExecuteTransitionPayload { transition_id: 1u16 })?
+}
+
+test "two clients agree on media keys through the gateway's handshake" {
+    provide { std.sys.Host } {
+        let gateway = dante.mls.generate_private_key()?
+        let alice = DaveSession.new(CALL, ALICE)
+        let bob = DaveSession.new(CALL, BOB)
+        alice.advance_clock(1_000)
+        bob.advance_clock(1_000)
+        alice.add_recognized_user(BOB)?
+        bob.add_recognized_user(ALICE)?
+        assert alice.status() == .Inactive
+
+        let alice_kp = start(mut alice, gateway)?
+        let bob_kp = start(mut bob, gateway)?
+        assert alice.has_external_sender()
+        assert alice.status() == .PendingEpoch
+        // What goes out is a real key package: signed, for cipher suite 2, naming the user.
+        let at: u64 = 0
+        let parsed = dante.mls.KeyPackage.decode(alice_kp, mut at)?
+        assert at == alice_kp.len()
+        parsed.validate()?
+        assert parsed.leaf.identity == user_identity(ALICE)
+
+        // The gateway tells each about the other, and each answers with a commit and a welcome.
+        let from_alice = commit_in(alice.on_proposals(op27_append([propose_add(gateway, CALL, 0, bob_kp)?])?)?)
+        let from_bob = commit_in(bob.on_proposals(op27_append([propose_add(gateway, CALL, 0, alice_kp)?])?)?)
+        assert from_alice.len() > 0 && from_bob.len() > 0
+        let split = commit_len(from_alice)?
+        assert split < from_alice.len()
+
+        // It picks Alice's: she gets her own commit back, Bob the welcome that came with it.
+        let alice_ready = alice.on_announce_commit_transition(with_transition(1u16, from_alice[..split]))?
+        let bob_ready = bob.on_welcome(with_transition(1u16, from_alice[split..]))?
+        assert alice_ready.len() == 1u64 && alice_ready.get(0u64)? == .SendTransitionReady(1u16)
+        assert bob_ready.len() == 1u64 && bob_ready.get(0u64)? == .SendTransitionReady(1u16)
+        assert alice.current_epoch == 1u64 && bob.current_epoch == 1u64
+        assert alice.epoch_authenticator().len() == 32u64
+        assert alice.epoch_authenticator() == bob.epoch_authenticator()
+        assert alice.roster() == [ALICE, BOB] && bob.roster() == [ALICE, BOB]
+
+        // Until the transition executes, senders are still in the clear, and that is accepted.
+        assert alice.has_pending_transition(1u16)
+        assert alice.status() == .PendingEpoch
+        let early = alice.encrypt_frame(.OpusAudio, b"not yet encrypted")?
+        assert bytes_eq(early, b"not yet encrypted")
+        assert bytes_eq(bob.decrypt_frame(ALICE, .OpusAudio, early)?, b"not yet encrypted")
+
+        assert alice.on_execute_transition(ExecuteTransitionPayload { transition_id: 1u16 })?
+        assert bob.on_execute_transition(ExecuteTransitionPayload { transition_id: 1u16 })?
+        assert alice.status() == .Active && bob.status() == .Active
+        assert !alice.has_pending_transition(1u16)
+
+        let frame = alice.encrypt_frame(.OpusAudio, b"hello bob")?
+        assert !bytes_eq(frame, b"hello bob")
+        assert bytes_eq(bob.decrypt_frame(ALICE, .OpusAudio, frame)?, b"hello bob")
+        let back = bob.encrypt_frame(.OpusAudio, b"hello alice")?
+        assert bytes_eq(alice.decrypt_frame(BOB, .OpusAudio, back)?, b"hello alice")
+
+        // Each sender has a key of their own, and a changed frame does not decrypt.
+        let other = alice.encrypt_frame(.OpusAudio, b"as alice")?
+        assert (try bob.decrypt_frame(BOB, .OpusAudio, other)).is_err()
+        let damaged = alice.encrypt_frame(.OpusAudio, b"intact")?
+        damaged[0] = damaged[0] ^ 1
+        assert (try bob.decrypt_frame(ALICE, .OpusAudio, damaged)).is_err()
+
+        // Ten seconds on, media in the clear is no longer taken from anyone.
+        assert bytes_eq(bob.decrypt_frame(ALICE, .OpusAudio, b"late plain frame")?, b"late plain frame")
+        bob.advance_clock(11_001)
+        assert (try bob.decrypt_frame(ALICE, .OpusAudio, b"late plain frame")).is_err()
+        let still = alice.encrypt_frame(.OpusAudio, b"still fine")?
+        assert bytes_eq(bob.decrypt_frame(ALICE, .OpusAudio, still)?, b"still fine")
+    }
+}
+
+test "a third client joins, the keys change for everyone, and a member who leaves is shut out" {
+    provide { std.sys.Host } {
+        let gateway = dante.mls.generate_private_key()?
+        let alice = DaveSession.new(CALL, ALICE)
+        let bob = DaveSession.new(CALL, BOB)
+        let carol = DaveSession.new(CALL, CAROL)
+        establish(mut alice, mut bob, gateway)?
+        alice.advance_clock(50_000)
+        bob.advance_clock(50_000)
+        carol.advance_clock(50_000)
+
+        // Carol connects. Everyone hears of everyone, and she offers a key package.
+        alice.add_recognized_user(CAROL)?
+        bob.add_recognized_user(CAROL)?
+        carol.add_recognized_user(ALICE)?
+        carol.add_recognized_user(BOB)?
+        let carol_kp = start(mut carol, gateway)?
+        let add_carol = op27_append([propose_add(gateway, CALL, 1, carol_kp)?])?
+        let _ = alice.on_proposals(add_carol)?
+        let from_bob = commit_in(bob.on_proposals(add_carol)?)
+        let split = commit_len(from_bob)?
+
+        // This time the gateway picks Bob's commit. Alice applies it as a member would.
+        let before = alice.encrypt_frame(.OpusAudio, b"sent before the switch")?
+        let later = alice.encrypt_frame(.OpusAudio, b"arrives much too late")?
+        assert alice.on_announce_commit_transition(with_transition(2u16, from_bob[..split]))?.get(0u64)? == .SendTransitionReady(2u16)
+        assert bob.on_announce_commit_transition(with_transition(2u16, from_bob[..split]))?.get(0u64)? == .SendTransitionReady(2u16)
+        assert carol.on_welcome(with_transition(2u16, from_bob[split..]))?.get(0u64)? == .SendTransitionReady(2u16)
+        assert alice.on_execute_transition(ExecuteTransitionPayload { transition_id: 2u16 })?
+        assert bob.on_execute_transition(ExecuteTransitionPayload { transition_id: 2u16 })?
+        assert carol.on_execute_transition(ExecuteTransitionPayload { transition_id: 2u16 })?
+
+        assert alice.current_epoch == 2u64 && bob.current_epoch == 2u64 && carol.current_epoch == 2u64
+        assert alice.epoch_authenticator() == bob.epoch_authenticator()
+        assert alice.epoch_authenticator() == carol.epoch_authenticator()
+        assert carol.roster() == [ALICE, BOB, CAROL]
+        assert carol.status() == .Active
+
+        let to_all = alice.encrypt_frame(.OpusAudio, b"hello you two")?
+        assert bytes_eq(bob.decrypt_frame(ALICE, .OpusAudio, to_all)?, b"hello you two")
+        assert bytes_eq(carol.decrypt_frame(ALICE, .OpusAudio, to_all)?, b"hello you two")
+        let from_carol = carol.encrypt_frame(.OpusAudio, b"hello from carol")?
+        assert bytes_eq(alice.decrypt_frame(CAROL, .OpusAudio, from_carol)?, b"hello from carol")
+
+        // A frame from the old epoch that was still on its way decrypts, for ten seconds.
+        assert bytes_eq(bob.decrypt_frame(ALICE, .OpusAudio, before)?, b"sent before the switch")
+        bob.advance_clock(60_001)
+        assert (try bob.decrypt_frame(ALICE, .OpusAudio, later)).is_err()
+        // Carol was never in that epoch and cannot read it at all.
+        assert (try carol.decrypt_frame(ALICE, .OpusAudio, before)).is_err()
+
+        // Bob hangs up. The gateway proposes his removal, and Carol's commit is chosen.
+        alice.remove_recognized_user(BOB)
+        carol.remove_recognized_user(BOB)
+        let remove_bob = op27_append([propose_remove(gateway, CALL, 2, 1)?])?
+        let _ = alice.on_proposals(remove_bob)?
+        let from_carol_commit = commit_in(carol.on_proposals(remove_bob)?)
+        // A removal adds nobody, so there is no welcome behind the commit.
+        assert commit_len(from_carol_commit)? == from_carol_commit.len()
+        let _ = alice.on_announce_commit_transition(with_transition(3u16, from_carol_commit))?
+        let _ = carol.on_announce_commit_transition(with_transition(3u16, from_carol_commit))?
+        assert alice.on_execute_transition(ExecuteTransitionPayload { transition_id: 3u16 })?
+        assert carol.on_execute_transition(ExecuteTransitionPayload { transition_id: 3u16 })?
+        assert alice.current_epoch == 3u64 && carol.current_epoch == 3u64
+        assert alice.epoch_authenticator() == carol.epoch_authenticator()
+        assert alice.roster() == [ALICE, CAROL]
+
+        let private_now = alice.encrypt_frame(.OpusAudio, b"bob must not hear this")?
+        assert bytes_eq(carol.decrypt_frame(ALICE, .OpusAudio, private_now)?, b"bob must not hear this")
+        // Bob still has the old epoch's keys and nothing else.
+        assert (try bob.decrypt_frame(ALICE, .OpusAudio, private_now)).is_err()
+        // Shown the commit that removes him, he cannot follow it into the new epoch either.
+        let _ = try bob.on_proposals(remove_bob)
+        let _ = bob.on_announce_commit_transition(with_transition(3u16, from_carol_commit))?
+        assert bob.current_epoch == 0u64
+        assert (try bob.decrypt_frame(ALICE, .OpusAudio, private_now)).is_err()
+    }
+}
+
+test "proposals the gateway should not make, and commits that do not fit, are refused" {
+    provide { std.sys.Host } {
+        let gateway = dante.mls.generate_private_key()?
+        let stranger = dante.mls.generate_private_key()?
+        let alice = DaveSession.new(CALL, ALICE)
+        let bob = DaveSession.new(CALL, BOB)
+        let carol = DaveSession.new(CALL, CAROL)
+        establish(mut alice, mut bob, gateway)?
+        let carol_kp = start(mut carol, gateway)?
+
+        // Carol has not been announced as being in the call, so she may not be added.
+        assert (try alice.on_proposals(op27_append([propose_add(gateway, CALL, 1, carol_kp)?])?)).is_err()
+        alice.add_recognized_user(CAROL)?
+        bob.add_recognized_user(CAROL)?
+        // Only the gateway's key may propose, and only for the epoch we are in.
+        assert (try alice.on_proposals(op27_append([propose_add(stranger, CALL, 1, carol_kp)?])?)).is_err()
+        assert (try alice.on_proposals(op27_append([propose_add(gateway, CALL, 0, carol_kp)?])?)).is_err()
+        // The same proposal twice in one batch is refused, and leaves nothing queued.
+        let add_carol = propose_add(gateway, CALL, 1, carol_kp)?
+        assert (try alice.on_proposals(op27_append([add_carol.clone(), add_carol.clone()])?)).is_err()
+        // A user who is already in the group cannot be added a second time.
+        let second_bob = DaveSession.new(CALL, BOB)
+        let second_bob_kp = start(mut second_bob, gateway)?
+        assert (try alice.on_proposals(op27_append([propose_add(gateway, CALL, 1, second_bob_kp)?])?)).is_err()
+
+        // A proposal that is revoked is not committed.
+        let committed = commit_in(alice.on_proposals(op27_append([add_carol.clone()])?)?)
+        assert committed.len() > 0
+        let reference = dante.mls.Framed.decode(add_carol)?.proposal_ref()?
+        assert (try alice.on_proposals(op27_revoke([[1u8, 2, 3]])?)).is_err()
+        assert alice.on_proposals(op27_revoke([reference])?)?.len() == 0u64
+
+        // The commit made before the revocation no longer matches what is queued. Alice says
+        // so, leaves the group and offers a new key package, as the protocol asks.
+        let split = commit_len(committed)?
+        let recovery = alice.on_announce_commit_transition(with_transition(7u16, committed[..split]))?
+        assert recovery.len() == 2u64
+        assert recovery.get(0u64)? == .SendInvalidCommitWelcome(7u16)
+        let fresh = key_package_in(recovery)
+        assert fresh.len() > 0
+        assert alice.current_epoch == 0u64
+        assert alice.roster().len() == 0u64
+
+        // Bytes that are no commit at all get the same answer from a member with proposals queued.
+        let _ = bob.on_proposals(op27_append([add_carol.clone()])?)?
+        let garbled = bob.on_announce_commit_transition(with_transition(8u16, b"\xde\xad\xbe\xef"))?
+        assert garbled.len() == 2u64 && garbled.get(0u64)? == .SendInvalidCommitWelcome(8u16)
+        // One who has no group and no proposals just lets a stray commit pass.
+        let idle = DaveSession.new(CALL, CAROL)
+        assert idle.on_announce_commit_transition(with_transition(9u16, b"\xde\xad\xbe\xef"))?.len() == 0u64
+    }
+}
+
+test "a welcome is only accepted for our own key package and a group of known users" {
+    provide { std.sys.Host } {
+        let gateway = dante.mls.generate_private_key()?
+        let alice = DaveSession.new(CALL, ALICE)
+        let bob = DaveSession.new(CALL, BOB)
+        alice.add_recognized_user(BOB)?
+        let alice_kp = start(mut alice, gateway)?
+        let bob_kp = start(mut bob, gateway)?
+        let _ = alice_kp
+        let from_alice = commit_in(alice.on_proposals(op27_append([propose_add(gateway, CALL, 0, bob_kp)?])?)?)
+        let split = commit_len(from_alice)?
+        let welcome = from_alice[split..].to_vec()
+
+        // Bob has not been told that Alice is in the call: a group with her in it is refused.
+        let refused = bob.on_welcome(with_transition(1u16, welcome))?
+        assert refused.len() == 2u64 && refused.get(0u64)? == .SendInvalidCommitWelcome(1u16)
+        assert bob.current_epoch == 0u64
+
+        // His refusal came with a new key package. The old welcome was sealed to the old one,
+        // so even now that he knows Alice it no longer opens.
+        bob.add_recognized_user(ALICE)?
+        let again = bob.on_welcome(with_transition(2u16, welcome))?
+        assert again.len() == 2u64 && again.get(0u64)? == .SendInvalidCommitWelcome(2u16)
+
+        // A welcome for someone else's key package does not open either.
+        let carol = DaveSession.new(CALL, CAROL)
+        carol.add_recognized_user(ALICE)?
+        carol.add_recognized_user(BOB)?
+        let _ = start(mut carol, gateway)?
+        let not_hers = carol.on_welcome(with_transition(3u16, welcome))?
+        assert not_hers.len() == 2u64 && not_hers.get(0u64)? == .SendInvalidCommitWelcome(3u16)
+    }
+}
+
+test "a downgrade switches encryption off for both directions, and the server frame form is understood" {
+    provide { std.sys.Host } {
+        let gateway = dante.mls.generate_private_key()?
+        let alice = DaveSession.new(CALL, ALICE)
+        let bob = DaveSession.new(CALL, BOB)
+        alice.add_recognized_user(BOB)?
+        bob.add_recognized_user(ALICE)?
+
+        // OP 25 as the gateway frames it: sequence number, opcode, payload.
+        let framed = std.bytes.Bytes.new()
+        framed.push_u16_be(1u16)
+        framed.push_byte(OP_EXTERNAL_SENDER)
+        framed.push_bytes(gateway_sender(gateway)?)
+        assert alice.on_binary_frame(framed.view_of())?.len() == 0u64
+        assert alice.has_external_sender()
+
+        establish(mut alice, mut bob, gateway)?
+        alice.advance_clock(100_000)
+        bob.advance_clock(100_000)
+        assert alice.status() == .Active
+
+        // OP 21 with protocol version 0 announces the downgrade; OP 22 carries it out.
+        let ready = alice.on_prepare_transition(PrepareTransitionPayload { protocol_version: 0u16, transition_id: 5u16 })?
+        assert ready.len() == 1u64 && ready.get(0u64)? == .SendTransitionReady(5u16)
+        let _ = bob.on_prepare_transition(PrepareTransitionPayload { protocol_version: 0u16, transition_id: 5u16 })?
+        assert alice.status() == .Active
+        assert alice.on_execute_transition(ExecuteTransitionPayload { transition_id: 5u16 })?
+        assert alice.status() == .Inactive
+        assert alice.protocol_version == 0u16
+        assert alice.current_epoch == 0u64
+        let plain = alice.encrypt_frame(.OpusAudio, b"plain passthrough")?
+        assert bytes_eq(plain, b"plain passthrough")
+        // Bob has only prepared so far, and already takes her unencrypted media.
+        assert bytes_eq(bob.decrypt_frame(ALICE, .OpusAudio, plain)?, b"plain passthrough")
+    }
+}
+
+priv fn roundtrip_via_service(sender_id: u64, plain: [u8]) -> Vec<u8> needs { dante.ports.DaveCrypto } fails { dante.ports.CryptoError } {
+    let enc = dante.ports.DaveCrypto.encrypt_frame(.OpusAudio, plain)?
+    dante.ports.DaveCrypto.decrypt_frame(sender_id, .OpusAudio, enc.view_of())?
+}
+
+test "dave session crypto layer implements dante.ports.DaveCrypto" {
+    provide { std.sys.Host } {
+        let gateway = dante.mls.generate_private_key()?
+        let alice = DaveSession.new(CALL, ALICE)
+        let bob = DaveSession.new(CALL, BOB)
+        establish(mut alice, mut bob, gateway)?
+
+        let handle = DaveSessionHandle.new(move alice)
+        defer handle.release()
+        let got = provide { DaveSessionCrypto(handle) } {
+            roundtrip_via_service(ALICE, b"service layer roundtrip")?
+        }
+        assert bytes_eq(got.view_of(), b"service layer roundtrip")
+    }
+}

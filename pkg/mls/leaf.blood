@@ -1,0 +1,184 @@
+/// Leaf nodes and key packages (RFC 9420 §7.2 and §10): what a member publishes about itself.
+///
+/// Both are kept with the exact bytes they arrived in, because they are hashed and signed as
+/// written, and other clients may list capabilities this code does not know.
+namespace dante.mls
+
+pub const CREDENTIAL_BASIC: u16 = 1
+priv const CREDENTIAL_X509: u16 = 2
+
+/// Where a leaf node came from, which decides what its signature covers.
+pub const SOURCE_KEY_PACKAGE: u8 = 1
+pub const SOURCE_UPDATE: u8 = 2
+pub const SOURCE_COMMIT: u8 = 3
+
+/// A member's public state in the tree.
+pub struct LeafNode {
+    /// The whole encoding.
+    pub raw: Vec<u8>
+    /// How much of `raw` the signature covers.
+    priv signed_len: u64
+    pub encryption_key: Vec<u8>
+    pub signature_key: Vec<u8>
+    pub credential_type: u16
+    /// The identity of a basic credential, empty for any other kind.
+    pub identity: Vec<u8>
+    pub versions: Vec<u16>
+    pub cipher_suites: Vec<u16>
+    pub credentials: Vec<u16>
+    pub source: u8
+    /// Set when `source` is a commit.
+    pub parent_hash: Vec<u8>
+    pub signature: Vec<u8>
+}
+
+pub fn LeafNode.decode(d: [u8], mut at: u64) -> LeafNode fails { Error } {
+    let start = at
+    let encryption_key = read_opaque(d, mut at)?
+    let signature_key = read_opaque(d, mut at)?
+    let credential_type = read_u16(d, mut at)?
+    let identity: Vec<u8> = []
+    if credential_type == CREDENTIAL_BASIC {
+        identity = read_opaque(d, mut at)?
+    } else if credential_type == CREDENTIAL_X509 {
+        skip_opaque(d, mut at)?
+    } else {
+        fail bad("leaf node: unknown credential type")
+    }
+    let versions = read_u16_list(d, mut at)?
+    let cipher_suites = read_u16_list(d, mut at)?
+    let _ = read_u16_list(d, mut at)?
+    let _ = read_u16_list(d, mut at)?
+    let credentials = read_u16_list(d, mut at)?
+    let source = read_u8(d, mut at)?
+    let parent_hash: Vec<u8> = []
+    if source == SOURCE_KEY_PACKAGE {
+        let _ = read_u64(d, mut at)?
+        let _ = read_u64(d, mut at)?
+    } else if source == SOURCE_COMMIT {
+        parent_hash = read_opaque(d, mut at)?
+    } else if source != SOURCE_UPDATE {
+        fail bad("leaf node: unknown source")
+    }
+    skip_opaque(d, mut at)?
+    let signed_len = at - start
+    let signature = read_opaque(d, mut at)?
+    LeafNode {
+        raw: d[start..at].to_vec(), signed_len, encryption_key, signature_key, credential_type, identity,
+        versions, cipher_suites, credentials, source, parent_hash, signature,
+    }
+}
+
+/// What a leaf node's signature covers. A node made for a group is tied to its place in it.
+priv fn leaf_signed_bytes(body: [u8], source: u8, group_id: [u8], leaf_index: u64) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(body.len() + group_id.len() + 8)
+    out.push_bytes(body)
+    if source != SOURCE_KEY_PACKAGE {
+        write_opaque(group_id, mut out)?
+        out.push_u32_be(leaf_index.to_u32())
+    }
+    out
+}
+
+/// Whether the member's own key signed this node for this place in this group.
+pub fn LeafNode.verify(leaf: LeafNode, group_id: [u8], leaf_index: u64) -> bool {
+    let .Some(signed) = (try leaf_signed_bytes(leaf.raw[..leaf.signed_len], leaf.source, group_id, leaf_index)).ok() else { return false }
+    verify_with_label(leaf.signature_key, "LeafNodeTBS", signed.view_of(), leaf.signature)
+}
+
+/// Whether the node can take part in a group of this cipher suite at all.
+pub fn LeafNode.supports_suite(leaf: LeafNode) -> bool {
+    leaf.versions.contains(PROTOCOL_VERSION) && leaf.cipher_suites.contains(CIPHER_SUITE) && leaf.credentials.contains(leaf.credential_type)
+}
+
+/// What goes into a leaf node of our own.
+pub struct LeafSpec {
+    pub encryption_key: Vec<u8>
+    pub signature_key: Vec<u8>
+    /// The identity of the basic credential.
+    pub identity: Vec<u8>
+    pub source: u8
+    pub parent_hash: Vec<u8>
+}
+
+/// Make and sign a leaf node. It offers MLS 1.0, this one cipher suite and basic credentials, no
+/// extensions, and as a key package's leaf it never expires, which is what DAVE asks for.
+pub fn LeafNode.build(spec: LeafSpec, signing_key: [u8; 32], group_id: [u8], leaf_index: u64) -> LeafNode fails { Error } {
+    let body = std.bytes.Bytes.with_capacity(256)
+    write_opaque(spec.encryption_key, mut body)?
+    write_opaque(spec.signature_key, mut body)?
+    body.push_u16_be(CREDENTIAL_BASIC)
+    write_opaque(spec.identity, mut body)?
+    write_u16_list([PROTOCOL_VERSION], mut body)?
+    write_u16_list([CIPHER_SUITE], mut body)?
+    write_varint(0, mut body)?
+    write_varint(0, mut body)?
+    write_u16_list([CREDENTIAL_BASIC], mut body)?
+    body.push_byte(spec.source)
+    if spec.source == SOURCE_KEY_PACKAGE {
+        body.push_u64_be(0)
+        body.push_u64_be(std.u64.MAX)
+    } else if spec.source == SOURCE_COMMIT {
+        write_opaque(spec.parent_hash, mut body)?
+    }
+    write_varint(0, mut body)?
+    let signed = leaf_signed_bytes(body.view_of(), spec.source, group_id, leaf_index)?
+    let signature = sign_with_label(signing_key, "LeafNodeTBS", signed.view_of())?
+    write_opaque(signature, mut body)?
+    let at: u64 = 0
+    LeafNode.decode(body.view_of(), mut at)?
+}
+
+/// An offer to be added to a group: a leaf node plus a one-time key to send the welcome to.
+pub struct KeyPackage {
+    pub raw: Vec<u8>
+    priv signed_len: u64
+    pub version: u16
+    pub cipher_suite: u16
+    pub init_key: Vec<u8>
+    pub leaf: LeafNode
+    pub signature: Vec<u8>
+}
+
+pub fn KeyPackage.decode(d: [u8], mut at: u64) -> KeyPackage fails { Error } {
+    let start = at
+    let version = read_u16(d, mut at)?
+    let cipher_suite = read_u16(d, mut at)?
+    let init_key = read_opaque(d, mut at)?
+    let leaf = LeafNode.decode(d, mut at)?
+    skip_opaque(d, mut at)?
+    let signed_len = at - start
+    let signature = read_opaque(d, mut at)?
+    KeyPackage { raw: d[start..at].to_vec(), signed_len, version, cipher_suite, init_key, leaf, signature }
+}
+
+/// The checks of RFC 9420 §10.1, apart from the lifetime, which DAVE leaves open.
+pub fn KeyPackage.validate(kp: KeyPackage) fails { Error } {
+    if kp.version != PROTOCOL_VERSION || kp.cipher_suite != CIPHER_SUITE { fail bad("key package: wrong version or cipher suite") }
+    if kp.leaf.source != SOURCE_KEY_PACKAGE { fail bad("key package: leaf was not made for a key package") }
+    if !kp.leaf.supports_suite() { fail bad("key package: leaf does not support this group") }
+    if kp.init_key == kp.leaf.encryption_key { fail bad("key package: one key used twice") }
+    if !kp.leaf.verify(EMPTY, 0) { fail bad("key package: leaf signature is wrong") }
+    if !verify_with_label(kp.leaf.signature_key, "KeyPackageTBS", kp.raw[..kp.signed_len], kp.signature) {
+        fail bad("key package: signature is wrong")
+    }
+}
+
+/// The hash a welcome names its recipient by.
+pub fn KeyPackage.reference(kp: KeyPackage) -> Vec<u8> fails { Error } {
+    ref_hash("MLS 1.0 KeyPackage Reference", kp.raw)?
+}
+
+/// Wrap `leaf` in a signed key package that welcomes are sealed to with `init_key`.
+pub fn KeyPackage.build(leaf: LeafNode, init_key: [u8], signing_key: [u8; 32]) -> KeyPackage fails { Error } {
+    let body = std.bytes.Bytes.with_capacity(leaf.raw.len() + 160)
+    body.push_u16_be(PROTOCOL_VERSION)
+    body.push_u16_be(CIPHER_SUITE)
+    write_opaque(init_key, mut body)?
+    body.push_bytes(leaf.raw)
+    write_varint(0, mut body)?
+    let signature = sign_with_label(signing_key, "KeyPackageTBS", body.view_of())?
+    write_opaque(signature, mut body)?
+    let at: u64 = 0
+    KeyPackage.decode(body.view_of(), mut at)?
+}

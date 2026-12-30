@@ -1,0 +1,245 @@
+/// Handshake messages (RFC 9420 §6 and §12): proposals and commits framed as `PublicMessage`.
+/// DAVE sends them unencrypted, so `PrivateMessage` is not here.
+namespace dante.mls
+
+pub const WIRE_PUBLIC_MESSAGE: u16 = 1
+
+pub const SENDER_MEMBER: u8 = 1
+pub const SENDER_EXTERNAL: u8 = 2
+
+pub const CONTENT_PROPOSAL: u8 = 2
+pub const CONTENT_COMMIT: u8 = 3
+
+priv const PROPOSAL_ADD: u16 = 1
+priv const PROPOSAL_UPDATE: u16 = 2
+priv const PROPOSAL_REMOVE: u16 = 3
+
+/// A change to the group that a commit can carry out. Pre-shared keys, re-initialisation,
+/// external joins and extension changes are not supported and are refused when read.
+pub enum Proposal {
+    Add { key_package: KeyPackage }
+    Update { leaf: LeafNode }
+    Remove { removed: u64 }
+}
+
+pub fn Proposal.decode(d: [u8], mut at: u64) -> Proposal fails { Error } {
+    let kind = read_u16(d, mut at)?
+    if kind == PROPOSAL_ADD { return .Add(KeyPackage.decode(d, mut at)?) }
+    if kind == PROPOSAL_UPDATE { return .Update(LeafNode.decode(d, mut at)?) }
+    if kind == PROPOSAL_REMOVE { return .Remove(read_u32(d, mut at)?.to_u64()) }
+    fail bad("proposal: unsupported type ${kind}")
+}
+
+/// One entry of a commit: a proposal written out, or the hash of one sent earlier.
+pub struct ProposalOrRef {
+    pub inline: Option<Proposal>
+    pub reference: Vec<u8>
+}
+
+pub struct Commit {
+    pub proposals: Vec<ProposalOrRef>
+    pub path: Option<UpdatePath>
+}
+
+pub fn Commit.decode(d: [u8], mut at: u64) -> Commit fails { Error } {
+    let end = read_vector_end(d, mut at)?
+    let proposals: Vec<ProposalOrRef> = []
+    while at < end {
+        let kind = read_u8(d, mut at)?
+        if kind == 1 {
+            proposals.push(ProposalOrRef { inline: .Some(Proposal.decode(d, mut at)?), reference: [] })
+        } else if kind == 2 {
+            proposals.push(ProposalOrRef { inline: .None, reference: read_opaque(d, mut at)? })
+        } else {
+            fail bad("commit: bad proposal entry")
+        }
+    }
+    if at != end { fail bad("commit: overlong proposal") }
+    let has_path = read_u8(d, mut at)?
+    if has_path > 1 { fail bad("commit: bad path marker") }
+    let path: Option<UpdatePath> = if has_path == 1 { .Some(UpdatePath.decode(d, mut at)?) } else { .None }
+    Commit { proposals, path }
+}
+
+/// A `PublicMessage`, read but not yet checked against a group.
+pub struct Framed {
+    pub group_id: Vec<u8>
+    pub epoch: u64
+    pub sender_type: u8
+    /// A leaf for a member, a place in the external senders list for an external sender.
+    pub sender: u64
+    pub content_type: u8
+    /// The `FramedContent` as sent, which signatures and hashes are taken over.
+    pub content: Vec<u8>
+    pub proposal: Option<Proposal>
+    pub commit: Option<Commit>
+    pub signature: Vec<u8>
+    pub confirmation_tag: Vec<u8>
+    pub membership_tag: Vec<u8>
+}
+
+/// Read an `MLSMessage` holding a `PublicMessage`, which has to be all of `d`.
+pub fn Framed.decode(d: [u8]) -> Framed fails { Error } {
+    let at: u64 = 0
+    let m = Framed.decode_from(d, mut at)?
+    if at != d.len() { fail bad("message: trailing bytes") }
+    m
+}
+
+/// Read one `MLSMessage` holding a `PublicMessage` from a run of them.
+pub fn Framed.decode_from(d: [u8], mut at: u64) -> Framed fails { Error } {
+    if read_u16(d, mut at)? != PROTOCOL_VERSION { fail bad("message: not MLS 1.0") }
+    if read_u16(d, mut at)? != WIRE_PUBLIC_MESSAGE { fail bad("message: not a public message") }
+    let start = at
+    let group_id = read_opaque(d, mut at)?
+    let epoch = read_u64(d, mut at)?
+    let sender_type = read_u8(d, mut at)?
+    let sender: u64 = 0
+    if sender_type == SENDER_MEMBER || sender_type == SENDER_EXTERNAL {
+        sender = read_u32(d, mut at)?.to_u64()
+    } else {
+        fail bad("message: unsupported sender type")
+    }
+    skip_opaque(d, mut at)?
+    let content_type = read_u8(d, mut at)?
+    let proposal: Option<Proposal> = .None
+    let commit: Option<Commit> = .None
+    if content_type == CONTENT_PROPOSAL {
+        proposal = .Some(Proposal.decode(d, mut at)?)
+    } else if content_type == CONTENT_COMMIT {
+        commit = .Some(Commit.decode(d, mut at)?)
+    } else {
+        fail bad("message: not a proposal or a commit")
+    }
+    let content = d[start..at].to_vec()
+    let signature = read_opaque(d, mut at)?
+    let confirmation_tag: Vec<u8> = []
+    if content_type == CONTENT_COMMIT { confirmation_tag = read_opaque(d, mut at)? }
+    let membership_tag: Vec<u8> = []
+    if sender_type == SENDER_MEMBER { membership_tag = read_opaque(d, mut at)? }
+    Framed { group_id, epoch, sender_type, sender, content_type, content, proposal, commit, signature, confirmation_tag, membership_tag }
+}
+
+/// What the sender's signature covers. A member signs the group context along with the content,
+/// which ties the message to one epoch of one group.
+pub fn signed_content(content: [u8], group_context: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(content.len() + group_context.len() + 4)
+    out.push_u16_be(PROTOCOL_VERSION)
+    out.push_u16_be(WIRE_PUBLIC_MESSAGE)
+    out.push_bytes(content)
+    out.push_bytes(group_context)
+    out
+}
+
+/// The signature, and for a commit the confirmation tag, as they follow the content.
+pub fn auth_data(signature: [u8], content_type: u8, confirmation_tag: [u8]) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(signature.len() + confirmation_tag.len() + 8)
+    write_opaque(signature, mut out)?
+    if content_type == CONTENT_COMMIT { write_opaque(confirmation_tag, mut out)? }
+    out
+}
+
+/// The hash a commit names this proposal by.
+pub fn Framed.proposal_ref(m: Framed) -> Vec<u8> fails { Error } {
+    let input = std.bytes.Bytes.with_capacity(m.content.len() + m.signature.len() + 8)
+    input.push_u16_be(WIRE_PUBLIC_MESSAGE)
+    input.push_bytes(m.content)
+    input.push_bytes(auth_data(m.signature, m.content_type, m.confirmation_tag)?.view_of())
+    ref_hash("MLS 1.0 Proposal Reference", input.view_of())?
+}
+
+/// Whoever may send proposals from outside the group. In DAVE that is the voice gateway.
+@derive(Eq)
+pub struct ExternalSender {
+    pub signature_key: Vec<u8>
+    pub credential_type: u16
+    pub identity: Vec<u8>
+}
+
+pub fn ExternalSender.decode(d: [u8], mut at: u64) -> ExternalSender fails { Error } {
+    let signature_key = read_opaque(d, mut at)?
+    let credential_type = read_u16(d, mut at)?
+    if credential_type != CREDENTIAL_BASIC { fail bad("external sender: unsupported credential type") }
+    let identity = read_opaque(d, mut at)?
+    ExternalSender { signature_key, credential_type, identity }
+}
+
+pub fn ExternalSender.encode(s: ExternalSender, mut out: std.bytes.Bytes) fails { Error } {
+    write_opaque(s.signature_key, mut out)?
+    out.push_u16_be(s.credential_type)
+    write_opaque(s.identity, mut out)?
+}
+
+pub const EXTENSION_RATCHET_TREE: u16 = 2
+pub const EXTENSION_EXTERNAL_SENDERS: u16 = 5
+
+/// The data of the first extension of `kind` in an encoded extension list, if there is one.
+pub fn find_extension(extensions: [u8], kind: u16) -> Option<Vec<u8>> fails { Error } {
+    let at: u64 = 0
+    while at < extensions.len() {
+        let found = read_u16(extensions, mut at)?
+        let data = read_opaque(extensions, mut at)?
+        if found == kind { return .Some(data) }
+    }
+    .None
+}
+
+/// The entries of an extension list that names `sender` as the group's only external sender.
+pub fn external_senders_extension(sender: ExternalSender) -> Vec<u8> fails { Error } {
+    let one = std.bytes.Bytes.with_capacity(96)
+    sender.encode(mut one)?
+    let list = std.bytes.Bytes.with_capacity(100)
+    write_opaque(one.view_of(), mut list)?
+    let out = std.bytes.Bytes.with_capacity(104)
+    out.push_u16_be(EXTENSION_EXTERNAL_SENDERS)
+    write_opaque(list.view_of(), mut out)?
+    out.into_vec()
+}
+
+/// The external senders a group's extensions allow.
+pub fn external_senders_of(extensions: [u8]) -> Vec<ExternalSender> fails { Error } {
+    let out: Vec<ExternalSender> = []
+    let .Some(data) = find_extension(extensions, EXTENSION_EXTERNAL_SENDERS)? else { return out }
+    let at: u64 = 0
+    let end = read_vector_end(data, mut at)?
+    while at < end { out.push(ExternalSender.decode(data, mut at)?) }
+    if at != end || end != data.len() { fail bad("external senders: overlong entry") }
+    out
+}
+
+pub fn Proposal.encode(p: Proposal, mut out: std.bytes.Bytes) {
+    match p {
+        .Add(key_package) => {
+            out.push_u16_be(PROPOSAL_ADD)
+            out.push_bytes(key_package.raw)
+        }
+        .Update(leaf) => {
+            out.push_u16_be(PROPOSAL_UPDATE)
+            out.push_bytes(leaf.raw)
+        }
+        .Remove(removed) => {
+            out.push_u16_be(PROPOSAL_REMOVE)
+            out.push_u32_be(removed.to_u32())
+        }
+    }
+}
+
+/// Frame and sign a proposal the way a group's external sender does. A DAVE client never sends
+/// one; this is the voice gateway's side, which the tests play.
+pub fn external_proposal(group_id: [u8], epoch: u64, sender: u64, proposal: Proposal, signing_key: [u8; 32]) -> Vec<u8> fails { Error } {
+    let content = std.bytes.Bytes.with_capacity(512)
+    write_opaque(group_id, mut content)?
+    content.push_u64_be(epoch)
+    content.push_byte(SENDER_EXTERNAL)
+    content.push_u32_be(sender.to_u32())
+    write_varint(0, mut content)?
+    content.push_byte(CONTENT_PROPOSAL)
+    proposal.encode(mut content)
+    let signature = sign_with_label(signing_key, "FramedContentTBS", signed_content(content.view_of(), EMPTY).view_of())?
+    let out = std.bytes.Bytes.with_capacity(content.len() + 80)
+    out.push_u16_be(PROTOCOL_VERSION)
+    out.push_u16_be(WIRE_PUBLIC_MESSAGE)
+    out.push_bytes(content.view_of())
+    write_opaque(signature, mut out)?
+    out.into_vec()
+}

@@ -220,13 +220,15 @@ test "voice machine handshake ssrc tracking binary seq_ack and resume never rese
         _ => { assert false }
     }
 
-    // 5. OP 4 Session Description -> ConfigureTransport + OP 15 Media Sink Wants + DaveNegotiating + Connected.
+    // 5. OP 4 Session Description -> ConfigureTransport + OP 15 Media Sink Wants + DavePrepareEpoch (which
+    //    makes the session offer its key package) + DaveNegotiating + Connected.
     let sd_raw = "{\"op\":4,\"seq\":2,\"d\":{\"mode\":\"aead_aes256_gcm_rtpsize\",\"secret_key\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32],\"dave_protocol_version\":1}}"
     let sd_acts = vm.on_text_frame(sd_raw, 1060u64)
     assert vm.state == .Ready
     assert vm.seq_ack == 2i64
     assert vm.dave_protocol_version == 1u16
-    assert sd_acts.len() == 4
+    assert sd_acts.len() == 5
+    assert sd_acts[2] is .DavePrepareEpoch { protocol_version: 1u16, epoch: 1u64 }
 
     // 6. Speaking + Video map SSRCs to user_ids.
     let _ = vm.on_text_frame("{\"op\":5,\"seq\":3,\"d\":{\"user_id\":\"peer-a\",\"ssrc\":7000,\"speaking\":1}}", 1100u64)

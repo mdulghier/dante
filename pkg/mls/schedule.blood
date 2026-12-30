@@ -1,0 +1,85 @@
+/// The group context and the secrets of an epoch (RFC 9420 §8).
+namespace dante.mls
+
+/// The `GroupContext` every member of an epoch agrees on, in its wire form. `extensions` are the
+/// already encoded entries of the extension list.
+pub fn encode_group_context(group_id: [u8], epoch: u64, tree_hash: [u8], confirmed_transcript_hash: [u8], extensions: [u8]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(128 + group_id.len() + extensions.len())
+    out.push_u16_be(PROTOCOL_VERSION)
+    out.push_u16_be(CIPHER_SUITE)
+    write_opaque(group_id, mut out)?
+    out.push_u64_be(epoch)
+    write_opaque(tree_hash, mut out)?
+    write_opaque(confirmed_transcript_hash, mut out)?
+    write_opaque(extensions, mut out)?
+    out.into_vec()
+}
+
+/// The secrets of one epoch that this code uses. Message encryption with the secret tree is
+/// left out: DAVE sends handshake messages in the clear and encrypts media with its own keys.
+pub struct EpochSecrets {
+    pub joiner_secret: Vec<u8>
+    pub welcome_secret: Vec<u8>
+    pub exporter_secret: Vec<u8>
+    pub epoch_authenticator: Vec<u8>
+    pub confirmation_key: Vec<u8>
+    pub membership_key: Vec<u8>
+    /// Feeds the next epoch.
+    pub init_secret: Vec<u8>
+}
+
+/// What stands in for a pre-shared key when a group uses none.
+pub fn no_psk_secret() -> Vec<u8> { Vec.filled<u8>(HASH_LEN, 0u8) }
+
+/// The secret a commit hands to the next epoch, from the old epoch's `init_secret`, the commit's
+/// own secret and the new group context.
+pub fn joiner_secret_from(init_secret: [u8], commit_secret: [u8], group_context: [u8]) -> Vec<u8> fails { Error } {
+    expand_with_label(extract(init_secret, commit_secret), "joiner", group_context, HASH_LEN)?
+}
+
+/// The welcome secret alone, which a joiner needs before it has seen the group context.
+pub fn welcome_secret_from(joiner_secret: [u8], psk_secret: [u8]) -> Vec<u8> fails { Error } {
+    derive_secret(extract(joiner_secret, psk_secret), "welcome")?
+}
+
+pub fn EpochSecrets.from_joiner(joiner_secret: [u8], psk_secret: [u8], group_context: [u8]) -> EpochSecrets fails { Error } {
+    let member = extract(joiner_secret, psk_secret)
+    let epoch = expand_with_label(member, "epoch", group_context, HASH_LEN)?
+    EpochSecrets {
+        joiner_secret: joiner_secret.to_vec()
+        welcome_secret: derive_secret(member, "welcome")?
+        exporter_secret: derive_secret(epoch, "exporter")?
+        epoch_authenticator: derive_secret(epoch, "authentication")?
+        confirmation_key: derive_secret(epoch, "confirm")?
+        membership_key: derive_secret(epoch, "membership")?
+        init_secret: derive_secret(epoch, "init")?
+    }
+}
+
+/// `MLS-Exporter` (RFC 9420 §8.5) from an epoch's exporter secret: a secret for use outside
+/// MLS, such as DAVE's media keys.
+pub fn export_secret(exporter_secret: [u8], label: str, context: [u8], len: u64) -> Vec<u8> fails { Error } {
+    expand_with_label(derive_secret(exporter_secret, label)?, "exported", hash(context), len)?
+}
+
+pub fn EpochSecrets.export(s: EpochSecrets, label: str, context: [u8], len: u64) -> Vec<u8> fails { Error } {
+    export_secret(s.exporter_secret, label, context, len)?
+}
+
+/// The transcript hash that a commit's confirmation tag is computed over (RFC 9420 §8.2).
+pub fn confirmed_transcript_hash(interim: [u8], wire_format: u16, content: [u8], signature: [u8]) -> Vec<u8> fails { Error } {
+    let input = std.bytes.Bytes.with_capacity(interim.len() + content.len() + signature.len() + 8)
+    input.push_bytes(interim)
+    input.push_u16_be(wire_format)
+    input.push_bytes(content)
+    write_opaque(signature, mut input)?
+    hash(input.view_of())
+}
+
+/// The transcript hash carried into the next commit.
+pub fn interim_transcript_hash(confirmed: [u8], confirmation_tag: [u8]) -> Vec<u8> fails { Error } {
+    let input = std.bytes.Bytes.with_capacity(confirmed.len() + confirmation_tag.len() + 4)
+    input.push_bytes(confirmed)
+    write_opaque(confirmation_tag, mut input)?
+    hash(input.view_of())
+}

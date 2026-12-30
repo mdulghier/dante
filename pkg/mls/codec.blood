@@ -1,0 +1,116 @@
+/// The byte layout MLS writes its messages in: big-endian integers and length-prefixed vectors
+/// (RFC 9420 §2.1). Readers walk a slice with a cursor; writers append to a buffer.
+namespace dante.mls
+
+/// Anything that makes a message, a tree or a group unusable. The text says what and where.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+priv fn bad(what: str) -> Error { Error { message: what.clone() } }
+
+/// The largest length a vector header can carry (RFC 9420 §2.1.2).
+priv const MAX_VECTOR_LEN: u64 = 1_073_741_823
+
+pub fn read_u8(d: [u8], mut at: u64) -> u8 fails { Error } {
+    if at >= d.len() { fail bad("truncated: u8") }
+    let v = d[at]
+    at += 1
+    v
+}
+
+pub fn read_u16(d: [u8], mut at: u64) -> u16 fails { Error } {
+    if at + 2 > d.len() { fail bad("truncated: u16") }
+    let v = std.bytes.load_u16_be(d, at)
+    at += 2
+    v
+}
+
+pub fn read_u32(d: [u8], mut at: u64) -> u32 fails { Error } {
+    if at + 4 > d.len() { fail bad("truncated: u32") }
+    let v = std.bytes.load_u32_be(d, at)
+    at += 4
+    v
+}
+
+pub fn read_u64(d: [u8], mut at: u64) -> u64 fails { Error } {
+    if at + 8 > d.len() { fail bad("truncated: u64") }
+    let v = std.bytes.load_u64_be(d, at)
+    at += 8
+    v
+}
+
+/// A vector's length header. One that could have been written shorter is refused, so that every
+/// value has exactly one encoding and a hash over re-encoded bytes matches the sender's.
+pub fn read_varint(d: [u8], mut at: u64) -> u64 fails { Error } {
+    let first = read_u8(d, mut at)?
+    let prefix = first >> 6
+    let low: u64 = (first & 0x3f).to_u64()
+    if prefix == 0 { return low }
+    if prefix == 1 {
+        let v = (low << 8) | read_u8(d, mut at)?.to_u64()
+        if v < 64 { fail bad("vector length is not minimal") }
+        return v
+    }
+    if prefix == 2 {
+        let b1 = read_u8(d, mut at)?.to_u64()
+        let b2 = read_u8(d, mut at)?.to_u64()
+        let b3 = read_u8(d, mut at)?.to_u64()
+        let v = (low << 24) | (b1 << 16) | (b2 << 8) | b3
+        if v < 16_384 { fail bad("vector length is not minimal") }
+        return v
+    }
+    fail bad("vector length uses the reserved prefix")
+}
+
+/// Where a `<V>` vector's contents end, with the cursor moved to where they start.
+pub fn read_vector_end(d: [u8], mut at: u64) -> u64 fails { Error } {
+    let len = read_varint(d, mut at)?
+    if len > d.len() - at { fail bad("truncated: vector") }
+    at + len
+}
+
+/// The bytes of an `opaque<V>`.
+pub fn read_opaque(d: [u8], mut at: u64) -> Vec<u8> fails { Error } {
+    let end = read_vector_end(d, mut at)?
+    let out = d[at..end].to_vec()
+    at = end
+    out
+}
+
+/// Move past an `opaque<V>` without keeping it.
+pub fn skip_opaque(d: [u8], mut at: u64) fails { Error } {
+    at = read_vector_end(d, mut at)?
+}
+
+/// A `uint16 items<V>` list, such as the cipher suites a member supports.
+pub fn read_u16_list(d: [u8], mut at: u64) -> Vec<u16> fails { Error } {
+    let end = read_vector_end(d, mut at)?
+    let out: Vec<u16> = []
+    while at < end {
+        if end - at < 2 { fail bad("truncated: u16 list") }
+        out.push(read_u16(d, mut at)?)
+    }
+    out
+}
+
+pub fn write_varint(len: u64, mut out: std.bytes.Bytes) fails { Error } {
+    if len < 64 {
+        out.push_byte(len.to_u8())
+    } else if len < 16_384 {
+        out.push_u16_be(0x4000u16 | len.to_u16())
+    } else if len <= MAX_VECTOR_LEN {
+        out.push_u32_be(0x8000_0000u32 | len.to_u32())
+    } else {
+        fail bad("vector is too long to encode")
+    }
+}
+
+pub fn write_opaque(bytes: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    write_varint(bytes.len(), mut out)?
+    out.push_bytes(bytes)
+}
+
+pub fn write_u16_list(items: [u16], mut out: std.bytes.Bytes) fails { Error } {
+    write_varint(items.len() * 2, mut out)?
+    for v in items { out.push_u16_be(v) }
+}

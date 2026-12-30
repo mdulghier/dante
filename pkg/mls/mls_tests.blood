@@ -1,0 +1,549 @@
+/// Checks against the interoperability test vectors of the MLS working group, cipher suite 2.
+/// See `testdata/README.md` for where they come from.
+namespace dante.mls
+
+priv fn unhex(s: str) -> Vec<u8> fails { std.Malformed } {
+    let n = s.len() / 2
+    let out: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut out, 0, n)
+    let _ = std.enc.hex_decode(s, mut dst)?
+    out
+}
+
+priv fn hex_of(c: std.json.Cursor, key: str) -> Vec<u8> fails { std.json.Bad, std.Malformed } {
+    unhex(c.field(key)?.as_str()?)?
+}
+
+priv fn text_of(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    c.field(key)?.as_str()?
+}
+
+/// A vector file, wherever the tests were started from.
+priv fn vectors(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from_root = "pkg/mls/testdata/${name}.json"
+    if std.sys.Fs.exists(from_root)? { return std.sys.Fs.read(from_root)? }
+    std.sys.Fs.read("testdata/${name}.json")?
+}
+
+test "labelled derivation, signing and HPKE match the test vector" {
+    provide { std.sys.Host } {
+        let data = vectors("crypto-basics")?
+        let c = std.json.Cursor.new(data).index(0)?
+
+        let r = c.field("ref_hash")?
+        assert ref_hash(text_of(r, "label")?, hex_of(r, "value")?)? == hex_of(r, "out")?
+
+        let e = c.field("expand_with_label")?
+        let got = expand_with_label(hex_of(e, "secret")?, text_of(e, "label")?, hex_of(e, "context")?, e.field("length")?.as_u64()?)?
+        assert got == hex_of(e, "out")?
+
+        let d = c.field("derive_secret")?
+        assert derive_secret(hex_of(d, "secret")?, text_of(d, "label")?)? == hex_of(d, "out")?
+
+        let s = c.field("sign_with_label")?
+        let sk = scalar_from(hex_of(s, "priv")?)?
+        let public = hex_of(s, "pub")?
+        let content = hex_of(s, "content")?
+        assert public_key(sk)? == public
+        assert verify_with_label(public, text_of(s, "label")?, content, hex_of(s, "signature")?)
+        let ours = sign_with_label(sk, text_of(s, "label")?, content)?
+        assert verify_with_label(public, text_of(s, "label")?, content, ours)
+        assert !verify_with_label(public, "Other", content, ours)
+
+        let h = c.field("encrypt_with_label")?
+        let hsk = scalar_from(hex_of(h, "priv")?)?
+        let hpub = hex_of(h, "pub")?
+        let context = hex_of(h, "context")?
+        let plain = hex_of(h, "plaintext")?
+        assert public_key(hsk)? == hpub
+        let opened = decrypt_with_label(hsk, text_of(h, "label")?, context, hex_of(h, "kem_output")?, hex_of(h, "ciphertext")?)?
+        assert opened == plain
+        let sealed = encrypt_with_label(hpub, text_of(h, "label")?, context, plain)?
+        assert decrypt_with_label(hsk, text_of(h, "label")?, context, sealed.kem_output, sealed.ciphertext)? == plain
+    }
+}
+
+test "a key package from another implementation parses and verifies, and so does our own" {
+    provide { std.sys.Host } {
+        let data = vectors("welcome")?
+        let c = std.json.Cursor.new(data).index(0)?
+        // The vector wraps it as an MLSMessage: version, wire format, then the key package.
+        let message = hex_of(c, "key_package")?
+        let at: u64 = 4
+        let theirs = KeyPackage.decode(message, mut at)?
+        assert at == message.len()
+        theirs.validate()?
+        assert theirs.init_key == public_key(scalar_from(hex_of(c, "init_priv")?)?)?
+
+        let signing = generate_private_key()?
+        let encryption = generate_private_key()?
+        let init = generate_private_key()?
+        let leaf = LeafNode.build(LeafSpec {
+            encryption_key: public_key(encryption)?, signature_key: public_key(signing)?,
+            identity: [0, 0, 0, 0, 0, 0, 0, 7], source: SOURCE_KEY_PACKAGE, parent_hash: [],
+        }, signing, [], 0)?
+        let ours = KeyPackage.build(leaf, public_key(init)?, signing)?
+        ours.validate()?
+        assert ours.leaf.identity == [0u8, 0, 0, 0, 0, 0, 0, 7]
+        assert ours.reference()?.len() == 32
+
+        // One flipped byte in the signed part has to break it.
+        let forged = ours.raw.clone()
+        forged[6] = forged[6] ^ 1
+        let again: u64 = 0
+        let tampered = KeyPackage.decode(forged, mut again)?
+        assert (try tampered.validate()).is_err()
+    }
+}
+
+test "tree hashes, resolutions, parent hashes and leaf signatures match the test vectors" {
+    provide { std.sys.Host } {
+        let data = vectors("tree-validation")?
+        let cases = std.json.Cursor.new(data)
+        let seen: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let encoded = hex_of(c, "tree")?
+            let group_id = hex_of(c, "group_id")?
+            let tree = Tree.decode(encoded)?
+            let again = std.bytes.Bytes.new()
+            tree.encode(mut again)?
+            assert again.view_of().to_vec() == encoded
+
+            let hashes = c.field("tree_hashes")?
+            let x: u64 = 0
+            while hashes.next_elem()? is .Some(h) {
+                assert tree.hash_of(x, [])? == unhex(h.as_str()?)?
+                x += 1
+            }
+            assert x == 2 * tree.leaves.len() - 1
+
+            let resolutions = c.field("resolutions")?
+            let y: u64 = 0
+            while resolutions.next_elem()? is .Some(r) {
+                let want: Vec<u64> = []
+                let nodes = r
+                while nodes.next_elem()? is .Some(n) { want.push(n.as_u64()?) }
+                assert tree.resolution(y) == want
+                y += 1
+            }
+
+            assert tree.parent_hashes_hold()?
+            for i in 0..tree.leaves.len() {
+                if tree.leaves[i] is .Some(leaf) { assert leaf.verify(group_id, i) }
+            }
+            seen += 1
+        }
+        assert seen == 11
+    }
+}
+
+test "paths from other implementations open, and ours open for them" {
+    provide { std.sys.Host } {
+        let data = vectors("treekem")?
+        let cases = std.json.Cursor.new(data)
+        let seen: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let group_id = hex_of(c, "group_id")?
+            let epoch = c.field("epoch")?.as_u64()?
+            let transcript = hex_of(c, "confirmed_transcript_hash")?
+            let tree = Tree.decode(hex_of(c, "ratchet_tree")?)?
+
+            let members: Vec<TreeKeys> = []
+            let signing: Vec<[u8; 32]> = []
+            let privates = c.field("leaves_private")?
+            while privates.next_elem()? is .Some(p) {
+                let keys = TreeKeys.new(p.field("index")?.as_u64()?, scalar_from(hex_of(p, "encryption_priv")?)?)
+                let secrets = p.field("path_secrets")?
+                while secrets.next_elem()? is .Some(s) {
+                    let node = s.field("node")?.as_u64()?
+                    let key = derive_key_pair(derive_secret(hex_of(s, "path_secret")?, "node")?)?
+                    assert public_key(key)? == tree.public_key_of(node)?
+                    keys.set(node, key)
+                }
+                members.push(keys)
+                signing.push(scalar_from(hex_of(p, "signature_priv")?)?)
+            }
+
+            let paths = c.field("update_paths")?
+            while paths.next_elem()? is .Some(u) {
+                let sender = u.field("sender")?.as_u64()?
+                let encoded = hex_of(u, "update_path")?
+                let at: u64 = 0
+                let path = UpdatePath.decode(encoded, mut at)?
+                assert at == encoded.len()
+                assert path.leaf.verify(group_id, sender)
+                let again = std.bytes.Bytes.new()
+                path.encode(mut again)?
+                assert again.view_of().to_vec() == encoded
+
+                let after = tree.clone()
+                after.merge_path(sender, path)?
+                let tree_hash = after.root_hash()?
+                assert tree_hash == hex_of(u, "tree_hash_after")?
+                let context = encode_group_context(group_id, epoch, tree_hash, transcript, [])?
+                let commit_secret = hex_of(u, "commit_secret")?
+
+                let expected = u.field("path_secrets")?
+                let leaf: u64 = 0
+                while expected.next_elem()? is .Some(e) {
+                    if !(e.kind()? is .Null) {
+                        for m in members {
+                            if m.leaf == leaf {
+                                assert leaf != sender
+                                let keys = m.clone()
+                                let opened = keys.open_path(after, sender, path, [], context)?
+                                assert opened.path_secret == unhex(e.as_str()?)?
+                                assert opened.commit_secret == commit_secret
+                            }
+                        }
+                    }
+                    leaf += 1
+                }
+
+                // Now the same sender sends a path of our making, and everyone else has to read it.
+                for s in 0..members.len() {
+                    if members[s].leaf == sender {
+                        let ours = tree.clone()
+                        let sender_keys = members[s].clone()
+                        let fresh = ours.renew_path(mut sender_keys, signing[s], group_id)?
+                        assert ours.parent_hashes_hold()?
+                        let our_context = encode_group_context(group_id, epoch, ours.root_hash()?, transcript, [])?
+                        let sealed = ours.seal_path(fresh, [], our_context)?
+                        assert sealed.leaf.verify(group_id, sender)
+                        let received = tree.clone()
+                        received.merge_path(sender, sealed)?
+                        assert received.root_hash()? == ours.root_hash()?
+                        for m in members {
+                            if m.leaf != sender {
+                                let keys = m.clone()
+                                assert keys.open_path(received, sender, sealed, [], our_context)?.commit_secret == fresh.commit_secret
+                            }
+                        }
+                    }
+                }
+            }
+            seen += 1
+        }
+        assert seen == 7
+    }
+}
+
+test "the key schedule matches the test vector epoch by epoch" {
+    provide { std.sys.Host } {
+        let data = vectors("key-schedule")?
+        let c = std.json.Cursor.new(data).index(0)?
+        let group_id = hex_of(c, "group_id")?
+        let init = hex_of(c, "initial_init_secret")?
+        let epochs = c.field("epochs")?
+        let epoch: u64 = 0
+        while epochs.next_elem()? is .Some(e) {
+            let context = encode_group_context(group_id, epoch, hex_of(e, "tree_hash")?, hex_of(e, "confirmed_transcript_hash")?, [])?
+            assert context == hex_of(e, "group_context")?
+            let joiner = joiner_secret_from(init, hex_of(e, "commit_secret")?, context)?
+            assert joiner == hex_of(e, "joiner_secret")?
+            let s = EpochSecrets.from_joiner(joiner, hex_of(e, "psk_secret")?, context)?
+            assert s.welcome_secret == hex_of(e, "welcome_secret")?
+            assert s.exporter_secret == hex_of(e, "exporter_secret")?
+            assert s.epoch_authenticator == hex_of(e, "epoch_authenticator")?
+            assert s.confirmation_key == hex_of(e, "confirmation_key")?
+            assert s.membership_key == hex_of(e, "membership_key")?
+            assert s.init_secret == hex_of(e, "init_secret")?
+            let x = e.field("exporter")?
+            assert s.export(text_of(x, "label")?, hex_of(x, "context")?, x.field("length")?.as_u64()?)? == hex_of(x, "secret")?
+            init = s.init_secret.clone()
+            epoch += 1
+        }
+        assert epoch > 3
+    }
+}
+
+test "transcript hashes and the confirmation tag match the test vector" {
+    provide { std.sys.Host } {
+        let data = vectors("transcript-hashes")?
+        let c = std.json.Cursor.new(data).index(0)?
+        // The vector has the content and its signature without the message around them: add
+        // the version in front and an empty membership tag behind.
+        let message = std.bytes.Bytes.new()
+        message.push_u16_be(PROTOCOL_VERSION)
+        message.push_bytes(hex_of(c, "authenticated_content")?)
+        message.push_byte(0)
+        let m = Framed.decode(message.view_of())?
+        let confirmed = confirmed_transcript_hash(hex_of(c, "interim_transcript_hash_before")?, WIRE_PUBLIC_MESSAGE, m.content, m.signature)?
+        assert confirmed == hex_of(c, "confirmed_transcript_hash_after")?
+        assert mac(hex_of(c, "confirmation_key")?, confirmed) == m.confirmation_tag
+        assert interim_transcript_hash(confirmed, m.confirmation_tag)? == hex_of(c, "interim_transcript_hash_after")?
+    }
+}
+
+test "a welcome from another implementation opens, and its group info is signed and confirmed" {
+    provide { std.sys.Host } {
+        let data = vectors("welcome")?
+        let c = std.json.Cursor.new(data).index(0)?
+        let kp_message = hex_of(c, "key_package")?
+        let at: u64 = 4
+        let key_package = KeyPackage.decode(kp_message, mut at)?
+        let welcome = hex_of(c, "welcome")?
+        let opened = open_welcome(welcome[4..], key_package, scalar_from(hex_of(c, "init_priv")?)?, [])?
+        assert opened.info.verify(hex_of(c, "signer_pub")?)
+        let secrets = EpochSecrets.from_joiner(opened.joiner_secret, no_psk_secret(), opened.info.context)?
+        assert mac(secrets.confirmation_key, opened.info.confirmed_transcript_hash) == opened.info.confirmation_tag
+    }
+}
+
+/// Join the group of a passive-client vector as the client it describes.
+priv fn join_as_passive_client(c: std.json.Cursor) -> Group fails { Error, std.json.Bad, std.Malformed } {
+    let kp_message = hex_of(c, "key_package")?
+    let at: u64 = 4
+    let key_package = KeyPackage.decode(kp_message, mut at)?
+    let welcome = hex_of(c, "welcome")?
+    let psks: Vec<ExternalPsk> = []
+    let known = c.field("external_psks")?
+    while known.next_elem()? is .Some(k) {
+        psks.push(ExternalPsk { id: hex_of(k, "psk_id")?, secret: hex_of(k, "psk")? })
+    }
+    let opened = open_welcome(welcome[4..], key_package, scalar_from(hex_of(c, "init_priv")?)?, psks)?
+    let tree: Vec<u8> = if c.field("ratchet_tree")?.kind()? is .Null { [] } else { hex_of(c, "ratchet_tree")? }
+    Group.join(opened, key_package, scalar_from(hex_of(c, "encryption_priv")?)?, scalar_from(hex_of(c, "signature_priv")?)?, tree)?
+}
+
+test "joining groups made by other implementations gives their epoch authenticator" {
+    provide { std.sys.Host } {
+        let data = vectors("passive-client-welcome")?
+        let cases = std.json.Cursor.new(data)
+        let seen: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let group = join_as_passive_client(c)?
+            assert group.secrets.epoch_authenticator == hex_of(c, "initial_epoch_authenticator")?
+            seen += 1
+        }
+        assert seen == 8
+    }
+}
+
+test "following commits made by other implementations gives their epoch authenticators" {
+    provide { std.sys.Host } {
+        let data = vectors("passive-client-handling-commit")?
+        let cases = std.json.Cursor.new(data)
+        let seen: u64 = 0
+        let commits: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let group = join_as_passive_client(c)?
+            assert group.secrets.epoch_authenticator == hex_of(c, "initial_epoch_authenticator")?
+            let epochs = c.field("epochs")?
+            while epochs.next_elem()? is .Some(e) {
+                let pending: Vec<QueuedProposal> = []
+                let proposals = e.field("proposals")?
+                while proposals.next_elem()? is .Some(p) {
+                    pending.push(group.read(unhex(p.as_str()?)?)?.queue()?)
+                }
+                let commit = group.read(hex_of(e, "commit")?)?
+                group = group.apply_commit(commit, pending)?
+                assert group.secrets.epoch_authenticator == hex_of(e, "epoch_authenticator")?
+                commits += 1
+            }
+            seen += 1
+        }
+        assert seen == 5
+        assert commits == 10
+    }
+}
+
+test "adding, updating and removing leaves changes the tree as in the test vectors" {
+    provide { std.sys.Host } {
+        // These vectors are for cipher suite 1. Its trees hash the same way; only the keys in
+        // them are of another kind, and this test does not use them.
+        let data = vectors("tree-operations")?
+        let cases = std.json.Cursor.new(data)
+        let seen: u64 = 0
+        while cases.next_elem()? is .Some(c) {
+            let tree = Tree.decode(hex_of(c, "tree_before")?)?
+            assert tree.root_hash()? == hex_of(c, "tree_hash_before")?
+            let at: u64 = 0
+            let proposal = Proposal.decode(hex_of(c, "proposal")?, mut at)?
+            match proposal {
+                .Add(key_package) => { let _ = tree.add_leaf(key_package.leaf.clone()) }
+                .Update(leaf) => tree.update_leaf(c.field("proposal_sender")?.as_u64()?, leaf.clone())?
+                .Remove(removed) => tree.remove_leaf(removed)?
+            }
+            let after = std.bytes.Bytes.new()
+            tree.encode(mut after)?
+            assert after.view_of().to_vec() == hex_of(c, "tree_after")?
+            assert tree.root_hash()? == hex_of(c, "tree_hash_after")?
+            seen += 1
+        }
+        assert seen == 5
+    }
+}
+
+priv struct Person {
+    signing: [u8; 32]
+    leaf_key: [u8; 32]
+    init_key: [u8; 32]
+    key_package: KeyPackage
+}
+
+priv fn person(id: u64) -> Person needs { std.sys.Random } fails { Error } {
+    let signing = generate_private_key()?
+    let leaf_key = generate_private_key()?
+    let init_key = generate_private_key()?
+    let identity: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, id.to_u8()]
+    let leaf = LeafNode.build(LeafSpec {
+        encryption_key: public_key(leaf_key)?, signature_key: public_key(signing)?, identity, source: SOURCE_KEY_PACKAGE, parent_hash: [],
+    }, signing, [], 0)?
+    Person { signing, leaf_key, init_key, key_package: KeyPackage.build(leaf, public_key(init_key)?, signing)? }
+}
+
+priv fn queue_all(g: Group, messages: [Vec<u8>]) -> Vec<QueuedProposal> fails { Error } {
+    let out: Vec<QueuedProposal> = []
+    for m in messages { out.push(g.read(m)?.queue()?) }
+    out
+}
+
+test "a group of our own making stays in agreement through joins and removals" {
+    provide { std.sys.Host } {
+        let gateway = generate_private_key()?
+        let extensions = external_senders_extension(ExternalSender { signature_key: public_key(gateway)?, credential_type: CREDENTIAL_BASIC, identity: [] })?
+        let group_id: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 42]
+        let first = person(1)?
+        let groups: Vec<Group> = [Group.create(group_id, first.key_package.leaf.clone(), first.leaf_key, first.signing, extensions)?]
+        let next_id: u64 = 2
+        let largest: u64 = 1
+        let removals: u64 = 0
+        for round in 0u64..16u64 {
+            let epoch = groups[0].epoch
+            let committer = round % groups.len()
+            let messages: Vec<Vec<u8>> = []
+            let newcomers: Vec<Person> = []
+            let removed: Option<u64> = .None
+            let removes = round % 3 == 2 && groups.len() > 2
+            if removes {
+                let leaving = groups[(committer + 1) % groups.len()].own_leaf()
+                removed = .Some(leaving)
+                messages.push(external_proposal(group_id, epoch, 0, .Remove(leaving), gateway)?)
+                removals += 1
+            }
+            // Most rounds add one member, some add two, and some removals come with an addition.
+            let joining: u64 = if removes { round % 2 } else if round % 4 == 1 { 2 } else { 1 }
+            for _ in 0..joining {
+                let p = person(next_id)?
+                next_id += 1
+                messages.push(external_proposal(group_id, epoch, 0, .Add(p.key_package.clone()), gateway)?)
+                newcomers.push(p)
+            }
+
+            let out = groups[committer].commit(queue_all(groups[committer], messages)?)?
+            assert out.welcome.is_some() == (newcomers.len() > 0)
+            let after: Vec<Group> = []
+            for i in 0..groups.len() {
+                if i == committer {
+                    after.push(out.group.clone())
+                } else {
+                    let pending = queue_all(groups[i], messages)?
+                    let commit = groups[i].read(out.message)?
+                    if removed is .Some(leaving) && groups[i].own_leaf() == leaving {
+                        assert (try groups[i].apply_commit(commit, pending)).is_err()
+                    } else {
+                        after.push(groups[i].apply_commit(commit, pending)?)
+                    }
+                }
+            }
+            if out.welcome is .Some(welcome) {
+                for p in newcomers {
+                    let opened = open_welcome(welcome, p.key_package, p.init_key, [])?
+                    after.push(Group.join(opened, p.key_package, p.leaf_key, p.signing, [])?)
+                }
+            }
+            groups = after
+            let media_key = groups[0].export("Discord Secure Frames v0", [1, 0, 0, 0, 0, 0, 0, 0], 16)?
+            for g in groups {
+                assert g.epoch == epoch + 1
+                assert g.tree_hash == groups[0].tree_hash
+                assert g.secrets.epoch_authenticator == groups[0].secrets.epoch_authenticator
+                assert g.export("Discord Secure Frames v0", [1, 0, 0, 0, 0, 0, 0, 0], 16)? == media_key
+                assert g.tree.parent_hashes_hold()?
+            }
+            largest = std.num.max<u64>(largest, groups.len())
+        }
+        assert largest >= 9
+        assert removals >= 4
+    }
+}
+
+test "forged, replayed and misdirected handshake messages are refused" {
+    provide { std.sys.Host } {
+        let gateway = generate_private_key()?
+        let stranger = generate_private_key()?
+        let extensions = external_senders_extension(ExternalSender { signature_key: public_key(gateway)?, credential_type: CREDENTIAL_BASIC, identity: [] })?
+        let group_id: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 42]
+        let alice = person(1)?
+        let bob = person(2)?
+        let carol = person(3)?
+        let a = Group.create(group_id, alice.key_package.leaf.clone(), alice.leaf_key, alice.signing, extensions)?
+
+        // Only the listed external sender may propose, only for this group and this epoch.
+        assert (try a.read(external_proposal(group_id, 0, 0, .Add(bob.key_package.clone()), stranger)?)).is_err()
+        assert (try a.read(external_proposal(group_id, 0, 1, .Add(bob.key_package.clone()), gateway)?)).is_err()
+        assert (try a.read(external_proposal(group_id, 1, 0, .Add(bob.key_package.clone()), gateway)?)).is_err()
+        assert (try a.read(external_proposal([9], 0, 0, .Add(bob.key_package.clone()), gateway)?)).is_err()
+
+        let add_bob = external_proposal(group_id, 0, 0, .Add(bob.key_package.clone()), gateway)?
+        let first = a.commit(queue_all(a, [add_bob])?)?
+        let .Some(welcome) = first.welcome.clone() else { fail Error { message: "no welcome" } }
+        let a1 = first.group.clone()
+        let b1 = Group.join(open_welcome(welcome, bob.key_package, bob.init_key, [])?, bob.key_package, bob.leaf_key, bob.signing, [])?
+
+        // A welcome opens only with the key it was sealed to.
+        assert (try open_welcome(welcome, carol.key_package, carol.init_key, [])).is_err()
+        assert (try open_welcome(welcome, bob.key_package, carol.init_key, [])).is_err()
+
+        let add_carol = external_proposal(group_id, 1, 0, .Add(carol.key_package.clone()), gateway)?
+        let second = a1.commit(queue_all(a1, [add_carol.clone()])?)?
+        let pending = queue_all(b1, [add_carol])?
+        // A commit that names a proposal the receiver never saw does not apply.
+        assert (try b1.apply_commit(b1.read(second.message)?, [])).is_err()
+        // Any changed byte breaks the signature, the membership tag or the parse.
+        let changed: u64 = 0
+        for at in 0..second.message.len() {
+            if at % 7 == 3 {
+                let forged = second.message.clone()
+                forged[at] = forged[at] ^ 0x20
+                let accepted = match try b1.read(forged) {
+                    .Ok(m) => (try b1.apply_commit(m, pending)).is_ok()
+                    .Err(_) => false
+                }
+                assert !accepted
+                changed += 1
+            }
+        }
+        assert changed > 20
+        let b2 = b1.apply_commit(b1.read(second.message)?, pending)?
+        assert b2.secrets.epoch_authenticator == second.group.secrets.epoch_authenticator
+        // The same commit cannot be applied a second time: it is for the epoch before.
+        assert (try b2.read(second.message)).is_err()
+    }
+}
+
+test "a tree that lists members it does not have is refused, not followed" {
+    provide { std.sys.Host } {
+        let a = person(1)?
+        let b = person(2)?
+        let key = public_key(generate_private_key()?)?
+        // A node low in the tree claims a leaf far outside it. Checking the root walks past
+        // that node, and must not go looking for the leaf.
+        let tree = Tree {
+            leaves: [.Some(a.key_package.leaf.clone()), .Some(b.key_package.leaf.clone()), .None, .None],
+            parents: [
+                .Some(ParentNode { encryption_key: key.clone(), parent_hash: [], unmerged_leaves: [9] }),
+                .Some(ParentNode { encryption_key: key.clone(), parent_hash: [], unmerged_leaves: [] }),
+                .None,
+            ],
+        }
+        assert !tree.parent_hashes_hold()?
+        // A key that no member below it vouches for is refused too.
+        let unvouched = Tree {
+            leaves: [.Some(a.key_package.leaf.clone()), .Some(b.key_package.leaf.clone())],
+            parents: [.Some(ParentNode { encryption_key: key, parent_hash: [], unmerged_leaves: [] })],
+        }
+        assert !unvouched.parent_hashes_hold()?
+    }
+}

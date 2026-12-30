@@ -38,7 +38,7 @@ jobs:
       - name: Test
         run: |
           blood check
-          blood test pkg/model pkg/control pkg/auth pkg/gateway pkg/rtp pkg/voice pkg/dave pkg/audio pkg/video pkg/mac pkg/ui pkg/update
+          blood test pkg/model pkg/control pkg/auth pkg/gateway pkg/rtp pkg/voice pkg/mls pkg/dave pkg/audio pkg/video pkg/mac pkg/ui pkg/update
 
       - name: Unlock the signing certificate
         env:

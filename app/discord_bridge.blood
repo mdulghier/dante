@@ -230,6 +230,7 @@ priv fn run_live_voice_worker(
         let poll_deadline = http.read_deadline(std.sys.Clock.now(), 10u64)
         let ev_res = try ws.next_event(poll_deadline)
         let cur_ms = std.sys.Clock.now() / 1_000_000u64
+        dave.advance_clock(cur_ms)
 
         // Announce OP 5 Speaking once TransportCipher is ready
         if !speaking_announced && transport_opt.is_some() && machine.local_ssrc != 0u32 {
@@ -251,7 +252,12 @@ priv fn run_live_voice_worker(
                             let tx_res = tx_opus_rx.try_recv()
                             if !tx_res.is_ok() { break }
                             if tx_res.ok() is .Some(opus_pkt) {
-                                let media_bytes = (try dave.encrypt_frame(.OpusAudio, opus_pkt)).ok() ?? opus_pkt
+                                // A frame that cannot be encrypted is not sent at all: sending it
+                                // as it is would put it in the clear before the voice server.
+                                let .Some(media_bytes) = (try dave.encrypt_frame(.OpusAudio, opus_pkt)).ok() else {
+                                    sent_count += 1u32
+                                    continue
+                                }
                                 rtp_hdr_buf.clear()
                                 let hdr = dante.rtp.RtpHeader {
                                     version: 2u8
@@ -296,12 +302,14 @@ priv fn run_live_voice_worker(
                                                 .Some(u_str) => (try std.num.parse_u64(u_str)).ok() ?? 0u64
                                                 .None => 0u64
                                             }
-                                            let dec_payload = (try dave.decrypt_frame(sender_uid, .OpusAudio, opus_slice)).ok() ?? opus_slice.to_vec()
                                             telemetry.record_audio_rx(raw.len())
-                                            let _ = rx_opus_tx.try_send(RxOpusPacket {
-                                                ssrc: rh.ssrc
-                                                payload: move dec_payload
-                                            })
+                                            // What does not decrypt is dropped, not played.
+                                            if (try dave.decrypt_frame(sender_uid, .OpusAudio, opus_slice)).ok() is .Some(dec_payload) {
+                                                let _ = rx_opus_tx.try_send(RxOpusPacket {
+                                                    ssrc: rh.ssrc
+                                                    payload: move dec_payload
+                                                })
+                                            }
                                         }
                                     }
                                 }
@@ -684,6 +692,7 @@ pub fn drive_voice_session_actions(
     std.sys.Random,
 } {
     let deadline = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+    dave.advance_clock(now_ms)
     for act in move actions {
         match move act {
             .SendText(payload) => {
@@ -787,6 +796,13 @@ pub fn drive_voice_session_actions(
                 if move d_acts_res is .Ok(d_acts) {
                     flush_dave_actions(mut ws, move d_acts, deadline)
                 }
+                // A commit or welcome with transition 0 takes effect at once, with no OP 22 to follow.
+                if dave.status() is .Active {
+                    out_events.push(.DaveActive {
+                        generation: machine.config.generation
+                        epoch: dave.current_epoch
+                    })
+                }
             }
             .DaveClientsConnect { user_ids } => {
                 for uid in user_ids {
@@ -805,7 +821,6 @@ pub fn drive_voice_session_actions(
             }
         }
     }
-    let _ = now_ms
 }
 
 priv fn flush_dave_actions(

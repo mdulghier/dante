@@ -1,0 +1,488 @@
+/// One member's view of an MLS group (RFC 9420 §8, §11 and §12): joining from a welcome, and
+/// moving from one epoch to the next by making or applying a commit.
+///
+/// Only what DAVE needs is here. Commits carry Add, Update and Remove proposals; there are no
+/// pre-shared keys, external joins, re-initialisations or encrypted handshake messages.
+namespace dante.mls
+
+/// A group at one epoch, with this member's private keys.
+pub struct Group {
+    pub group_id: Vec<u8>
+    pub epoch: u64
+    pub tree: Tree
+    /// The encoded entries of the group context's extension list.
+    pub extensions: Vec<u8>
+    pub tree_hash: Vec<u8>
+    pub confirmed_transcript_hash: Vec<u8>
+    pub interim_transcript_hash: Vec<u8>
+    pub secrets: EpochSecrets
+    pub keys: TreeKeys
+    priv signing_key: [u8; 32]
+}
+
+/// A proposal that has been checked and is waiting for a commit to carry it out.
+pub struct QueuedProposal {
+    pub reference: Vec<u8>
+    pub proposal: Proposal
+    pub sender_type: u8
+    pub sender: u64
+}
+
+/// What making a commit produces. `group` is the next epoch, to be used once the others have
+/// been given `message`; `welcome` is there when the commit adds anyone.
+pub struct CommitOutput {
+    pub message: Vec<u8>
+    pub welcome: Option<Vec<u8>>
+    pub group: Group
+}
+
+priv struct Applied {
+    added: Vec<u64>
+    key_packages: Vec<KeyPackage>
+    path_required: bool
+}
+
+priv fn listed(xs: [u64], v: u64) -> bool {
+    for x in xs { if x == v { return true } }
+    false
+}
+
+pub fn Group.context(g: Group) -> Vec<u8> fails { Error } {
+    encode_group_context(g.group_id, g.epoch, g.tree_hash, g.confirmed_transcript_hash, g.extensions)?
+}
+
+/// Our own place in the tree.
+pub fn Group.own_leaf(g: Group) -> u64 { g.keys.leaf }
+
+/// Start a group with ourselves as its only member. `extensions` are the encoded entries of
+/// the group context's extension list.
+pub fn Group.create(group_id: [u8], move leaf: LeafNode, leaf_key: [u8; 32], signing_key: [u8; 32], extensions: [u8]) -> Group needs { std.sys.Random } fails { Error } {
+    let tree = Tree.single(move leaf)
+    let tree_hash = tree.root_hash()?
+    let context = encode_group_context(group_id, 0, tree_hash, EMPTY, extensions)?
+    // Nobody else ever sees the first epoch's secrets, so they only have to be unpredictable.
+    let secrets = EpochSecrets.from_joiner(random_bytes(HASH_LEN)?, no_psk_secret(), context)?
+    Group {
+        group_id: group_id.to_vec(), epoch: 0, tree, extensions: extensions.to_vec(), tree_hash,
+        confirmed_transcript_hash: [], interim_transcript_hash: [], secrets,
+        keys: TreeKeys.new(0, leaf_key), signing_key,
+    }
+}
+
+/// `MLS-Exporter` over this epoch.
+pub fn Group.export(g: Group, label: str, context: [u8], len: u64) -> Vec<u8> fails { Error } {
+    g.secrets.export(label, context, len)?
+}
+
+// --- joining ---
+
+/// The `GroupInfo` a welcome carries: the group as the committer saw it, signed by them.
+pub struct GroupInfo {
+    /// The encoded group context.
+    pub context: Vec<u8>
+    pub group_id: Vec<u8>
+    pub epoch: u64
+    pub tree_hash: Vec<u8>
+    pub confirmed_transcript_hash: Vec<u8>
+    pub group_extensions: Vec<u8>
+    /// Extensions of the group info itself, where the ratchet tree travels.
+    pub extensions: Vec<u8>
+    pub confirmation_tag: Vec<u8>
+    pub signer: u64
+    pub signature: Vec<u8>
+    priv signed: Vec<u8>
+}
+
+pub fn GroupInfo.decode(d: [u8]) -> GroupInfo fails { Error } {
+    let at: u64 = 0
+    if read_u16(d, mut at)? != PROTOCOL_VERSION || read_u16(d, mut at)? != CIPHER_SUITE { fail bad("group info: wrong version or cipher suite") }
+    let group_id = read_opaque(d, mut at)?
+    let epoch = read_u64(d, mut at)?
+    let tree_hash = read_opaque(d, mut at)?
+    let confirmed_transcript_hash = read_opaque(d, mut at)?
+    let group_extensions = read_opaque(d, mut at)?
+    let context = d[0..at].to_vec()
+    let extensions = read_opaque(d, mut at)?
+    let confirmation_tag = read_opaque(d, mut at)?
+    let signer = read_u32(d, mut at)?.to_u64()
+    let signed = d[0..at].to_vec()
+    let signature = read_opaque(d, mut at)?
+    if at != d.len() { fail bad("group info: trailing bytes") }
+    GroupInfo { context, group_id, epoch, tree_hash, confirmed_transcript_hash, group_extensions, extensions, confirmation_tag, signer, signature, signed }
+}
+
+/// Whether `signature_key` signed this group info.
+pub fn GroupInfo.verify(info: GroupInfo, signature_key: [u8]) -> bool {
+    verify_with_label(signature_key, "GroupInfoTBS", info.signed, info.signature)
+}
+
+/// A key agreed outside the group, which a welcome can ask the joiner to mix in. DAVE has none.
+pub struct ExternalPsk {
+    pub id: Vec<u8>
+    pub secret: Vec<u8>
+}
+
+/// The `psk_secret` of RFC 9420 §8.4 for the keys a welcome lists, each of which has to be
+/// one of `known`. With none listed it is all zeroes.
+priv fn psk_secret_for(listed_psks: [u8], known: [ExternalPsk]) -> Vec<u8> fails { Error } {
+    let ids: Vec<Vec<u8>> = []
+    let secrets: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < listed_psks.len() {
+        let start = at
+        if read_u8(listed_psks, mut at)? != 1 { fail bad("welcome: only external pre-shared keys are supported") }
+        let id = read_opaque(listed_psks, mut at)?
+        skip_opaque(listed_psks, mut at)?
+        let found: Option<Vec<u8>> = .None
+        for k in known {
+            if k.id == id { found = .Some(k.secret.clone()) }
+        }
+        let .Some(secret) = found else { fail bad("welcome: asks for a pre-shared key we do not have") }
+        ids.push(listed_psks[start..at].to_vec())
+        secrets.push(secret)
+    }
+    let out = no_psk_secret()
+    for i in 0..ids.len() {
+        let label = std.bytes.Bytes.with_capacity(ids[i].len() + 4)
+        label.push_bytes(ids[i])
+        label.push_u16_be(i.to_u16())
+        label.push_u16_be(ids.len().to_u16())
+        let input = expand_with_label(extract(no_psk_secret(), secrets[i]), "derived psk", label.view_of(), HASH_LEN)?
+        out = extract(input, out)
+    }
+    out
+}
+
+/// A welcome after decryption with our one-time key.
+pub struct OpenedWelcome {
+    pub joiner_secret: Vec<u8>
+    pub psk_secret: Vec<u8>
+    /// The secret of the lowest tree node we share with the committer, if their commit had a path.
+    pub path_secret: Option<Vec<u8>>
+    pub info: GroupInfo
+}
+
+/// Decrypt a `Welcome` that was sealed to `key_package`. `psks` are the pre-shared keys the
+/// sender may have mixed in; a welcome that names any other is refused.
+pub fn open_welcome(welcome: [u8], key_package: KeyPackage, init_key: [u8; 32], psks: [ExternalPsk]) -> OpenedWelcome fails { Error } {
+    let at: u64 = 0
+    if read_u16(welcome, mut at)? != CIPHER_SUITE { fail bad("welcome: wrong cipher suite") }
+    let reference = key_package.reference()?
+    let end = read_vector_end(welcome, mut at)?
+    let ours: Option<HpkeCiphertext> = .None
+    while at < end {
+        let new_member = read_opaque(welcome, mut at)?
+        let kem_output = read_opaque(welcome, mut at)?
+        let ciphertext = read_opaque(welcome, mut at)?
+        if new_member == reference { ours = .Some(HpkeCiphertext { kem_output, ciphertext }) }
+    }
+    if at != end { fail bad("welcome: overlong entry") }
+    let encrypted_info = read_opaque(welcome, mut at)?
+    if at != welcome.len() { fail bad("welcome: trailing bytes") }
+    let .Some(sealed) = ours else { fail bad("welcome: not addressed to our key package") }
+
+    let secrets = decrypt_with_label(init_key, "Welcome", encrypted_info, sealed.kem_output, sealed.ciphertext)?
+    let pos: u64 = 0
+    let joiner_secret = read_opaque(secrets, mut pos)?
+    let has_path = read_u8(secrets, mut pos)?
+    if has_path > 1 { fail bad("welcome: bad path secret marker") }
+    let path_secret: Option<Vec<u8>> = if has_path == 1 { .Some(read_opaque(secrets, mut pos)?) } else { .None }
+    let psk_secret = psk_secret_for(read_opaque(secrets, mut pos)?, psks)?
+    if pos != secrets.len() { fail bad("welcome: trailing bytes in the secrets") }
+
+    let welcome_secret = welcome_secret_from(joiner_secret, psk_secret)?
+    let key = expand_with_label(welcome_secret, "key", EMPTY, 16)?
+    let nonce = expand_with_label(welcome_secret, "nonce", EMPTY, 12)?
+    let info = GroupInfo.decode(aead_open(key, nonce, EMPTY, encrypted_info)?)?
+    OpenedWelcome { joiner_secret, psk_secret, path_secret, info }
+}
+
+/// Build our view of the group a welcome describes, refusing it unless the tree, the signatures
+/// and the confirmation tag all hold. `given_tree` is the ratchet tree when it came by some
+/// other way; leave it empty to take it from the welcome.
+pub fn Group.join(opened: OpenedWelcome, key_package: KeyPackage, leaf_key: [u8; 32], signing_key: [u8; 32], given_tree: [u8]) -> Group fails { Error } {
+    let info = opened.info
+    let tree = if given_tree.len() > 0 {
+        Tree.decode(given_tree)?
+    } else {
+        let .Some(encoded) = find_extension(info.extensions, EXTENSION_RATCHET_TREE)? else { fail bad("welcome: no ratchet tree") }
+        Tree.decode(encoded)?
+    }
+    if tree.root_hash()? != info.tree_hash { fail bad("welcome: tree does not match the group context") }
+    if !tree.parent_hashes_hold()? { fail bad("welcome: tree has a key nobody vouches for") }
+    let mine: Option<u64> = .None
+    for i in 0..tree.leaves.len() {
+        if tree.leaves[i] is .Some(leaf) {
+            if !leaf.verify(info.group_id, i) || !leaf.supports_suite() { fail bad("welcome: tree has an invalid leaf") }
+            if leaf.raw == key_package.leaf.raw { mine = .Some(i) }
+        }
+    }
+    let .Some(own) = mine else { fail bad("welcome: we are not in the tree") }
+    let .Some(signer) = tree.leaf_at(info.signer) else { fail bad("welcome: signer is not a member") }
+    if !info.verify(signer.signature_key) { fail bad("welcome: group info signature is wrong") }
+
+    let keys = TreeKeys.new(own, leaf_key)
+    if opened.path_secret is .Some(path_secret) {
+        if info.signer == own { fail bad("welcome: signed by ourselves") }
+        let shared = own * 2
+        for p in tree.direct_path(own * 2) {
+            if shared == own * 2 && in_subtree(info.signer * 2, p) { shared = p }
+        }
+        let _ = keys.implant(tree, shared, path_secret)?
+    }
+
+    let secrets = EpochSecrets.from_joiner(opened.joiner_secret, opened.psk_secret, info.context)?
+    if !std.crypto.ct_eq(mac(secrets.confirmation_key, info.confirmed_transcript_hash), info.confirmation_tag) {
+        fail bad("welcome: confirmation tag is wrong")
+    }
+    Group {
+        group_id: info.group_id.clone(), epoch: info.epoch, tree, extensions: info.group_extensions.clone(),
+        tree_hash: info.tree_hash.clone(), confirmed_transcript_hash: info.confirmed_transcript_hash.clone(),
+        interim_transcript_hash: interim_transcript_hash(info.confirmed_transcript_hash, info.confirmation_tag)?,
+        secrets, keys, signing_key,
+    }
+}
+
+// --- handshake messages ---
+
+/// Read a proposal or a commit and check that it belongs to this epoch and that its sender
+/// signed it: a member with its leaf's key, an external sender with the key the group lists.
+pub fn Group.read(g: Group, message: [u8]) -> Framed fails { Error } {
+    let m = Framed.decode(message)?
+    if m.group_id != g.group_id { fail bad("message: for another group") }
+    if m.epoch != g.epoch { fail bad("message: for another epoch") }
+    let auth = auth_data(m.signature, m.content_type, m.confirmation_tag)?
+    if m.sender_type == SENDER_MEMBER {
+        let .Some(leaf) = g.tree.leaf_at(m.sender) else { fail bad("message: sender is not a member") }
+        let signed = signed_content(m.content, g.context()?)
+        if !verify_with_label(leaf.signature_key, "FramedContentTBS", signed.view_of(), m.signature) { fail bad("message: signature is wrong") }
+        signed.push_bytes(auth.view_of())
+        if !std.crypto.ct_eq(mac(g.secrets.membership_key, signed.view_of()), m.membership_tag) { fail bad("message: membership tag is wrong") }
+    } else {
+        let senders = external_senders_of(g.extensions)?
+        if m.sender >= senders.len() { fail bad("message: unknown external sender") }
+        if m.content_type != CONTENT_PROPOSAL { fail bad("message: an external sender may only propose") }
+        let signed = signed_content(m.content, EMPTY)
+        if !verify_with_label(senders[m.sender].signature_key, "FramedContentTBS", signed.view_of(), m.signature) { fail bad("message: signature is wrong") }
+    }
+    m
+}
+
+/// Turn a proposal message that `Group.read` accepted into one a commit can refer to.
+pub fn Framed.queue(m: Framed) -> QueuedProposal fails { Error } {
+    let .Some(proposal) = m.proposal.clone() else { fail bad("message: not a proposal") }
+    QueuedProposal { reference: m.proposal_ref()?, proposal, sender_type: m.sender_type, sender: m.sender }
+}
+
+/// Carry out proposals on the tree in the order RFC 9420 §12.3 fixes: updates, removals, then
+/// additions, each newcomer taking the leftmost free leaf.
+priv fn Group.apply_proposals(mut g: Group, proposals: [QueuedProposal], committer: u64) -> Applied fails { Error } {
+    let touched: Vec<u64> = []
+    let path_required = proposals.len() == 0
+    for p in proposals {
+        if p.proposal is .Update(leaf) {
+            if p.sender_type != SENDER_MEMBER || p.sender == committer || listed(touched, p.sender) { fail bad("commit: update from the wrong sender") }
+            if leaf.source != SOURCE_UPDATE || !leaf.supports_suite() || !leaf.verify(g.group_id, p.sender) { fail bad("commit: invalid update") }
+            g.tree.update_leaf(p.sender, leaf.clone())?
+            touched.push(p.sender)
+            path_required = true
+        }
+    }
+    for p in proposals {
+        if p.proposal is .Remove(removed) {
+            if removed == committer || listed(touched, removed) { fail bad("commit: removes its own sender or a leaf twice") }
+            g.tree.remove_leaf(removed)?
+            touched.push(removed)
+            path_required = true
+        }
+    }
+    let added: Vec<u64> = []
+    let key_packages: Vec<KeyPackage> = []
+    for p in proposals {
+        if p.proposal is .Add(key_package) {
+            key_package.validate()?
+            for i in 0..g.tree.leaves.len() {
+                if g.tree.leaves[i] is .Some(leaf) {
+                    if leaf.signature_key == key_package.leaf.signature_key || leaf.encryption_key == key_package.leaf.encryption_key {
+                        fail bad("commit: adds a key that is already in the group")
+                    }
+                }
+            }
+            added.push(g.tree.add_leaf(key_package.leaf.clone()))
+            key_packages.push(key_package.clone())
+        }
+    }
+    Applied { added, key_packages, path_required }
+}
+
+/// Move to the next epoch once the tree is final and the commit secret is known.
+priv fn Group.advance(mut g: Group, init_secret: [u8], commit_secret: [u8], confirmed: [u8]) fails { Error } {
+    g.epoch += 1
+    g.confirmed_transcript_hash = confirmed.to_vec()
+    let context = g.context()?
+    g.secrets = EpochSecrets.from_joiner(joiner_secret_from(init_secret, commit_secret, context)?, no_psk_secret(), context)?
+    g.keys.prune(g.tree)
+}
+
+/// Commit `proposals`, which must all have been queued from messages of this epoch. The group
+/// itself is left as it is: the caller switches to `CommitOutput.group` once the commit is
+/// accepted, or applies someone else's commit instead.
+pub fn Group.commit(g: Group, proposals: [QueuedProposal]) -> CommitOutput needs { std.sys.Random } fails { Error } {
+    let me = g.keys.leaf
+    let next = g.clone()
+    let applied = next.apply_proposals(proposals, me)?
+
+    let body = std.bytes.Bytes.with_capacity(1024)
+    let refs = std.bytes.Bytes.with_capacity(proposals.len() * 34)
+    for p in proposals {
+        refs.push_byte(2)
+        write_opaque(p.reference, mut refs)?
+    }
+    write_opaque(refs.view_of(), mut body)?
+
+    let commit_secret = no_psk_secret()
+    let fresh: Option<NewPath> = .None
+    if applied.path_required {
+        let path = next.tree.renew_path(mut next.keys, g.signing_key, g.group_id)?
+        next.tree_hash = next.tree.root_hash()?
+        // The path is sealed against the next epoch's context, which cannot yet hold the
+        // transcript hash of the commit being written.
+        let provisional = encode_group_context(g.group_id, g.epoch + 1, next.tree_hash, g.confirmed_transcript_hash, g.extensions)?
+        body.push_byte(1)
+        next.tree.seal_path(path, applied.added, provisional)?.encode(mut body)?
+        commit_secret = path.commit_secret.clone()
+        fresh = .Some(path)
+    } else {
+        body.push_byte(0)
+        next.tree_hash = next.tree.root_hash()?
+    }
+
+    let content = std.bytes.Bytes.with_capacity(body.len() + g.group_id.len() + 32)
+    write_opaque(g.group_id, mut content)?
+    content.push_u64_be(g.epoch)
+    content.push_byte(SENDER_MEMBER)
+    content.push_u32_be(me.to_u32())
+    write_varint(0, mut content)?
+    content.push_byte(CONTENT_COMMIT)
+    content.push_bytes(body.view_of())
+
+    let signed = signed_content(content.view_of(), g.context()?)
+    let signature = sign_with_label(g.signing_key, "FramedContentTBS", signed.view_of())?
+    let confirmed = confirmed_transcript_hash(g.interim_transcript_hash, WIRE_PUBLIC_MESSAGE, content.view_of(), signature)?
+    next.advance(g.secrets.init_secret, commit_secret, confirmed)?
+    let confirmation_tag = mac(next.secrets.confirmation_key, confirmed)
+    next.interim_transcript_hash = interim_transcript_hash(confirmed, confirmation_tag)?
+
+    let auth = auth_data(signature, CONTENT_COMMIT, confirmation_tag)?
+    signed.push_bytes(auth.view_of())
+    let membership_tag = mac(g.secrets.membership_key, signed.view_of())
+
+    let message = std.bytes.Bytes.with_capacity(content.len() + 160)
+    message.push_u16_be(PROTOCOL_VERSION)
+    message.push_u16_be(WIRE_PUBLIC_MESSAGE)
+    message.push_bytes(content.view_of())
+    message.push_bytes(auth.view_of())
+    write_opaque(membership_tag, mut message)?
+
+    let welcome: Option<Vec<u8>> = if applied.key_packages.len() > 0 {
+        .Some(next.welcome_for(applied, fresh, confirmation_tag)?)
+    } else {
+        .None
+    }
+    CommitOutput { message: message.into_vec(), welcome, group: next }
+}
+
+/// The welcome for the members a commit added: the new epoch's joiner secret sealed to each
+/// one's key package, and the group info with the whole tree, encrypted under that secret.
+priv fn Group.welcome_for(g: Group, applied: Applied, fresh: Option<NewPath>, confirmation_tag: [u8]) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let info = std.bytes.Bytes.with_capacity(2048)
+    info.push_bytes(g.context()?)
+    let tree = std.bytes.Bytes.with_capacity(1024)
+    g.tree.encode(mut tree)?
+    let extensions = std.bytes.Bytes.with_capacity(tree.len() + 8)
+    extensions.push_u16_be(EXTENSION_RATCHET_TREE)
+    write_opaque(tree.view_of(), mut extensions)?
+    write_opaque(extensions.view_of(), mut info)?
+    write_opaque(confirmation_tag, mut info)?
+    info.push_u32_be(g.keys.leaf.to_u32())
+    let signature = sign_with_label(g.signing_key, "GroupInfoTBS", info.view_of())?
+    write_opaque(signature, mut info)?
+
+    let key = expand_with_label(g.secrets.welcome_secret, "key", EMPTY, 16)?
+    let nonce = expand_with_label(g.secrets.welcome_secret, "nonce", EMPTY, 12)?
+    let encrypted_info = aead_seal(key, nonce, EMPTY, info.view_of())?
+
+    let entries = std.bytes.Bytes.with_capacity(applied.added.len() * 256)
+    for i in 0..applied.added.len() {
+        let secrets = std.bytes.Bytes.with_capacity(80)
+        write_opaque(g.secrets.joiner_secret, mut secrets)?
+        let told = false
+        if fresh is .Some(path) {
+            for s in 0..path.steps.len() {
+                if !told && in_subtree(applied.added[i] * 2, path.steps[s].copath) {
+                    secrets.push_byte(1)
+                    write_opaque(path.secrets[s], mut secrets)?
+                    told = true
+                }
+            }
+        }
+        if !told { secrets.push_byte(0) }
+        write_varint(0, mut secrets)?
+        let sealed = encrypt_with_label(applied.key_packages[i].init_key, "Welcome", encrypted_info, secrets.view_of())?
+        secrets.zeroize()
+        write_opaque(applied.key_packages[i].reference()?, mut entries)?
+        write_opaque(sealed.kem_output, mut entries)?
+        write_opaque(sealed.ciphertext, mut entries)?
+    }
+
+    let out = std.bytes.Bytes.with_capacity(entries.len() + encrypted_info.len() + 16)
+    out.push_u16_be(CIPHER_SUITE)
+    write_opaque(entries.view_of(), mut out)?
+    write_opaque(encrypted_info, mut out)?
+    out.into_vec()
+}
+
+/// Apply another member's commit, which `Group.read` has accepted, and return the next epoch.
+/// `pending` holds the proposals queued in this epoch, for the commit to refer to.
+pub fn Group.apply_commit(g: Group, m: Framed, pending: [QueuedProposal]) -> Group fails { Error } {
+    let .Some(commit) = m.commit.clone() else { fail bad("commit: not a commit") }
+    if m.sender_type != SENDER_MEMBER { fail bad("commit: not from a member") }
+    if m.sender == g.keys.leaf { fail bad("commit: our own, which has its result already") }
+
+    let proposals: Vec<QueuedProposal> = []
+    for entry in commit.proposals {
+        if entry.inline is .Some(proposal) {
+            proposals.push(QueuedProposal { reference: [], proposal: proposal.clone(), sender_type: SENDER_MEMBER, sender: m.sender })
+        } else {
+            let found = false
+            for q in pending {
+                if !found && q.reference == entry.reference {
+                    proposals.push(q.clone())
+                    found = true
+                }
+            }
+            if !found { fail bad("commit: refers to a proposal we never saw") }
+        }
+    }
+
+    let next = g.clone()
+    let applied = next.apply_proposals(proposals, m.sender)?
+    if next.tree.leaf_at(next.keys.leaf).is_none() { fail bad("commit: removes us from the group") }
+    let commit_secret = no_psk_secret()
+    if commit.path is .Some(path) {
+        if !path.leaf.supports_suite() || !path.leaf.verify(g.group_id, m.sender) { fail bad("commit: path has an invalid leaf") }
+        next.tree.merge_path(m.sender, path)?
+        next.tree_hash = next.tree.root_hash()?
+        let provisional = encode_group_context(g.group_id, g.epoch + 1, next.tree_hash, g.confirmed_transcript_hash, g.extensions)?
+        commit_secret = next.keys.open_path(next.tree, m.sender, path, applied.added, provisional)?.commit_secret
+    } else {
+        if applied.path_required { fail bad("commit: needs a path and has none") }
+        next.tree_hash = next.tree.root_hash()?
+    }
+
+    let confirmed = confirmed_transcript_hash(g.interim_transcript_hash, WIRE_PUBLIC_MESSAGE, m.content, m.signature)?
+    next.advance(g.secrets.init_secret, commit_secret, confirmed)?
+    if !std.crypto.ct_eq(mac(next.secrets.confirmation_key, confirmed), m.confirmation_tag) { fail bad("commit: confirmation tag is wrong") }
+    next.interim_transcript_hash = interim_transcript_hash(confirmed, m.confirmation_tag)?
+    next
+}

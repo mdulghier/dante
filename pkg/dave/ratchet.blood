@@ -73,41 +73,6 @@ pub fn mls_write_varint(len: u64, mut out: std.bytes.Bytes) fails { dante.ports.
     }
 }
 
-/// Reads an MLS RFC 9420 §2.1.2 variable-length vector prefix (`<V>`), advancing `offset`.
-pub fn mls_read_varint(data: [u8], mut offset: u64) -> u64 fails { dante.ports.CryptoError } {
-    if offset >= data.len {
-        fail crypto_error("mls_read_varint: truncated input")
-    }
-    let first = data[offset]
-    let prefix = first >> 6
-    if prefix == 0u8 {
-        offset += 1
-        return (first & 0x3Fu8).to_u64()
-    } else if prefix == 1u8 {
-        if offset + 2 > data.len {
-            fail crypto_error("mls_read_varint: truncated 2-byte varint")
-        }
-        let v = (std.bytes.load_u16_be(data, offset) & 0x3FFFu16).to_u64()
-        offset += 2
-        if v < 64u64 {
-            fail crypto_error("mls_read_varint: non-minimal 2-byte varint")
-        }
-        return v
-    } else if prefix == 2u8 {
-        if offset + 4 > data.len {
-            fail crypto_error("mls_read_varint: truncated 4-byte varint")
-        }
-        let v = (std.bytes.load_u32_be(data, offset) & 0x3FFF_FFFFu32).to_u64()
-        offset += 4
-        if v < 16384u64 {
-            fail crypto_error("mls_read_varint: non-minimal 4-byte varint")
-        }
-        return v
-    } else {
-        fail crypto_error("mls_read_varint: reserved 2-bit prefix 0b11")
-    }
-}
-
 /// RFC 9420 §8 `ExpandWithLabel(secret, label, context, length)` over HKDF-SHA-256.
 /// Encodes TLS/MLS `KDFLabel { uint16 length; opaque label<V> = "MLS 1.0 " + label; opaque context<V>; }`.
 pub fn expand_with_label(
@@ -135,16 +100,22 @@ pub fn expand_with_label(
     }
 }
 
-/// Derives a sender's 16-byte DAVE base secret from the MLS epoch exporter secret
-/// using label `"Discord Secure Frames v0"` and little-endian 8-byte `sender_user_id` context.
+/// A sender's 16-byte DAVE base secret for one MLS epoch:
+/// `MLS-Exporter("Discord Secure Frames v0", little-endian user id, 16)` (RFC 9420 §8.5), taken
+/// from that epoch's exporter secret.
 pub fn derive_sender_base_secret(
     exporter_secret: [u8; 32],
     sender_user_id: u64,
 ) -> [u8; 16] fails { dante.ports.CryptoError } {
     let ctx: [u8; 8] = [0u8; 8]
     std.bytes.store_u64_le_slice(mut ctx, 0, sender_user_id)
+    let exported = try {
+        dante.mls.export_secret(exporter_secret, DAVE_EXPORTER_LABEL, ctx, 16)?
+    } catch {
+        e => fail crypto_error("MLS exporter: ${e.message}")
+    }
     let base_secret: [u8; 16] = [0u8; 16]
-    expand_with_label(exporter_secret, DAVE_EXPORTER_LABEL, ctx, mut base_secret)?
+    let _ = std.slice.copy_bytes(mut base_secret, exported)
     base_secret
 }
 
@@ -163,7 +134,10 @@ priv fn empty_cached_key() -> CachedGenKey {
 /// RFC 9420 §9.1 / DAVE sender `HashRatchet` deriving 16-byte AES-128-GCM keys per generation
 /// with bounded caching of recent generations for out-of-order media frames.
 pub struct HashRatchet {
-    priv current_secret: [u8; 16]
+    /// The secret of the next generation: the 16-byte base secret at first, a full 32-byte
+    /// hash output from then on, as in the MLS secret tree.
+    priv current_secret: [u8; 32]
+    priv secret_len: u64
     priv current_generation: u32
     priv cache: [CachedGenKey; 64]
     priv cache_next_slot: u64
@@ -172,8 +146,11 @@ pub struct HashRatchet {
 
 /// Initializes a `HashRatchet` at generation `0` from a 16-byte sender base secret.
 pub fn HashRatchet.from_base_secret(base_secret: [u8; 16]) -> HashRatchet {
+    let first: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut first[0..16], base_secret)
     HashRatchet {
-        current_secret: base_secret,
+        current_secret: first,
+        secret_len: 16u64,
         current_generation: 0u32,
         cache: [empty_cached_key(); 64],
         cache_next_slot: 0u64,
@@ -214,7 +191,8 @@ priv fn HashRatchet.store_cached(mut r: HashRatchet, generation: u32, key: [u8; 
 
 /// Derives (or fetches from cache) the 16-byte AES-128-GCM key for `generation`.
 /// Ratchets `current_secret` forward as needed using RFC 9420 §9.1 `DeriveTreeSecret`
-/// (`ExpandWithLabel(secret_g, "key" / "secret", u32_be(g), 16)`).
+/// (`ExpandWithLabel(secret_g, "key", u32_be(g), 16)` for the key and
+/// `ExpandWithLabel(secret_g, "secret", u32_be(g), 32)` for the next secret).
 pub fn HashRatchet.key_for_generation(
     mut r: HashRatchet,
     generation: u32,
@@ -239,11 +217,12 @@ pub fn HashRatchet.key_for_generation(
         let gen_ctx: [u8; 4] = [0u8; 4]
         std.bytes.store_u32_be_slice(mut gen_ctx, 0, g)
         let key_g: [u8; 16] = [0u8; 16]
-        expand_with_label(r.current_secret, "key", gen_ctx, mut key_g)?
-        let next_secret: [u8; 16] = [0u8; 16]
-        expand_with_label(r.current_secret, "secret", gen_ctx, mut next_secret)?
+        expand_with_label(r.current_secret[0..r.secret_len], "key", gen_ctx, mut key_g)?
+        let next_secret: [u8; 32] = [0u8; 32]
+        expand_with_label(r.current_secret[0..r.secret_len], "secret", gen_ctx, mut next_secret)?
         std.mem.volatile_zero(mut r.current_secret)
         r.current_secret = next_secret
+        r.secret_len = 32u64
         r.store_cached(g, key_g)
         if g == generation {
             result = key_g

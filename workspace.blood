@@ -10,6 +10,7 @@ Workspace {
         "pkg/gateway",
         "pkg/voice",
         "pkg/rtp",
+        "pkg/mls",
         "pkg/dave",
         "pkg/audio",
         "pkg/video",
@@ -18,7 +19,6 @@ Workspace {
         "pkg/ui",
     ]
     grants: [
-        Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

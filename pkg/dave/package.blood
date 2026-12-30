@@ -1,9 +1,11 @@
 Package {
     name: "dante.dave"
-    caps: [.Random]
+    // `.Fs` only passes on what `dante.mls` has to declare for its P-256 dependency.
+    caps: [.Random, .Fs]
     deps: [
         Dep { name: "dante.model" }
         Dep { name: "dante.ports" }
+        Dep { name: "dante.mls", caps: [.Random, .Fs] }
     ]
     ffi: Ffi {
         symbols: [

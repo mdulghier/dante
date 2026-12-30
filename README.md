@@ -46,7 +46,7 @@ A native macOS Discord **voice & video** client written in **pure Blood** (`v0.0
   - `ScreenCaptureKit` display/window discovery & capture (`720p/1080p/Source`, `30/60fps`, pause/resume).
   - Apple Silicon hardware `VideoToolbox` H.264 real-time encode & decode.
   - Zero-copy `CVPixelBuffer` (`32BGRA`) -> `IOSurface` -> `MTLTexture` binding via `ui.ImageId.external`, plus animated Local Studio fallback preview.
-- **Discord Voice, Video & DAVE Protocol Stack (`pkg/auth`, `pkg/gateway`, `pkg/voice`, `pkg/rtp`, `pkg/dave`)**:
+- **Discord Voice, Video & DAVE Protocol Stack (`pkg/auth`, `pkg/gateway`, `pkg/voice`, `pkg/rtp`, `pkg/mls`, `pkg/dave`)**:
   - **Discord QR Code Remote Auth v2** (`wss://remote-auth-gateway.discord.gg/?v=2` + `Security.framework` RSA-2048 OAEP-SHA256 + pure-Blood ISO/IEC 18004 QR encoder rendered live on Metal) so you can scan with Discord mobile instead of copying tokens, plus optional manual token sign-in.
   - macOS Keychain credential storage (`ui.desktop.CredentialHost` + `std.Redacted`), REST v10 (`@me`, guilds, voice/stage/DM channels), and Main Gateway v10 (`OP 4` Voice State Update, `OP 18/19/20/22` Go Live).
   - Voice Gateway v8 (`seq_ack`, resume guard, SSRC maps), 74-byte UDP IP Discovery, RTP/RTCP (PLI/FIR/NACK/RR), RFC 6184 H.264 packetizer/depacketizer, AVCC <-> Annex-B, and adaptive jitter buffer.
@@ -63,6 +63,7 @@ From then on Dante updates itself. It looks for a release every four hours, down
 
 Requires Blood `0.0.26` (`~/.blood/bin/blood`), Xcode Command Line Tools, and Homebrew `opus` + `libsodium`:
 
+  - MLS (RFC 9420) for DAVE's key agreement in pure Blood (`pkg/mls`): cipher suite 2 with HPKE over P-256, the ratchet tree, joining from a welcome, and making and applying commits. It is checked against the MLS working group's interoperability test vectors.
 ```sh
 ./scripts/build.sh            # Builds self-contained, signed build/Dante.app
 open build/Dante.app          # Launches Dante in the macOS menu bar / notch
@@ -84,7 +85,7 @@ Run the full check & test suite:
 
 ```sh
 SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk blood check
-SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk blood test app pkg/model pkg/control pkg/auth pkg/gateway pkg/rtp pkg/voice pkg/dave pkg/audio pkg/video pkg/mac pkg/ui pkg/update
+SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk blood test app pkg/model pkg/control pkg/auth pkg/gateway pkg/rtp pkg/voice pkg/mls pkg/dave pkg/audio pkg/video pkg/mac pkg/ui pkg/update
 ```
 
 ## Releases
@@ -96,4 +97,4 @@ Every push to `main` is tested, built, signed and published as a GitHub release 
 - `./scripts/test_update.sh` updates a real bundle from a local server, including forged, mislabelled and damaged releases. It needs `build/Dante.app`, and runs before every release.
 - Builds from source are ad-hoc signed and never update themselves.
 
-> **Note on DAVE MLS interop:** Dante implements the full DAVE wire protocol (OPs 21–31), `HashRatchet`, and codec-aware Opus/H.264 AES-128-GCM frame framing in pure Blood. Live interoperability with Discord's mandatory 2026 MLS group peers requires binding Discord's upstream `libdave` C API behind `dante.ports.DaveCrypto`.
+> **Note on DAVE:** the MLS group that DAVE's media keys come from is implemented in `pkg/mls` and driven the way Discord's `libdave` drives it (`pkg/dave/session.blood`). The test vectors show that it agrees with other MLS implementations. It has not yet been run against Discord's voice gateway, so a call with official clients is untested. The cryptography underneath is Blood's, which is unaudited.

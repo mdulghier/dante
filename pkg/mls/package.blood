@@ -1,0 +1,9 @@
+Package {
+    name: "dante.mls"
+    // `.Fs` is here only because the `tls` package, which has the P-256 arithmetic, declares it.
+    // Nothing in this package reads or writes a file.
+    caps: [.Random, .Fs]
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}
